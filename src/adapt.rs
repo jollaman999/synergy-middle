@@ -162,7 +162,11 @@ impl Probe {
         }
         let backlog = backlog_of(&run_ss(&["-xn"])?, &self.inodes);
         if backlog.is_none() {
+            // The client reconnected and got a new socket: look again now
+            // instead of waiting out the rediscovery delay.
             self.inodes.clear();
+            self.discover();
+            return backlog_of(&run_ss(&["-xn"])?, &self.inodes);
         }
         backlog
     }
