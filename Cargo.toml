@@ -2,7 +2,7 @@
 name = "synergy-middle"
 version = "0.1.0"
 edition = "2024"
-description = "Local relay that rate-limits Synergy cursor moves for a Wayland client"
+description = "Use Synergy with your high-end, high polling rate mouse"
 license = "Apache-2.0"
 
 [dependencies]
@@ -11,3 +11,4 @@ yaml-rust2 = { version = "0.13", default-features = false }
 [profile.release]
 opt-level = 3
 lto = true
+strip = true

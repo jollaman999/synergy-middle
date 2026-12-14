@@ -62,34 +62,73 @@ Turning it off made the pointer speed the same at every polling rate.
 Only plain TCP is supported. With TLS enabled in Synergy the relay cannot read
 the stream.
 
-## Build and install
+## Install
+
+Download `synergy-middle-vX.Y.Z-x86_64-linux.tar.gz` from
+[Releases](https://github.com/jollaman999/synergy-middle/releases). The
+binary is statically linked and runs on any x86_64 Linux.
+
+```sh
+tar xzf synergy-middle-v*-x86_64-linux.tar.gz
+cd synergy-middle-v*-x86_64-linux
+./install.sh
+```
+
+`install.sh` copies the binary to `~/.local/bin`, creates
+`~/.config/synergy-middle/config.yaml` from the example if it does not exist
+yet, installs the systemd user unit and reloads systemd. Then:
+
+1. Set `upstream` in `~/.config/synergy-middle/config.yaml` to your Synergy
+   server, for example `upstream: 192.168.0.10:24800`.
+2. `systemctl --user enable --now synergy-middle`
+3. In the Synergy client, set the server address to `127.0.0.1` (port 24800).
+
+To go back, set the server address in the Synergy client to the real server
+again and run `systemctl --user disable --now synergy-middle`.
+
+### From source
 
 ```sh
 cargo test
-cargo install --path . --root ~/.local
-mkdir -p ~/.config/systemd/user
-cp contrib/synergy-middle.service ~/.config/systemd/user/
-# replace SERVER_HOST in the unit with your Synergy server address
-systemctl --user daemon-reload
-systemctl --user enable --now synergy-middle
+cargo build --release
+./install.sh
 ```
 
-Then set the server address in the Synergy client to `127.0.0.1` (port 24800).
+`scripts/build-release.sh` builds the static release archive in `dist/` with
+docker.
 
-To go back, set the server address to the real server again and run
-`systemctl --user disable --now synergy-middle`.
+## Configuration
 
-## Options
+`~/.config/synergy-middle/config.yaml` (or `$XDG_CONFIG_HOME/synergy-middle/config.yaml`):
+
+```yaml
+upstream: 192.168.0.10:24800   # required: your Synergy server
+listen: 127.0.0.1:24800        # where the local Synergy client connects
+mode: adaptive                 # adaptive | fixed
+interval_ms: 4                 # starting interval, or the interval in fixed mode
+min_ms: 1                      # adaptive range
+max_ms: 16
+client_process: synergy-core   # used to find the libei socket
+compositor: gnome-shell
+```
+
+Every key except `upstream` is optional. Apply changes with
+`systemctl --user restart synergy-middle`. An unknown key or a wrong value
+stops the start with a message naming it.
+
+Command line options override the file:
 
 ```
+--config FILE          YAML config file to read
 --listen ADDR:PORT     where the local Synergy client connects (default 127.0.0.1:24800)
---upstream HOST:PORT   the real Synergy server
+--upstream HOST:PORT   the real Synergy server (required, here or in the file)
 --mode adaptive|fixed  adapt the interval to the compositor backlog, or keep it (default adaptive)
 --interval-ms MS       starting interval, or the interval in fixed mode (default 4)
 --min-ms MS            shortest adaptive interval (default 1)
 --max-ms MS            longest adaptive interval (default 16)
 --client-process NAME  local Synergy client process (default synergy-core)
 --compositor NAME      compositor process that reads the libei socket (default gnome-shell)
+--version              print the version
 ```
 
 ## Logs

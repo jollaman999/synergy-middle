@@ -58,34 +58,73 @@ Windows 서버 참고: "포인터 정확도 향상" 이 켜져 있으면, 저희
 TLS 없는 TCP 만 지원합니다. Synergy 에서 TLS 를 켜면 중계 프로그램이 내용을
 읽을 수 없습니다.
 
-## 빌드와 설치
+## 설치
+
+[Releases](https://github.com/jollaman999/synergy-middle/releases) 에서
+`synergy-middle-vX.Y.Z-x86_64-linux.tar.gz` 를 내려받습니다. 정적 링크된
+바이너리라서 x86_64 리눅스라면 배포판과 상관없이 돌아갑니다.
+
+```sh
+tar xzf synergy-middle-v*-x86_64-linux.tar.gz
+cd synergy-middle-v*-x86_64-linux
+./install.sh
+```
+
+`install.sh` 는 바이너리를 `~/.local/bin` 에 복사하고,
+`~/.config/synergy-middle/config.yaml` 이 없으면 예시로 만들고, systemd
+사용자 유닛을 설치한 뒤 systemd 를 다시 읽힙니다. 그다음:
+
+1. `~/.config/synergy-middle/config.yaml` 의 `upstream` 을 Synergy 서버 주소로
+   바꿉니다. 예: `upstream: 192.168.0.10:24800`
+2. `systemctl --user enable --now synergy-middle`
+3. Synergy 클라이언트의 서버 주소를 `127.0.0.1`(포트 24800)로 바꿉니다.
+
+되돌리려면 Synergy 클라이언트의 서버 주소를 원래 서버로 다시 바꾸고
+`systemctl --user disable --now synergy-middle` 을 실행합니다.
+
+### 소스에서 빌드
 
 ```sh
 cargo test
-cargo install --path . --root ~/.local
-mkdir -p ~/.config/systemd/user
-cp contrib/synergy-middle.service ~/.config/systemd/user/
-# 유닛 안의 SERVER_HOST 를 Synergy 서버 주소로 바꿉니다
-systemctl --user daemon-reload
-systemctl --user enable --now synergy-middle
+cargo build --release
+./install.sh
 ```
 
-그다음 Synergy 클라이언트의 서버 주소를 `127.0.0.1`(포트 24800)로 바꿉니다.
+`scripts/build-release.sh` 는 docker 로 정적 릴리즈 압축 파일을 `dist/` 에
+만듭니다.
 
-되돌리려면 서버 주소를 원래 서버로 다시 바꾸고
-`systemctl --user disable --now synergy-middle` 을 실행합니다.
+## 설정
 
-## 옵션
+`~/.config/synergy-middle/config.yaml` (또는 `$XDG_CONFIG_HOME/synergy-middle/config.yaml`):
+
+```yaml
+upstream: 192.168.0.10:24800   # 필수: Synergy 서버
+listen: 127.0.0.1:24800        # 로컬 Synergy 클라이언트가 붙을 주소
+mode: adaptive                 # adaptive | fixed
+interval_ms: 4                 # 시작 간격, 고정 모드에서는 그 간격
+min_ms: 1                      # 자동 조절 범위
+max_ms: 16
+client_process: synergy-core   # libei 소켓을 찾는 데 씀
+compositor: gnome-shell
+```
+
+`upstream` 말고는 모두 생략할 수 있습니다. 바꾼 설정은
+`systemctl --user restart synergy-middle` 로 반영합니다. 모르는 키나 잘못된
+값이 있으면 그 이름을 알려주고 시작하지 않습니다.
+
+실행 인자가 설정 파일보다 우선합니다.
 
 ```
+--config FILE          읽을 YAML 설정 파일
 --listen ADDR:PORT     로컬 Synergy 클라이언트가 붙을 주소 (기본 127.0.0.1:24800)
---upstream HOST:PORT   실제 Synergy 서버
+--upstream HOST:PORT   실제 Synergy 서버 (여기나 설정 파일 중 한 곳에 필수)
 --mode adaptive|fixed  컴포지터 밀림에 맞춰 간격 조절, 또는 고정 (기본 adaptive)
 --interval-ms MS       시작 간격, 고정 모드에서는 그 간격 (기본 4)
 --min-ms MS            자동 조절 최소 간격 (기본 1)
 --max-ms MS            자동 조절 최대 간격 (기본 16)
 --client-process NAME  로컬 Synergy 클라이언트 프로세스 이름 (기본 synergy-core)
 --compositor NAME      libei 소켓을 읽는 컴포지터 프로세스 이름 (기본 gnome-shell)
+--version              버전 출력
 ```
 
 ## 로그
