@@ -50,14 +50,15 @@ Turning it off made the pointer speed the same at every polling rate.
   (Recv-Q) on gnome-shell's end of the client's libei socket. It finds that
   socket with `ss -xp` once per connection and then asks the kernel for that
   one socket through NETLINK_SOCK_DIAG, so polling stays cheap.
-  A changing interval is itself visible as uneven motion, so the interval
-  changes rarely and in fixed steps (1, 2, 3, 4, 6, 8, 12, 16 ms, limited by
-  `--min-ms` and `--max-ms`). Once per 5 s window, counting only samples
-  taken while the cursor was moving: a backlog in 10% or more of them moves
-  one step slower; three windows in a row with no backlog move one step
-  faster. Windows with little movement change nothing. Each change is logged.
+  A changing rate is itself visible as uneven motion, so the rate changes
+  rarely and in fixed steps (125, 250, 500, 1000, 2000, 4000, 8000 Hz, limited
+  by `min_polling_rate` and `max_polling_rate`). Once per 5 s window, counting
+  only samples taken while the cursor was moving: a backlog in 10% or more of
+  them moves one step lower; three windows in a row with no backlog move one
+  step higher. Windows with little movement change nothing. Each change is
+  logged.
 - Every minute it logs how many moves came in and went out and the current
-  interval.
+  rate.
 
 Only plain TCP is supported. With TLS enabled in Synergy the relay cannot read
 the stream.
@@ -102,33 +103,37 @@ docker.
 `~/.config/synergy-middle/config.yaml` (or `$XDG_CONFIG_HOME/synergy-middle/config.yaml`):
 
 ```yaml
-upstream: 192.168.0.10:24800   # required: your Synergy server
-listen: 127.0.0.1:24800        # where the local Synergy client connects
+upstream: 192.0.2.10:24800     # required: your Synergy server, HOST:PORT
+listen: 127.0.0.1:24800        # where the local Synergy client connects, IP:PORT
 mode: adaptive                 # adaptive | fixed
-interval_ms: 4                 # starting interval, or the interval in fixed mode
-min_ms: 1                      # adaptive range
-max_ms: 16
-client_process: synergy-core   # used to find the libei socket
-compositor: gnome-shell
+polling_rate: 1000             # most cursor moves per second sent to the client;
+                               # the starting rate in adaptive mode
+min_polling_rate: 250          # range for adaptive mode (adaptive only)
+max_polling_rate: 2000
 ```
 
+Rates are in Hz and must be one of 125, 250, 500, 1000, 2000, 4000, 8000.
+Like a mouse polling rate, `polling_rate: 1000` passes at most 1000 cursor
+moves a second; of the moves that arrive in between only the newest is sent.
+In adaptive mode `min_polling_rate <= polling_rate <= max_polling_rate` must
+hold; in fixed mode the range keys are not allowed.
+
 Every key except `upstream` is optional. Apply changes with
-`systemctl --user restart synergy-middle`. An unknown key or a wrong value
-stops the start with a message naming it.
+`systemctl --user restart synergy-middle`. An unknown key or a value outside
+the allowed lists stops the start with a message naming it.
 
 Command line options override the file:
 
 ```
---config FILE          YAML config file to read
---listen ADDR:PORT     where the local Synergy client connects (default 127.0.0.1:24800)
---upstream HOST:PORT   the real Synergy server (required, here or in the file)
---mode adaptive|fixed  adapt the interval to the compositor backlog, or keep it (default adaptive)
---interval-ms MS       starting interval, or the interval in fixed mode (default 4)
---min-ms MS            shortest adaptive interval (default 1)
---max-ms MS            longest adaptive interval (default 16)
---client-process NAME  local Synergy client process (default synergy-core)
---compositor NAME      compositor process that reads the libei socket (default gnome-shell)
---version              print the version
+--config FILE              YAML config file to read
+--listen IP:PORT           where the local Synergy client connects (default 127.0.0.1:24800)
+--upstream HOST:PORT       the real Synergy server (required, here or in the file)
+--mode adaptive|fixed      follow the desktop backlog, or keep one rate (default adaptive)
+--polling-rate HZ          most cursor moves per second sent to the client;
+                           the starting rate in adaptive mode (default 1000)
+--min-polling-rate HZ      lowest rate adaptive mode may pick (default 250)
+--max-polling-rate HZ      highest rate adaptive mode may pick (default 2000)
+--version                  print the version
 ```
 
 ## Logs

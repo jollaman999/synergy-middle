@@ -48,12 +48,13 @@ Windows 서버 참고: "포인터 정확도 향상" 이 켜져 있으면, 저희
   쌓인 못 읽은 바이트(Recv-Q)를 읽습니다. 그 소켓은 연결마다 한 번 `ss -xp` 로
   찾고, 그 뒤로는 NETLINK_SOCK_DIAG 로 커널에 그 소켓 하나만 물어서 부담이
   적습니다.
-  간격이 바뀌는 것 자체가 고르지 않은 움직임으로 보이기 때문에, 간격은 드물게,
-  정해진 단계(1, 2, 3, 4, 6, 8, 12, 16 ms 중 `--min-ms`~`--max-ms` 안)로만
-  바뀝니다. 5초마다 한 번, 커서가 움직이던 동안의 샘플만 봅니다. 그중 10% 이상에서
-  밀림이 보이면 한 단계 느리게, 3번 연속 밀림이 없으면 한 단계 빠르게 갑니다.
-  움직임이 적었던 구간은 아무것도 바꾸지 않습니다. 바뀔 때마다 로그를 남깁니다.
-- 1분마다 받은 이동 수, 보낸 이동 수, 현재 간격을 로그로 남깁니다.
+  레이트가 바뀌는 것 자체가 고르지 않은 움직임으로 보이기 때문에, 레이트는 드물게,
+  정해진 단계(125, 250, 500, 1000, 2000, 4000, 8000 Hz 중 `min_polling_rate`~
+  `max_polling_rate` 안)로만 바뀝니다. 5초마다 한 번, 커서가 움직이던 동안의 샘플만
+  봅니다. 그중 10% 이상에서 밀림이 보이면 한 단계 낮추고, 3번 연속 밀림이 없으면 한
+  단계 올립니다. 움직임이 적었던 구간은 아무것도 바꾸지 않습니다. 바뀔 때마다 로그를
+  남깁니다.
+- 1분마다 받은 이동 수, 보낸 이동 수, 현재 레이트를 로그로 남깁니다.
 
 TLS 없는 TCP 만 지원합니다. Synergy 에서 TLS 를 켜면 중계 프로그램이 내용을
 읽을 수 없습니다.
@@ -98,33 +99,37 @@ cargo build --release
 `~/.config/synergy-middle/config.yaml` (또는 `$XDG_CONFIG_HOME/synergy-middle/config.yaml`):
 
 ```yaml
-upstream: 192.168.0.10:24800   # 필수: Synergy 서버
-listen: 127.0.0.1:24800        # 로컬 Synergy 클라이언트가 붙을 주소
+upstream: 192.0.2.10:24800     # 필수: Synergy 서버, HOST:PORT
+listen: 127.0.0.1:24800        # 로컬 Synergy 클라이언트가 붙을 주소, IP:PORT
 mode: adaptive                 # adaptive | fixed
-interval_ms: 4                 # 시작 간격, 고정 모드에서는 그 간격
-min_ms: 1                      # 자동 조절 범위
-max_ms: 16
-client_process: synergy-core   # libei 소켓을 찾는 데 씀
-compositor: gnome-shell
+polling_rate: 1000             # 클라이언트로 넘기는 커서 이동의 초당 최대 횟수,
+                               # 자동 조절 모드에서는 시작값
+min_polling_rate: 250          # 자동 조절 범위 (adaptive 에서만)
+max_polling_rate: 2000
 ```
 
+레이트는 Hz 단위이고 125, 250, 500, 1000, 2000, 4000, 8000 중 하나여야 합니다.
+마우스 폴링 레이트처럼 `polling_rate: 1000` 이면 1초에 커서 이동을 최대 1000번
+넘기고, 그 사이에 들어온 이동은 가장 최신 것 하나만 보냅니다. adaptive 에서는
+`min_polling_rate <= polling_rate <= max_polling_rate` 여야 하고, fixed 에서는 범위
+키를 쓰면 에러입니다.
+
 `upstream` 말고는 모두 생략할 수 있습니다. 바꾼 설정은
-`systemctl --user restart synergy-middle` 로 반영합니다. 모르는 키나 잘못된
+`systemctl --user restart synergy-middle` 로 반영합니다. 모르는 키나 허용 목록 밖의
 값이 있으면 그 이름을 알려주고 시작하지 않습니다.
 
 실행 인자가 설정 파일보다 우선합니다.
 
 ```
---config FILE          읽을 YAML 설정 파일
---listen ADDR:PORT     로컬 Synergy 클라이언트가 붙을 주소 (기본 127.0.0.1:24800)
---upstream HOST:PORT   실제 Synergy 서버 (여기나 설정 파일 중 한 곳에 필수)
---mode adaptive|fixed  컴포지터 밀림에 맞춰 간격 조절, 또는 고정 (기본 adaptive)
---interval-ms MS       시작 간격, 고정 모드에서는 그 간격 (기본 4)
---min-ms MS            자동 조절 최소 간격 (기본 1)
---max-ms MS            자동 조절 최대 간격 (기본 16)
---client-process NAME  로컬 Synergy 클라이언트 프로세스 이름 (기본 synergy-core)
---compositor NAME      libei 소켓을 읽는 컴포지터 프로세스 이름 (기본 gnome-shell)
---version              버전 출력
+--config FILE              읽을 YAML 설정 파일
+--listen IP:PORT           로컬 Synergy 클라이언트가 붙을 주소 (기본 127.0.0.1:24800)
+--upstream HOST:PORT       실제 Synergy 서버 (여기나 설정 파일 중 한 곳에 필수)
+--mode adaptive|fixed      데스크톱 밀림에 맞춰 레이트 조절, 또는 고정 (기본 adaptive)
+--polling-rate HZ          클라이언트로 넘기는 커서 이동의 초당 최대 횟수,
+                           자동 조절에서는 시작값 (기본 1000)
+--min-polling-rate HZ      자동 조절 최저 레이트 (기본 250)
+--max-polling-rate HZ      자동 조절 최고 레이트 (기본 2000)
+--version                  버전 출력
 ```
 
 ## 로그

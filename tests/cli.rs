@@ -1,0 +1,152 @@
+use std::io::Read;
+use std::net::{TcpListener, TcpStream, ToSocketAddrs};
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+use std::thread;
+use std::time::Duration;
+
+const RATES: &str = "125, 250, 500, 1000, 2000, 4000, 8000";
+
+/// An empty config home of its own, so the user's real config is never read.
+fn config_home(name: &str) -> PathBuf {
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("cli-{name}"));
+    std::fs::create_dir_all(dir.join("synergy-middle")).unwrap();
+    dir
+}
+
+/// Runs the binary with `config.yaml` in the default place and returns
+/// (exit code, stderr).
+fn run(name: &str, config: Option<&str>, args: &[&str]) -> (Option<i32>, String) {
+    let home = config_home(name);
+    let file = home.join("synergy-middle").join("config.yaml");
+    match config {
+        Some(text) => std::fs::write(&file, text).unwrap(),
+        None => assert!(!file.exists(), "{} is left from elsewhere", file.display()),
+    }
+    let out = Command::new(env!("CARGO_BIN_EXE_synergy-middle"))
+        .args(args)
+        .env("XDG_CONFIG_HOME", &home)
+        .output()
+        .unwrap();
+    (
+        out.status.code(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
+}
+
+#[test]
+fn rate_outside_the_list_exits_2() {
+    let (code, err) = run(
+        "rate",
+        Some("upstream: 192.0.2.10:24800\npolling_rate: 300\n"),
+        &[],
+    );
+    assert_eq!(code, Some(2), "{err}");
+    assert!(err.contains("polling_rate must be one of"), "{err}");
+    assert!(err.contains(RATES), "{err}");
+}
+
+#[test]
+fn hex_rate_on_the_command_line_exits_2() {
+    let (code, err) = run(
+        "hex",
+        None,
+        &["--upstream", "192.0.2.10:24800", "--polling-rate", "0x7D"],
+    );
+    assert_eq!(code, Some(2), "{err}");
+    assert!(err.contains("--polling-rate must be one of"), "{err}");
+    assert!(err.contains(RATES), "{err}");
+}
+
+#[test]
+fn old_key_exits_2() {
+    let (code, err) = run(
+        "oldkey",
+        Some("upstream: 192.0.2.10:24800\ninterval_ms: 4\n"),
+        &[],
+    );
+    assert_eq!(code, Some(2), "{err}");
+    assert!(err.contains("unknown key \"interval_ms\""), "{err}");
+}
+
+#[test]
+fn adaptive_rate_outside_the_range_exits_2() {
+    let (code, err) = run(
+        "range",
+        Some("upstream: 192.0.2.10:24800\nmode: adaptive\npolling_rate: 4000\n"),
+        &[],
+    );
+    assert_eq!(code, Some(2), "{err}");
+    assert!(
+        err.contains("outside min_polling_rate..max_polling_rate"),
+        "{err}"
+    );
+}
+
+#[test]
+fn listen_equal_to_upstream_exits_2() {
+    let (code, err) = run(
+        "self",
+        None,
+        &[
+            "--listen",
+            "127.0.0.1:24899",
+            "--upstream",
+            "127.0.0.1:24899",
+        ],
+    );
+    assert_eq!(code, Some(2), "{err}");
+    assert!(err.contains("own listen address"), "{err}");
+}
+
+/// A host name that resolves to the relay's own listen address must not make
+/// the relay connect to itself over and over.
+#[test]
+fn upstream_name_resolving_to_listen_is_not_connected() {
+    let port = TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let listen = ("localhost", port)
+        .to_socket_addrs()
+        .unwrap()
+        .next()
+        .unwrap();
+    let home = config_home("selfname");
+    let mut child = Command::new(env!("CARGO_BIN_EXE_synergy-middle"))
+        .args(["--mode", "fixed", "--listen", &listen.to_string()])
+        .args(["--upstream", &format!("localhost:{port}")])
+        .env("XDG_CONFIG_HOME", &home)
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut conn = None;
+    for _ in 0..50 {
+        if let Ok(c) = TcpStream::connect(listen) {
+            conn = Some(c);
+            break;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    let mut conn = conn.expect("relay did not start listening");
+    conn.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    let mut buf = [0u8; 16];
+    let n = conn.read(&mut buf).unwrap_or(usize::MAX);
+    thread::sleep(Duration::from_millis(500));
+    child.kill().unwrap();
+    let mut err = String::new();
+    child
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_string(&mut err)
+        .unwrap();
+    child.wait().unwrap();
+    assert_eq!(n, 0, "the relay closes the connection");
+    assert_eq!(err.matches("connected").count(), 1, "{err}");
+    assert!(
+        err.contains("upstream resolves to our own listen address"),
+        "{err}"
+    );
+}

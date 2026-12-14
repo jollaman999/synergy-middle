@@ -6,10 +6,11 @@
 //! that the queue (Recv-Q) is read through NETLINK_SOCK_DIAG, which needs
 //! no extra privileges.
 //!
-//! A changing interval is itself visible as uneven motion, so the interval
-//! moves rarely and in fixed steps: the backlog is sampled every 100 ms, a
-//! verdict is taken once per 5 s window from the samples taken while the
-//! cursor was moving, and the interval moves at most one step per window.
+//! A changing rate is itself visible as uneven motion, so the rate moves
+//! rarely and in fixed steps (`config::RATES_HZ`): the backlog is sampled
+//! every 100 ms, a verdict is taken once per 5 s window from the samples
+//! taken while the cursor was moving, and the rate moves at most one step
+//! per window.
 
 use std::collections::HashSet;
 use std::process::Command;
@@ -18,6 +19,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use crate::config::{RATES_HZ, interval_us};
 use crate::diag::SockDiag;
 
 const TICK: Duration = Duration::from_millis(100);
@@ -25,25 +27,25 @@ const WINDOW_TICKS: u32 = 50;
 const REDISCOVER: Duration = Duration::from_secs(10);
 const LOG_EVERY: Duration = Duration::from_secs(60);
 
-/// Intervals the controller may pick, in microseconds.
-pub const LEVELS_US: [u64; 8] = [1000, 2000, 3000, 4000, 6000, 8000, 12000, 16000];
 /// A window counts only if the cursor moved in at least this many ticks.
 const MIN_ACTIVE_TICKS: u32 = 10;
-/// Step up when this share of active ticks saw a backlog.
-const UP_RATIO: f64 = 0.10;
-/// Step down after this many active windows in a row without any backlog.
-const CLEAN_WINDOWS_DOWN: u32 = 3;
+/// Step down to a lower rate when this share of active ticks saw a backlog.
+const DOWN_RATIO: f64 = 0.10;
+/// Step up to a higher rate after this many active windows in a row
+/// without any backlog.
+const CLEAN_WINDOWS_UP: u32 = 3;
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct Change {
-    pub from_us: u64,
-    pub to_us: u64,
+    pub from_hz: u32,
+    pub to_hz: u32,
     pub busy: u32,
     pub active: u32,
 }
 
 pub struct Controller {
-    levels: Vec<u64>,
+    /// Rates in Hz, lowest first.
+    levels: Vec<u32>,
     idx: usize,
     ticks: u32,
     active: u32,
@@ -52,19 +54,19 @@ pub struct Controller {
 }
 
 impl Controller {
-    /// Uses the steps within `min_us..=max_us` and starts at the step
-    /// closest to `start_us`.
-    pub fn new(min_us: u64, max_us: u64, start_us: u64) -> Self {
-        let mut levels: Vec<u64> = LEVELS_US
+    /// Uses the rates in `RATES_HZ` within `min_hz..=max_hz` and starts at
+    /// the one closest to `start_hz`.
+    pub fn new(min_hz: u32, max_hz: u32, start_hz: u32) -> Self {
+        let mut levels: Vec<u32> = RATES_HZ
             .iter()
             .copied()
-            .filter(|l| (min_us..=max_us).contains(l))
+            .filter(|l| (min_hz..=max_hz).contains(l))
             .collect();
         if levels.is_empty() {
-            levels.push(start_us.clamp(min_us, max_us));
+            levels.push(start_hz.clamp(min_hz.min(max_hz), max_hz.max(min_hz)));
         }
         let idx = (0..levels.len())
-            .min_by_key(|&i| levels[i].abs_diff(start_us))
+            .min_by_key(|&i| levels[i].abs_diff(start_hz))
             .unwrap_or(0);
         Self {
             levels,
@@ -76,8 +78,12 @@ impl Controller {
         }
     }
 
-    pub fn current_us(&self) -> u64 {
+    pub fn current_hz(&self) -> u32 {
         self.levels[self.idx]
+    }
+
+    pub fn current_us(&self) -> u64 {
+        interval_us(self.current_hz())
     }
 
     /// Feeds one sample. `moving` says whether cursor moves arrived since
@@ -100,25 +106,25 @@ impl Controller {
             return None;
         }
 
-        let from_us = self.current_us();
-        if busy as f64 >= active as f64 * UP_RATIO {
+        let from_hz = self.current_hz();
+        if busy as f64 >= active as f64 * DOWN_RATIO {
             self.clean_windows = 0;
-            if self.idx + 1 < self.levels.len() {
-                self.idx += 1;
-            }
+            self.idx = self.idx.saturating_sub(1);
         } else if busy == 0 {
             self.clean_windows += 1;
-            if self.clean_windows >= CLEAN_WINDOWS_DOWN {
+            if self.clean_windows >= CLEAN_WINDOWS_UP {
                 self.clean_windows = 0;
-                self.idx = self.idx.saturating_sub(1);
+                if self.idx + 1 < self.levels.len() {
+                    self.idx += 1;
+                }
             }
         } else {
             self.clean_windows = 0;
         }
-        let to_us = self.current_us();
-        (to_us != from_us).then_some(Change {
-            from_us,
-            to_us,
+        let to_hz = self.current_hz();
+        (to_hz != from_hz).then_some(Change {
+            from_hz,
+            to_hz,
             busy,
             active,
         })
@@ -265,10 +271,6 @@ impl Probe {
     }
 }
 
-fn ms(us: u64) -> f64 {
-    us as f64 / 1000.0
-}
-
 /// Runs the controller loop on its own thread. `moves_in` counts cursor
 /// moves received from the server across all connections.
 pub fn spawn(
@@ -291,13 +293,10 @@ pub fn spawn(
             last_moves = moves;
 
             if let Some(c) = ctl.tick(moving, backlog) {
-                interval_us.store(c.to_us, Ordering::Relaxed);
+                interval_us.store(ctl.current_us(), Ordering::Relaxed);
                 eprintln!(
-                    "interval {:.2}ms -> {:.2}ms (backlog in {}/{} moving samples)",
-                    ms(c.from_us),
-                    ms(c.to_us),
-                    c.busy,
-                    c.active
+                    "polling rate {}Hz -> {}Hz (backlog in {}/{} moving samples)",
+                    c.from_hz, c.to_hz, c.busy, c.active
                 );
             }
 
@@ -315,9 +314,9 @@ pub fn spawn(
             }
             if Instant::now() >= next_log {
                 eprintln!(
-                    "adapt last {}s: interval {:.2}ms, backlog in {busy}/{active} moving samples max {max_backlog}B, unreadable {blind}/{ticks}",
+                    "adapt last {}s: polling rate {}Hz, backlog in {busy}/{active} moving samples max {max_backlog}B, unreadable {blind}/{ticks}",
                     LOG_EVERY.as_secs(),
-                    ms(ctl.current_us())
+                    ctl.current_hz()
                 );
                 (ticks, active, busy, blind, max_backlog) = (0, 0, 0, 0, 0);
                 next_log += LOG_EVERY;
@@ -367,23 +366,26 @@ u_str ESTAB 7 0 * 111 * 222 users:((\"gnome-shell\",pid=3502,fd=41))
 
     #[test]
     fn starts_at_closest_step_within_bounds() {
-        assert_eq!(Controller::new(1000, 16000, 4000).current_us(), 4000);
-        assert_eq!(Controller::new(1000, 16000, 5000).current_us(), 4000);
-        assert_eq!(Controller::new(3000, 8000, 1000).current_us(), 3000);
+        assert_eq!(Controller::new(125, 1000, 250).current_hz(), 250);
+        assert_eq!(Controller::new(125, 1000, 250).current_us(), 4000);
+        assert_eq!(Controller::new(125, 1000, 300).current_hz(), 250);
+        assert_eq!(Controller::new(500, 2000, 8000).current_hz(), 2000);
+        assert_eq!(Controller::new(125, 8000, 8000).current_us(), 125);
     }
 
     #[test]
-    fn steps_up_one_level_per_busy_window() {
-        let mut c = Controller::new(1000, 16000, 4000);
+    fn steps_down_one_rate_per_busy_window() {
+        let mut c = Controller::new(125, 1000, 500);
         let change = window(&mut c, 40, 4).unwrap();
-        assert_eq!((change.from_us, change.to_us), (4000, 6000));
+        assert_eq!((change.from_hz, change.to_hz), (500, 250));
+        assert_eq!(c.current_us(), 4000);
         window(&mut c, 40, 40);
-        assert_eq!(c.current_us(), 8000);
+        assert_eq!(c.current_hz(), 125);
     }
 
     #[test]
-    fn steps_down_only_after_three_clean_windows() {
-        let mut c = Controller::new(1000, 16000, 4000);
+    fn steps_up_only_after_three_clean_windows() {
+        let mut c = Controller::new(125, 1000, 250);
         assert_eq!(window(&mut c, 40, 0), None);
         assert_eq!(window(&mut c, 40, 0), None);
         assert_eq!(
@@ -393,32 +395,43 @@ u_str ESTAB 7 0 * 111 * 222 users:((\"gnome-shell\",pid=3502,fd=41))
         );
         window(&mut c, 40, 0);
         window(&mut c, 40, 0);
-        assert_eq!(c.current_us(), 4000);
-        window(&mut c, 40, 0);
-        assert_eq!(c.current_us(), 3000);
+        assert_eq!(c.current_hz(), 250);
+        let change = window(&mut c, 40, 0).unwrap();
+        assert_eq!((change.from_hz, change.to_hz), (250, 500));
+        assert_eq!(c.current_us(), 2000);
     }
 
     #[test]
     fn idle_and_unreadable_windows_change_nothing() {
-        let mut c = Controller::new(1000, 16000, 4000);
+        let mut c = Controller::new(125, 1000, 250);
         for _ in 0..5 {
             assert_eq!(window(&mut c, 5, 5), None);
         }
         for _ in 0..WINDOW_TICKS {
             c.tick(true, None);
         }
-        assert_eq!(c.current_us(), 4000);
+        assert_eq!(c.current_hz(), 250);
     }
 
     #[test]
     fn stays_within_bounds() {
-        let mut c = Controller::new(1000, 16000, 16000);
+        let mut c = Controller::new(125, 1000, 125);
         window(&mut c, 50, 50);
-        assert_eq!(c.current_us(), 16000);
-        let mut c = Controller::new(1000, 16000, 1000);
+        assert_eq!(c.current_hz(), 125);
+        let mut c = Controller::new(125, 1000, 1000);
         for _ in 0..6 {
             window(&mut c, 50, 0);
         }
-        assert_eq!(c.current_us(), 1000);
+        assert_eq!(c.current_hz(), 1000);
+    }
+
+    #[test]
+    fn a_single_step_range_never_moves() {
+        let mut c = Controller::new(500, 500, 500);
+        assert_eq!(window(&mut c, 50, 50), None);
+        for _ in 0..6 {
+            assert_eq!(window(&mut c, 50, 0), None);
+        }
+        assert_eq!(c.current_hz(), 500);
     }
 }

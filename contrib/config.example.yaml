@@ -1,26 +1,33 @@
 # synergy-middle configuration
 # Location: ~/.config/synergy-middle/config.yaml
-# Apply changes with: systemctl --user restart synergy-middle
+#   (Windows: %APPDATA%\synergy-middle\config.yaml)
+# Restart synergy-middle to apply changes.
 # Every key except upstream is optional; command line options win over this file.
+# Unknown keys and values that are not in the allowed lists are errors.
 
-# Your Synergy server (the computer the mouse is plugged into). Required.
+# Your Synergy server (the computer the mouse is plugged into), as HOST:PORT.
+# Required. A host name is looked up each time the client connects.
 upstream: SERVER_HOST:24800
 
-# Where the local Synergy client connects. Point the client's server address here.
+# Where the local Synergy client connects, as IP:PORT.
+# Point the client's server address here.
 listen: 127.0.0.1:24800
 
-# adaptive: pick the interval from how well the compositor keeps up.
-# fixed: always use interval_ms.
+# Rates are in Hz and must be one of: 125, 250, 500, 1000, 2000, 4000, 8000.
+#
+# polling_rate: the most cursor moves per second passed from the server to the
+# client. Of the moves that arrive in between, only the newest is sent.
+# The starting rate in adaptive mode; the rate used in fixed mode.
+polling_rate: 1000
+
+# adaptive: follow how well the desktop keeps up (Linux only). The backlog of
+#   cursor moves is measured every 100 ms and judged every 5 s. If moves pile
+#   up, the rate drops one step right away; after 15 s without any backlog it
+#   rises one step.
+# fixed: always use polling_rate (the only mode on Windows).
 mode: adaptive
 
-# Minimum gap between cursor moves sent to the client, in milliseconds.
-# Starting point in adaptive mode, the value used in fixed mode.
-interval_ms: 4
-
-# Range for adaptive mode. Steps: 1, 2, 3, 4, 6, 8, 12, 16 ms.
-min_ms: 1
-max_ms: 16
-
-# Process names used to find the client's libei socket in adaptive mode.
-client_process: synergy-core
-compositor: gnome-shell
+# The range adaptive mode moves within. min_polling_rate <= polling_rate <=
+# max_polling_rate must hold. Only allowed in adaptive mode.
+min_polling_rate: 250
+max_polling_rate: 2000

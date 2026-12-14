@@ -1,4 +1,4 @@
-use std::net::{SocketAddr, TcpListener, ToSocketAddrs};
+use std::net::{TcpListener, ToSocketAddrs};
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
@@ -7,200 +7,153 @@ use std::thread;
 use std::path::PathBuf;
 
 use synergy_middle::adapt::{self, Controller, Probe};
-use synergy_middle::config::{self, FileConfig};
+use synergy_middle::config::{self, Mode, RawConfig};
 use synergy_middle::relay;
 
 const USAGE: &str = "\
 usage: synergy-middle [--config FILE] [options]
 
-Settings come from the config file (default ~/.config/synergy-middle/config.yaml)
-and the options below; an option given here wins over the file.
+Settings come from the config file (default ~/.config/synergy-middle/config.yaml,
+on Windows %APPDATA%\\synergy-middle\\config.yaml) and the options below; an
+option given here wins over the file. Each option may be given once.
+Rates are in Hz: 125, 250, 500, 1000, 2000, 4000 or 8000.
 
-  --config FILE          YAML config file to read
-  --listen ADDR:PORT     where the local Synergy client connects (default 127.0.0.1:24800)
-  --upstream HOST:PORT   the real Synergy server (required, here or in the file)
-  --mode adaptive|fixed  adapt the interval to the compositor backlog, or keep it (default adaptive)
-  --interval-ms MS       starting interval, or the interval in fixed mode (default 4)
-  --min-ms MS            shortest adaptive interval (default 1)
-  --max-ms MS            longest adaptive interval (default 16)
-  --client-process NAME  local Synergy client process (default synergy-core)
-  --compositor NAME      compositor process that reads the libei socket (default gnome-shell)
-  --version              print the version";
+  --config FILE              YAML config file to read
+  --listen IP:PORT           where the local Synergy client connects (default 127.0.0.1:24800)
+  --upstream HOST:PORT       the real Synergy server (required, here or in the file)
+  --mode adaptive|fixed      follow the desktop backlog, or keep one rate
+                             (default adaptive; Windows has fixed only)
+  --polling-rate HZ          most cursor moves per second sent to the client;
+                             the starting rate in adaptive mode (default 1000)
+  --min-polling-rate HZ      lowest rate adaptive mode may pick (default 250)
+  --max-polling-rate HZ      highest rate adaptive mode may pick (default 2000)
+  --no-tray                  run without a tray icon
+  --settings                 open the settings window
+  --version                  print the version
+  --help                     print this help";
 
-struct Config {
-    listen: String,
-    upstream: SocketAddr,
-    adaptive: bool,
-    interval_us: u64,
-    min_us: u64,
-    max_us: u64,
-    client_process: String,
-    compositor: String,
-    source: String,
+#[derive(Debug, Default, PartialEq)]
+struct Args {
+    cli: RawConfig,
+    config: Option<PathBuf>,
+    settings: bool,
 }
 
+#[derive(Debug, PartialEq)]
 enum Exit {
     Usage(String),
+    Help,
     Version,
 }
 
-fn ms_to_us(name: &str, ms: f64) -> Result<u64, String> {
-    if !(0.0..=1000.0).contains(&ms) {
-        return Err(format!("{name} out of range (0 to 1000 ms): {ms}"));
-    }
-    Ok((ms * 1000.0).round() as u64)
+fn rate(flag: &str, v: String) -> Result<u32, Exit> {
+    config::parse_rate(flag, &v).map_err(Exit::Usage)
 }
 
-fn parse_ms(name: &str, v: &str) -> Result<f64, String> {
-    v.parse()
-        .map_err(|_| format!("{name} is not a number: {v}"))
-}
-
-fn parse_args() -> Result<Config, Exit> {
-    let mut cli = FileConfig::default();
-    let mut config_path: Option<PathBuf> = None;
-    let mut args = std::env::args().skip(1);
+fn parse_args(argv: impl IntoIterator<Item = String>) -> Result<Args, Exit> {
+    let mut out = Args::default();
+    let mut seen: Vec<String> = Vec::new();
+    let mut args = argv.into_iter();
     while let Some(flag) = args.next() {
+        if seen.contains(&flag) {
+            return Err(Exit::Usage(format!("{flag} is given more than once")));
+        }
+        seen.push(flag.clone());
         let mut value = || {
             args.next()
                 .ok_or_else(|| Exit::Usage(format!("{flag} needs a value")))
         };
         match flag.as_str() {
-            "--config" => config_path = Some(PathBuf::from(value()?)),
-            "--listen" => cli.listen = Some(value()?),
-            "--upstream" => cli.upstream = Some(value()?),
-            "--mode" => cli.mode = Some(value()?),
-            "--interval-ms" => {
-                cli.interval_ms = Some(parse_ms(&flag, &value()?).map_err(Exit::Usage)?)
-            }
-            "--min-ms" => cli.min_ms = Some(parse_ms(&flag, &value()?).map_err(Exit::Usage)?),
-            "--max-ms" => cli.max_ms = Some(parse_ms(&flag, &value()?).map_err(Exit::Usage)?),
-            "--client-process" => cli.client_process = Some(value()?),
-            "--compositor" => cli.compositor = Some(value()?),
+            "--config" => out.config = Some(PathBuf::from(value()?)),
+            "--listen" => out.cli.listen = Some(value()?),
+            "--upstream" => out.cli.upstream = Some(value()?),
+            "--mode" => out.cli.mode = Some(value()?),
+            "--polling-rate" => out.cli.polling_rate = Some(rate(&flag, value()?)?),
+            "--min-polling-rate" => out.cli.min_polling_rate = Some(rate(&flag, value()?)?),
+            "--max-polling-rate" => out.cli.max_polling_rate = Some(rate(&flag, value()?)?),
+            "--no-tray" => {}
+            "--settings" => out.settings = true,
             "-V" | "--version" => return Err(Exit::Version),
-            "-h" | "--help" => return Err(Exit::Usage(String::new())),
+            "-h" | "--help" => return Err(Exit::Help),
             _ => return Err(Exit::Usage(format!("unknown option {flag}"))),
         }
     }
-
-    // An explicit --config must exist; the default path is optional.
-    let (file, source) = match config_path {
-        Some(path) => (
-            config::load(&path).map_err(Exit::Usage)?,
-            path.display().to_string(),
-        ),
-        None => match config::default_path() {
-            Some(path) if path.exists() => (
-                config::load(&path).map_err(Exit::Usage)?,
-                path.display().to_string(),
-            ),
-            _ => (FileConfig::default(), "command line only".to_string()),
-        },
-    };
-    merge(cli, file, source).map_err(Exit::Usage)
-}
-
-fn merge(cli: FileConfig, file: FileConfig, source: String) -> Result<Config, String> {
-    let listen = cli
-        .listen
-        .or(file.listen)
-        .unwrap_or_else(|| "127.0.0.1:24800".into());
-    let adaptive = match cli.mode.or(file.mode).as_deref() {
-        None | Some("adaptive") => true,
-        Some("fixed") => false,
-        Some(other) => return Err(format!("unknown mode {other} (adaptive or fixed)")),
-    };
-    let mut interval_us = ms_to_us(
-        "interval_ms",
-        cli.interval_ms.or(file.interval_ms).unwrap_or(4.0),
-    )?;
-    let min_us = ms_to_us("min_ms", cli.min_ms.or(file.min_ms).unwrap_or(1.0))?;
-    let max_us = ms_to_us("max_ms", cli.max_ms.or(file.max_ms).unwrap_or(16.0))?;
-    if min_us > max_us {
-        return Err("min_ms is larger than max_ms".into());
-    }
-    if adaptive {
-        interval_us = interval_us.clamp(min_us, max_us);
-    }
-    let upstream = cli
-        .upstream
-        .or(file.upstream)
-        .ok_or("upstream is required: set it in the config file or pass --upstream")?;
-    let upstream = upstream
-        .to_socket_addrs()
-        .map_err(|e| format!("cannot resolve {upstream}: {e}"))?
-        .next()
-        .ok_or(format!("cannot resolve {upstream}"))?;
-    Ok(Config {
-        listen,
-        upstream,
-        adaptive,
-        interval_us,
-        min_us,
-        max_us,
-        client_process: cli
-            .client_process
-            .or(file.client_process)
-            .unwrap_or_else(|| "synergy-core".into()),
-        compositor: cli
-            .compositor
-            .or(file.compositor)
-            .unwrap_or_else(|| "gnome-shell".into()),
-        source,
-    })
+    Ok(out)
 }
 
 fn main() -> ExitCode {
-    let cfg = match parse_args() {
-        Ok(c) => c,
+    let args = match parse_args(std::env::args().skip(1)) {
+        Ok(a) => a,
         Err(Exit::Version) => {
             println!("synergy-middle {}", env!("CARGO_PKG_VERSION"));
             return ExitCode::SUCCESS;
         }
+        Err(Exit::Help) => {
+            println!("{USAGE}");
+            return ExitCode::SUCCESS;
+        }
         Err(Exit::Usage(e)) => {
-            if e.is_empty() {
-                println!("{USAGE}");
-                return ExitCode::SUCCESS;
-            }
             eprintln!("{e}");
             eprintln!("{USAGE}");
             return ExitCode::from(2);
         }
     };
-    let listener = match TcpListener::bind(&cfg.listen) {
+    if args.settings {
+        eprintln!("--settings is not implemented yet");
+        return ExitCode::FAILURE;
+    }
+
+    let (file, path) = match config::load_file(args.config.as_deref()) {
+        Ok(f) => f,
+        Err(e) => {
+            eprintln!("{e}");
+            return ExitCode::from(2);
+        }
+    };
+    let source = match &path {
+        Some(p) => p.display().to_string(),
+        None => "command line only".to_string(),
+    };
+    let cfg = match config::resolve(args.cli, file) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("invalid settings ({source}): {e}");
+            return ExitCode::from(2);
+        }
+    };
+
+    let listener = match TcpListener::bind(cfg.listen) {
         Ok(l) => l,
         Err(e) => {
             eprintln!("cannot listen on {}: {e}", cfg.listen);
             return ExitCode::FAILURE;
         }
     };
-    let interval_us = Arc::new(AtomicU64::new(cfg.interval_us));
+    let interval_us = Arc::new(AtomicU64::new(config::interval_us(cfg.polling_rate)));
     let moves_in = Arc::new(AtomicU64::new(0));
     eprintln!(
         "synergy-middle {} settings from {}",
         env!("CARGO_PKG_VERSION"),
-        cfg.source
+        source
     );
     eprintln!(
-        "listening on {} -> {} mode {} interval {:.2}ms",
+        "listening on {} -> {} mode {} polling rate {}Hz",
         cfg.listen,
         cfg.upstream,
-        if cfg.adaptive { "adaptive" } else { "fixed" },
-        cfg.interval_us as f64 / 1000.0
+        cfg.mode.as_str(),
+        cfg.polling_rate
     );
-    if cfg.adaptive {
+    if cfg.mode == Mode::Adaptive {
+        let (client_process, compositor) = ("synergy-core", "gnome-shell");
         eprintln!(
-            "adapting in steps between {:.2}ms and {:.2}ms from the {} backlog of {}",
-            cfg.min_us as f64 / 1000.0,
-            cfg.max_us as f64 / 1000.0,
-            cfg.compositor,
-            cfg.client_process
+            "adapting in steps between {}Hz and {}Hz from the {} backlog of {}",
+            cfg.min_polling_rate, cfg.max_polling_rate, compositor, client_process
         );
         adapt::spawn(
             Arc::clone(&interval_us),
             Arc::clone(&moves_in),
-            Controller::new(cfg.min_us, cfg.max_us, cfg.interval_us),
-            Probe::new(&cfg.client_process, &cfg.compositor),
+            Controller::new(cfg.min_polling_rate, cfg.max_polling_rate, cfg.polling_rate),
+            Probe::new(client_process, compositor),
         );
     }
 
@@ -216,12 +169,30 @@ fn main() -> ExitCode {
             .peer_addr()
             .map(|a| a.to_string())
             .unwrap_or_default();
-        let upstream = cfg.upstream;
+        let upstream = cfg.upstream.clone();
+        let listen = cfg.listen;
         let interval_us = Arc::clone(&interval_us);
         let moves_in = Arc::clone(&moves_in);
         thread::spawn(move || {
             eprintln!("client {peer} connected");
-            match relay::serve(client, upstream, interval_us, moves_in) {
+            let addr = match upstream.to_socket_addrs().map(|mut a| a.next()) {
+                Ok(Some(a)) => a,
+                Ok(None) => {
+                    eprintln!("client {peer} ended: no address for {upstream}");
+                    return;
+                }
+                Err(e) => {
+                    eprintln!("client {peer} ended: cannot resolve {upstream}: {e}");
+                    return;
+                }
+            };
+            if config::reaches_listen(listen, addr) {
+                eprintln!(
+                    "client {peer} closed: upstream resolves to our own listen address ({upstream} is {addr})"
+                );
+                return;
+            }
+            match relay::serve(client, addr, interval_us, moves_in) {
                 Ok(s) => eprintln!(
                     "client {peer} closed: moves received {} sent {}",
                     s.received, s.sent
@@ -231,4 +202,84 @@ fn main() -> ExitCode {
         });
     }
     ExitCode::SUCCESS
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(args: &[&str]) -> Result<Args, Exit> {
+        parse_args(args.iter().map(|s| s.to_string()))
+    }
+
+    #[test]
+    fn reads_every_option() {
+        let a = parse(&[
+            "--config",
+            "c.yaml",
+            "--listen",
+            "127.0.0.1:24801",
+            "--upstream",
+            "192.0.2.10:24800",
+            "--mode",
+            "adaptive",
+            "--polling-rate",
+            "500",
+            "--min-polling-rate",
+            "250",
+            "--max-polling-rate",
+            "2000",
+            "--no-tray",
+        ])
+        .unwrap();
+        assert_eq!(
+            a,
+            Args {
+                cli: RawConfig {
+                    listen: Some("127.0.0.1:24801".into()),
+                    upstream: Some("192.0.2.10:24800".into()),
+                    mode: Some("adaptive".into()),
+                    polling_rate: Some(500),
+                    min_polling_rate: Some(250),
+                    max_polling_rate: Some(2000),
+                },
+                config: Some(PathBuf::from("c.yaml")),
+                settings: false,
+            }
+        );
+        assert!(parse(&["--settings"]).unwrap().settings);
+    }
+
+    #[test]
+    fn the_same_option_twice_is_an_error() {
+        for args in [
+            &["--polling-rate", "250", "--polling-rate", "500"][..],
+            &["--no-tray", "--no-tray"],
+            &["--upstream", "a:1", "--upstream", "a:1"],
+        ] {
+            match parse(args) {
+                Err(Exit::Usage(e)) => assert!(e.contains("more than once"), "{e}"),
+                other => panic!("{args:?} -> {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn bad_rates_and_options_are_errors() {
+        for bad in ["0", "124", "126", "250.0", "0x7D", "0o175", "-250", "8001"] {
+            match parse(&["--polling-rate", bad]) {
+                Err(Exit::Usage(e)) => {
+                    assert!(e.contains("125, 250, 500, 1000, 2000, 4000, 8000"), "{e}")
+                }
+                other => panic!("{bad} -> {other:?}"),
+            }
+        }
+        assert!(matches!(
+            parse(&["--interval-ms", "4"]),
+            Err(Exit::Usage(_))
+        ));
+        assert!(matches!(parse(&["--polling-rate"]), Err(Exit::Usage(_))));
+        assert_eq!(parse(&["--help"]), Err(Exit::Help));
+        assert_eq!(parse(&["-V"]), Err(Exit::Version));
+    }
 }
