@@ -6,6 +6,7 @@ description = "Local relay that rate-limits Synergy cursor moves for a Wayland c
 license = "Apache-2.0"
 
 [dependencies]
+yaml-rust2 = { version = "0.13", default-features = false }
 
 [profile.release]
 opt-level = 3

@@ -1,5 +1,6 @@
 pub mod adapt;
 pub mod coalesce;
+pub mod config;
 pub mod diag;
 pub mod frame;
 pub mod relay;
