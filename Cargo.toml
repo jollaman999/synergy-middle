@@ -1,0 +1,12 @@
+[package]
+name = "synergy-middle"
+version = "0.1.0"
+edition = "2024"
+description = "Local relay that rate-limits Synergy cursor moves for a Wayland client"
+license = "Apache-2.0"
+
+[dependencies]
+
+[profile.release]
+opt-level = 3
+lto = true
