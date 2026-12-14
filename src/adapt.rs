@@ -2,7 +2,9 @@
 //!
 //! The Synergy client hands cursor moves to the compositor over a libei
 //! socket. When the compositor falls behind, unread bytes pile up on its end
-//! of that socket. `ss` reports that queue (Recv-Q) without extra privileges.
+//! of that socket. `ss -xp` finds that socket once per connection; after
+//! that the queue (Recv-Q) is read through NETLINK_SOCK_DIAG, which needs
+//! no extra privileges.
 //!
 //! A changing interval is itself visible as uneven motion, so the interval
 //! moves rarely and in fixed steps: the backlog is sampled every 100 ms, a
@@ -15,6 +17,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
+
+use crate::diag::SockDiag;
 
 const TICK: Duration = Duration::from_millis(100);
 const WINDOW_TICKS: u32 = 50;
@@ -195,6 +199,7 @@ pub struct Probe {
     compositor: String,
     inodes: Vec<u64>,
     discovered: Option<Instant>,
+    diag: Option<SockDiag>,
 }
 
 impl Probe {
@@ -204,6 +209,7 @@ impl Probe {
             compositor: compositor.to_string(),
             inodes: Vec::new(),
             discovered: None,
+            diag: None,
         }
     }
 
@@ -225,15 +231,35 @@ impl Probe {
         if self.inodes.is_empty() {
             return None;
         }
-        let backlog = backlog_of(&run_ss(&["-xn"])?, &self.inodes);
+        let backlog = self.read_backlog();
         if backlog.is_none() {
             // The client reconnected and got a new socket: look again now
             // instead of waiting out the rediscovery delay.
             self.inodes.clear();
             self.discover();
-            return backlog_of(&run_ss(&["-xn"])?, &self.inodes);
+            return self.read_backlog();
         }
         backlog
+    }
+
+    /// Sum of unread bytes over the known inodes, `None` if any is gone.
+    fn read_backlog(&mut self) -> Option<u64> {
+        if self.diag.is_none() {
+            self.diag = SockDiag::open().ok();
+        }
+        let diag = self.diag.as_mut()?;
+        let mut total = 0u64;
+        for &ino in &self.inodes {
+            match diag.recv_queue(u32::try_from(ino).ok()?) {
+                Ok(Some(q)) => total += u64::from(q),
+                Ok(None) => return None,
+                Err(_) => {
+                    self.diag = None;
+                    return None;
+                }
+            }
+        }
+        (!self.inodes.is_empty()).then_some(total)
     }
 }
 

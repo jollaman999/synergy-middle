@@ -45,7 +45,9 @@ Turning it off made the pointer speed the same at every polling rate.
 - A burst that arrives after a network stall collapses to its newest move, so
   the cursor jumps to where it should be instead of replaying the backlog.
 - Adaptive mode (default): every 100 ms the relay reads the unread bytes
-  (Recv-Q) on gnome-shell's end of the client's libei socket with `ss`.
+  (Recv-Q) on gnome-shell's end of the client's libei socket. It finds that
+  socket with `ss -xp` once per connection and then asks the kernel for that
+  one socket through NETLINK_SOCK_DIAG, so polling stays cheap.
   A changing interval is itself visible as uneven motion, so the interval
   changes rarely and in fixed steps (1, 2, 3, 4, 6, 8, 12, 16 ms, limited by
   `--min-ms` and `--max-ms`). Once per 5 s window, counting only samples
@@ -65,7 +67,7 @@ cargo test
 cargo install --path . --root ~/.local
 mkdir -p ~/.config/systemd/user
 cp contrib/synergy-middle.service ~/.config/systemd/user/
-# edit --upstream in the unit if the server address differs
+# replace SERVER_HOST in the unit with your Synergy server address
 systemctl --user daemon-reload
 systemctl --user enable --now synergy-middle
 ```
