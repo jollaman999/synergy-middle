@@ -1,3 +1,5 @@
+[English](README.md) | [한국어](README.ko.md)
+
 # synergy-middle
 
 Use Synergy with your high-end, high polling rate mouse.
@@ -54,8 +56,8 @@ Turning it off made the pointer speed the same at every polling rate.
   taken while the cursor was moving: a backlog in 10% or more of them moves
   one step slower; three windows in a row with no backlog move one step
   faster. Windows with little movement change nothing. Each change is logged.
-- Every minute it logs how many moves came in and went out and the interval
-  range it used.
+- Every minute it logs how many moves came in and went out and the current
+  interval.
 
 Only plain TCP is supported. With TLS enabled in Synergy the relay cannot read
 the stream.
