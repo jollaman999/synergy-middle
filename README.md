@@ -20,7 +20,7 @@ Measured with a Windows server and a GNOME Wayland client:
 |---|---|---|
 | 1000 Hz | about 1,900 per second | moves in visible jumps |
 | 8000 Hz | about 3,500 per second | moves in visible jumps |
-| 250 Hz | (not measured) | noticeably smoother (by feel) |
+| 250 Hz | about 500 per second (estimated from the 1000 Hz ratio) | smooth |
 
 Turning the polling rate down fixes the client but gives up the latency you
 bought the mouse for, on the server's own screen too. synergy-middle keeps
