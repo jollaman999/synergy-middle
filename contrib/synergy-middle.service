@@ -1,0 +1,12 @@
+[Unit]
+Description=Synergy relay that thins out cursor moves for the local client
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+ExecStart=%h/.local/bin/synergy-middle --listen 127.0.0.1:24800 --upstream SERVER_HOST:24800
+Restart=always
+RestartSec=1
+
+[Install]
+WantedBy=default.target
