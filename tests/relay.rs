@@ -25,7 +25,9 @@ fn setup(interval_us: u64) -> (TcpStream, TcpStream) {
     });
     let client = TcpStream::connect(relay_addr).unwrap();
     let (server, _) = server_l.accept().unwrap();
-    client.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    client
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
     (client, server)
 }
 
@@ -67,7 +69,11 @@ fn moves_are_thinned_and_order_is_kept() {
     assert_eq!(frames[0], hello);
 
     let click_at = frames.iter().position(|f| *f == click).unwrap();
-    assert_eq!(frames[click_at - 1], abs_move(199, 199), "click must follow the newest move");
+    assert_eq!(
+        frames[click_at - 1],
+        abs_move(199, 199),
+        "click must follow the newest move"
+    );
     assert_eq!(frames[click_at + 1], abs_move(500, 500));
 
     let moves = frames.iter().filter(|f| is_abs_move(f)).count();
@@ -89,7 +95,9 @@ fn client_bytes_reach_server_unchanged() {
     let msg = encode(b"DINF\x00\x00\x00\x00\x07\x80\x04\x38\x00\x00\x00\x00\x00\x00");
     client.write_all(&msg).unwrap();
     let mut got = vec![0u8; msg.len()];
-    server.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    server
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
     server.read_exact(&mut got).unwrap();
     assert_eq!(got, msg);
 }

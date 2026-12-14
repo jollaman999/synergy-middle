@@ -191,7 +191,9 @@ fn find_pid(comm: &str) -> Option<u32> {
 
 fn run_ss(args: &[&str]) -> Option<String> {
     let out = Command::new("ss").args(args).output().ok()?;
-    out.status.success().then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+    out.status
+        .success()
+        .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
 pub struct Probe {
@@ -339,7 +341,10 @@ u_str ESTAB 7 0 * 111 * 222 users:((\"gnome-shell\",pid=3502,fd=41))
 
     #[test]
     fn finds_only_the_pathless_compositor_peer() {
-        assert_eq!(find_compositor_inodes(SS_XPN, 72154, "gnome-shell"), vec![307551]);
+        assert_eq!(
+            find_compositor_inodes(SS_XPN, 72154, "gnome-shell"),
+            vec![307551]
+        );
         assert!(find_compositor_inodes(SS_XPN, 1, "gnome-shell").is_empty());
     }
 
@@ -381,7 +386,11 @@ u_str ESTAB 7 0 * 111 * 222 users:((\"gnome-shell\",pid=3502,fd=41))
         let mut c = Controller::new(1000, 16000, 4000);
         assert_eq!(window(&mut c, 40, 0), None);
         assert_eq!(window(&mut c, 40, 0), None);
-        assert_eq!(window(&mut c, 40, 1), None, "one stray sample resets the run");
+        assert_eq!(
+            window(&mut c, 40, 1),
+            None,
+            "one stray sample resets the run"
+        );
         window(&mut c, 40, 0);
         window(&mut c, 40, 0);
         assert_eq!(c.current_us(), 4000);

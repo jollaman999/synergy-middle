@@ -67,7 +67,10 @@ mod tests {
         let mut c = Coalescer::new();
         let t0 = Instant::now();
         c.on_move(abs_move(1, 1));
-        assert_eq!(c.on_tick(t0 + Duration::from_millis(1), IV), Some(abs_move(1, 1)));
+        assert_eq!(
+            c.on_tick(t0 + Duration::from_millis(1), IV),
+            Some(abs_move(1, 1))
+        );
     }
 
     #[test]
