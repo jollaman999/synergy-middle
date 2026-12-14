@@ -3,8 +3,11 @@
 //! The Synergy client hands cursor moves to the compositor over a libei
 //! socket. When the compositor falls behind, unread bytes pile up on its end
 //! of that socket. `ss` reports that queue (Recv-Q) without extra privileges.
-//! A non-empty queue widens the interval; a quiet stretch narrows it again,
-//! so the interval settles at the shortest gap the compositor absorbs.
+//!
+//! A changing interval is itself visible as uneven motion, so the interval
+//! moves rarely and in fixed steps: the backlog is sampled every 100 ms, a
+//! verdict is taken once per 5 s window from the samples taken while the
+//! cursor was moving, and the interval moves at most one step per window.
 
 use std::collections::HashSet;
 use std::process::Command;
@@ -14,45 +17,107 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 const TICK: Duration = Duration::from_millis(100);
+const WINDOW_TICKS: u32 = 50;
 const REDISCOVER: Duration = Duration::from_secs(10);
 const LOG_EVERY: Duration = Duration::from_secs(60);
-/// Quiet ticks in a row before the interval may shrink.
-const QUIET_TICKS: u32 = 10;
-const STEP_DOWN_US: u64 = 250;
+
+/// Intervals the controller may pick, in microseconds.
+pub const LEVELS_US: [u64; 8] = [1000, 2000, 3000, 4000, 6000, 8000, 12000, 16000];
+/// A window counts only if the cursor moved in at least this many ticks.
+const MIN_ACTIVE_TICKS: u32 = 10;
+/// Step up when this share of active ticks saw a backlog.
+const UP_RATIO: f64 = 0.10;
+/// Step down after this many active windows in a row without any backlog.
+const CLEAN_WINDOWS_DOWN: u32 = 3;
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct Change {
+    pub from_us: u64,
+    pub to_us: u64,
+    pub busy: u32,
+    pub active: u32,
+}
 
 pub struct Controller {
-    pub min_us: u64,
-    pub max_us: u64,
-    quiet: u32,
+    levels: Vec<u64>,
+    idx: usize,
+    ticks: u32,
+    active: u32,
+    busy: u32,
+    clean_windows: u32,
 }
 
 impl Controller {
-    pub fn new(min_us: u64, max_us: u64) -> Self {
+    /// Uses the steps within `min_us..=max_us` and starts at the step
+    /// closest to `start_us`.
+    pub fn new(min_us: u64, max_us: u64, start_us: u64) -> Self {
+        let mut levels: Vec<u64> = LEVELS_US
+            .iter()
+            .copied()
+            .filter(|l| (min_us..=max_us).contains(l))
+            .collect();
+        if levels.is_empty() {
+            levels.push(start_us.clamp(min_us, max_us));
+        }
+        let idx = (0..levels.len())
+            .min_by_key(|&i| levels[i].abs_diff(start_us))
+            .unwrap_or(0);
         Self {
-            min_us,
-            max_us,
-            quiet: 0,
+            levels,
+            idx,
+            ticks: 0,
+            active: 0,
+            busy: 0,
+            clean_windows: 0,
         }
     }
 
-    /// Next interval given the current one and the observed backlog.
-    /// `None` means the backlog could not be read; the interval stays.
-    pub fn step(&mut self, current_us: u64, backlog: Option<u64>) -> u64 {
-        match backlog {
-            Some(0) => {
-                self.quiet += 1;
-                if self.quiet >= QUIET_TICKS {
-                    self.quiet = 0;
-                    return current_us.saturating_sub(STEP_DOWN_US).max(self.min_us);
-                }
-                current_us
+    pub fn current_us(&self) -> u64 {
+        self.levels[self.idx]
+    }
+
+    /// Feeds one sample. `moving` says whether cursor moves arrived since
+    /// the last tick; `backlog` is `None` when it could not be read.
+    /// Returns the change made at the end of a window, if any.
+    pub fn tick(&mut self, moving: bool, backlog: Option<u64>) -> Option<Change> {
+        self.ticks += 1;
+        if moving && let Some(b) = backlog {
+            self.active += 1;
+            if b > 0 {
+                self.busy += 1;
             }
-            Some(_) => {
-                self.quiet = 0;
-                (current_us * 3 / 2).max(current_us + STEP_DOWN_US).min(self.max_us)
-            }
-            None => current_us,
         }
+        if self.ticks < WINDOW_TICKS {
+            return None;
+        }
+        let (active, busy) = (self.active, self.busy);
+        (self.ticks, self.active, self.busy) = (0, 0, 0);
+        if active < MIN_ACTIVE_TICKS {
+            return None;
+        }
+
+        let from_us = self.current_us();
+        if busy as f64 >= active as f64 * UP_RATIO {
+            self.clean_windows = 0;
+            if self.idx + 1 < self.levels.len() {
+                self.idx += 1;
+            }
+        } else if busy == 0 {
+            self.clean_windows += 1;
+            if self.clean_windows >= CLEAN_WINDOWS_DOWN {
+                self.clean_windows = 0;
+                self.idx = self.idx.saturating_sub(1);
+            }
+        } else {
+            self.clean_windows = 0;
+        }
+        let to_us = self.current_us();
+        (to_us != from_us).then_some(Change {
+            from_us,
+            to_us,
+            busy,
+            active,
+        })
     }
 }
 
@@ -172,40 +237,61 @@ impl Probe {
     }
 }
 
-/// Runs the controller loop on its own thread.
-pub fn spawn(interval_us: Arc<AtomicU64>, mut ctl: Controller, mut probe: Probe) {
+fn ms(us: u64) -> f64 {
+    us as f64 / 1000.0
+}
+
+/// Runs the controller loop on its own thread. `moves_in` counts cursor
+/// moves received from the server across all connections.
+pub fn spawn(
+    interval_us: Arc<AtomicU64>,
+    moves_in: Arc<AtomicU64>,
+    mut ctl: Controller,
+    mut probe: Probe,
+) {
+    interval_us.store(ctl.current_us(), Ordering::Relaxed);
     thread::spawn(move || {
         let mut next_log = Instant::now() + LOG_EVERY;
-        let (mut ticks, mut busy, mut blind, mut max_backlog) = (0u32, 0u32, 0u32, 0u64);
-        let (mut lo, mut hi) = (u64::MAX, 0u64);
+        let mut last_moves = moves_in.load(Ordering::Relaxed);
+        let (mut ticks, mut active, mut busy, mut blind, mut max_backlog) =
+            (0u32, 0u32, 0u32, 0u32, 0u64);
         loop {
             thread::sleep(TICK);
             let backlog = probe.sample();
-            let cur = interval_us.load(Ordering::Relaxed);
-            let next = ctl.step(cur, backlog);
-            interval_us.store(next, Ordering::Relaxed);
+            let moves = moves_in.load(Ordering::Relaxed);
+            let moving = moves != last_moves;
+            last_moves = moves;
+
+            if let Some(c) = ctl.tick(moving, backlog) {
+                interval_us.store(c.to_us, Ordering::Relaxed);
+                eprintln!(
+                    "interval {:.2}ms -> {:.2}ms (backlog in {}/{} moving samples)",
+                    ms(c.from_us),
+                    ms(c.to_us),
+                    c.busy,
+                    c.active
+                );
+            }
 
             ticks += 1;
             match backlog {
-                Some(b) if b > 0 => {
-                    busy += 1;
-                    max_backlog = max_backlog.max(b);
-                }
                 None => blind += 1,
+                Some(b) if moving => {
+                    active += 1;
+                    if b > 0 {
+                        busy += 1;
+                        max_backlog = max_backlog.max(b);
+                    }
+                }
                 _ => {}
             }
-            (lo, hi) = (lo.min(next), hi.max(next));
-
             if Instant::now() >= next_log {
                 eprintln!(
-                    "adapt last {}s: interval {:.2}..{:.2}ms now {:.2}ms, backlog seen {busy}/{ticks} max {max_backlog}B, unreadable {blind}/{ticks}",
+                    "adapt last {}s: interval {:.2}ms, backlog in {busy}/{active} moving samples max {max_backlog}B, unreadable {blind}/{ticks}",
                     LOG_EVERY.as_secs(),
-                    lo as f64 / 1000.0,
-                    hi as f64 / 1000.0,
-                    next as f64 / 1000.0
+                    ms(ctl.current_us())
                 );
-                (ticks, busy, blind, max_backlog) = (0, 0, 0, 0);
-                (lo, hi) = (u64::MAX, 0);
+                (ticks, active, busy, blind, max_backlog) = (0, 0, 0, 0, 0);
                 next_log += LOG_EVERY;
             }
         }
@@ -237,21 +323,67 @@ u_str ESTAB 7 0 * 111 * 222 users:((\"gnome-shell\",pid=3502,fd=41))
         assert_eq!(backlog_of(SS_XPN, &[999]), None);
     }
 
+    /// Feeds one full window; `busy` of the moving ticks see a backlog.
+    fn window(c: &mut Controller, moving: u32, busy: u32) -> Option<Change> {
+        let mut last = None;
+        for i in 0..WINDOW_TICKS {
+            let mv = i < moving;
+            let b = if mv && i < busy { 52 } else { 0 };
+            last = c.tick(mv, Some(b));
+        }
+        last
+    }
+
     #[test]
-    fn backlog_widens_and_quiet_narrows() {
-        let mut c = Controller::new(1000, 16000);
-        assert_eq!(c.step(4000, Some(52)), 6000);
-        assert_eq!(c.step(15000, Some(1)), 16000);
-        let mut cur = 4000;
-        for _ in 0..QUIET_TICKS {
-            cur = c.step(cur, Some(0));
+    fn starts_at_closest_step_within_bounds() {
+        assert_eq!(Controller::new(1000, 16000, 4000).current_us(), 4000);
+        assert_eq!(Controller::new(1000, 16000, 5000).current_us(), 4000);
+        assert_eq!(Controller::new(3000, 8000, 1000).current_us(), 3000);
+    }
+
+    #[test]
+    fn steps_up_one_level_per_busy_window() {
+        let mut c = Controller::new(1000, 16000, 4000);
+        let change = window(&mut c, 40, 4).unwrap();
+        assert_eq!((change.from_us, change.to_us), (4000, 6000));
+        window(&mut c, 40, 40);
+        assert_eq!(c.current_us(), 8000);
+    }
+
+    #[test]
+    fn steps_down_only_after_three_clean_windows() {
+        let mut c = Controller::new(1000, 16000, 4000);
+        assert_eq!(window(&mut c, 40, 0), None);
+        assert_eq!(window(&mut c, 40, 0), None);
+        assert_eq!(window(&mut c, 40, 1), None, "one stray sample resets the run");
+        window(&mut c, 40, 0);
+        window(&mut c, 40, 0);
+        assert_eq!(c.current_us(), 4000);
+        window(&mut c, 40, 0);
+        assert_eq!(c.current_us(), 3000);
+    }
+
+    #[test]
+    fn idle_and_unreadable_windows_change_nothing() {
+        let mut c = Controller::new(1000, 16000, 4000);
+        for _ in 0..5 {
+            assert_eq!(window(&mut c, 5, 5), None);
         }
-        assert_eq!(cur, 3750);
-        assert_eq!(c.step(1100, None), 1100);
-        let mut low = 1100;
-        for _ in 0..QUIET_TICKS {
-            low = c.step(low, Some(0));
+        for _ in 0..WINDOW_TICKS {
+            c.tick(true, None);
         }
-        assert_eq!(low, 1000);
+        assert_eq!(c.current_us(), 4000);
+    }
+
+    #[test]
+    fn stays_within_bounds() {
+        let mut c = Controller::new(1000, 16000, 16000);
+        window(&mut c, 50, 50);
+        assert_eq!(c.current_us(), 16000);
+        let mut c = Controller::new(1000, 16000, 1000);
+        for _ in 0..6 {
+            window(&mut c, 50, 0);
+        }
+        assert_eq!(c.current_us(), 1000);
     }
 }

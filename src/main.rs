@@ -112,6 +112,7 @@ fn main() -> ExitCode {
         }
     };
     let interval_us = Arc::new(AtomicU64::new(cfg.interval_us));
+    let moves_in = Arc::new(AtomicU64::new(0));
     eprintln!(
         "listening on {} -> {} mode {} interval {:.2}ms",
         cfg.listen,
@@ -121,7 +122,7 @@ fn main() -> ExitCode {
     );
     if cfg.adaptive {
         eprintln!(
-            "adapting between {:.2}ms and {:.2}ms from the {} backlog of {}",
+            "adapting in steps between {:.2}ms and {:.2}ms from the {} backlog of {}",
             cfg.min_us as f64 / 1000.0,
             cfg.max_us as f64 / 1000.0,
             cfg.compositor,
@@ -129,7 +130,8 @@ fn main() -> ExitCode {
         );
         adapt::spawn(
             Arc::clone(&interval_us),
-            Controller::new(cfg.min_us, cfg.max_us),
+            Arc::clone(&moves_in),
+            Controller::new(cfg.min_us, cfg.max_us, cfg.interval_us),
             Probe::new(&cfg.client_process, &cfg.compositor),
         );
     }
@@ -145,9 +147,10 @@ fn main() -> ExitCode {
         let peer = client.peer_addr().map(|a| a.to_string()).unwrap_or_default();
         let upstream = cfg.upstream;
         let interval_us = Arc::clone(&interval_us);
+        let moves_in = Arc::clone(&moves_in);
         thread::spawn(move || {
             eprintln!("client {peer} connected");
-            match relay::serve(client, upstream, interval_us) {
+            match relay::serve(client, upstream, interval_us, moves_in) {
                 Ok(s) => eprintln!(
                     "client {peer} closed: moves received {} sent {}",
                     s.received, s.sent

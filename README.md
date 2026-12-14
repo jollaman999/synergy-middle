@@ -45,9 +45,13 @@ Turning it off made the pointer speed the same at every polling rate.
 - A burst that arrives after a network stall collapses to its newest move, so
   the cursor jumps to where it should be instead of replaying the backlog.
 - Adaptive mode (default): every 100 ms the relay reads the unread bytes
-  (Recv-Q) on gnome-shell's end of the client's libei socket with `ss`. A
-  backlog widens the interval by half; one second without backlog narrows it
-  by 0.25 ms. The interval stays between `--min-ms` and `--max-ms`.
+  (Recv-Q) on gnome-shell's end of the client's libei socket with `ss`.
+  A changing interval is itself visible as uneven motion, so the interval
+  changes rarely and in fixed steps (1, 2, 3, 4, 6, 8, 12, 16 ms, limited by
+  `--min-ms` and `--max-ms`). Once per 5 s window, counting only samples
+  taken while the cursor was moving: a backlog in 10% or more of them moves
+  one step slower; three windows in a row with no backlog move one step
+  faster. Windows with little movement change nothing. Each change is logged.
 - Every minute it logs how many moves came in and went out and the interval
   range it used.
 

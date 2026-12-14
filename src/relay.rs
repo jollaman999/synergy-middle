@@ -26,6 +26,7 @@ pub fn serve(
     client: TcpStream,
     upstream: SocketAddr,
     interval_us: Arc<AtomicU64>,
+    moves_in: Arc<AtomicU64>,
 ) -> io::Result<Stats> {
     let server = TcpStream::connect_timeout(&upstream, Duration::from_secs(5))?;
     client.set_nodelay(true)?;
@@ -40,7 +41,7 @@ pub fn serve(
         let _ = from.shutdown(Shutdown::Both);
     });
 
-    let result = downward(&server, &client, &interval_us);
+    let result = downward(&server, &client, &interval_us, &moves_in);
     let _ = server.shutdown(Shutdown::Both);
     let _ = client.shutdown(Shutdown::Both);
     let _ = upward.join();
@@ -51,6 +52,7 @@ fn downward(
     mut server: &TcpStream,
     mut client: &TcpStream,
     interval_us: &AtomicU64,
+    moves_in: &AtomicU64,
 ) -> io::Result<Stats> {
     let mut frames = FrameBuf::new();
     let mut moves = Coalescer::new();
@@ -76,6 +78,7 @@ fn downward(
                     .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?
                 {
                     if is_abs_move(&frame) {
+                        moves_in.fetch_add(1, Ordering::Relaxed);
                         moves.on_move(frame);
                     } else {
                         if let Some(m) = moves.flush(Instant::now()) {

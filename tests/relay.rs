@@ -16,7 +16,12 @@ fn setup(interval_us: u64) -> (TcpStream, TcpStream) {
     let relay_addr = relay_l.local_addr().unwrap();
     thread::spawn(move || {
         let (c, _) = relay_l.accept().unwrap();
-        let _ = relay::serve(c, upstream, Arc::new(AtomicU64::new(interval_us)));
+        let _ = relay::serve(
+            c,
+            upstream,
+            Arc::new(AtomicU64::new(interval_us)),
+            Arc::new(AtomicU64::new(0)),
+        );
     });
     let client = TcpStream::connect(relay_addr).unwrap();
     let (server, _) = server_l.accept().unwrap();
