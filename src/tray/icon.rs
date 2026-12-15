@@ -22,10 +22,10 @@ pub const VIEW: f32 = 256.0;
 pub const POINTER: [(f32, f32); 7] = [
     (56.0, 12.0),
     (56.0, 216.0),
-    (110.0, 161.0),
-    (136.0, 219.0),
-    (158.0, 210.0),
-    (132.0, 152.0),
+    (108.0, 163.0),
+    (129.0, 208.0),
+    (154.0, 196.0),
+    (134.0, 152.0),
     (196.0, 152.0),
 ];
 /// Width of the black edge, centred on the outline.
@@ -249,16 +249,16 @@ mod tests {
     fn tail_is_short_and_slim_but_kept_at_16_px() {
         let img = render(256, None);
         let white = (100..256)
-            .filter(|&x| img.pixel(x, 200) == [255, 255, 255, 255])
+            .filter(|&x| img.pixel(x, 185) == [255, 255, 255, 255])
             .count();
         assert!(
-            (10..=18).contains(&white),
+            (14..=24).contains(&white),
             "{white} px of white in the tail"
         );
         let below = |img: &Image, y: u32| (0..img.size).all(|x| img.pixel(x, y)[3] == 0);
-        assert!(below(&img, 232), "the tail ends above y 232");
+        assert!(below(&img, 224), "the tail ends above y 224");
         let img = render(16, None);
-        for y in 11..=13 {
+        for y in 10..=12 {
             let opaque = (6..16).filter(|&x| img.pixel(x, y)[3] >= 200).count();
             assert!(opaque >= 1, "row {y}: the tail is gone at 16 px");
         }
