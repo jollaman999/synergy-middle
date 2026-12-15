@@ -131,7 +131,8 @@ cd synergy-middle-v*-x86_64-linux
 
 1. 로그아웃하지 않고 한 번 띄웁니다: `~/.local/bin/synergy-middle &`
 2. 트레이 아이콘(또는 앱 메뉴)에서 설정을 열고 `upstream` 을 Synergy 서버
-   주소로 바꾼 뒤 저장합니다. 예: `192.0.2.10:24800`. 저장하면 바로 반영됩니다.
+   주소로 바꾼 뒤 저장합니다(Save 또는 Ctrl+S, Esc 는 창 닫기). 예: `192.0.2.10:24800`.
+   저장하면 바로 반영됩니다. 항목에 마우스를 올리면 자세한 설명이 나옵니다.
 3. Synergy 클라이언트의 서버 주소를 `127.0.0.1`(포트 24800)로 바꿉니다.
 
 트레이 아이콘은 StatusNotifierItem(KDE, XFCE, Cinnamon, MATE, LXQt, 그리고

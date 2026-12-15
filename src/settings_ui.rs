@@ -46,6 +46,20 @@ pub const SMOOTHING_HELP: &str = "Spreads moves the network delivers bunched up 
 pub const CLIPBOARD_LABEL: &str = "Share the clipboard";
 pub const CLIPBOARD_HELP: &str = "Text, HTML and images, both ways, through the desktop portal; \
      the server's size limit applies. The desktop asks once for permission. Files are not shared.";
+pub const UPSTREAM_SUMMARY: &str = "The Synergy server, as HOST:PORT.";
+pub const LISTEN_SUMMARY: &str = "Point the Synergy client here.";
+pub const ADAPTIVE_SUMMARY: &str = "Follows the client's backlog.";
+pub const FIXED_SUMMARY: &str = "Always the same rate.";
+pub const POLLING_RATE_SUMMARY: &str = "Most cursor moves sent per second.";
+pub const MIN_SUMMARY: &str = "The lowest rate adaptive mode picks.";
+pub const MAX_SUMMARY: &str = "The highest rate adaptive mode picks.";
+pub const SMOOTHING_SUMMARY: &str = "Evens out bursts, up to two ticks late.";
+pub const CLIPBOARD_SUMMARY: &str = "Text, HTML and images, via the portal.";
+pub const CONNECTION_SECTION: &str = "Connection";
+pub const CURSOR_SECTION: &str = "Cursor";
+pub const CLIPBOARD_SECTION: &str = "Clipboard";
+pub const SAVE_LABEL: &str = "Save";
+pub const CLOSE_LABEL: &str = "Close";
 pub const SAVED: &str = "Saved - applied by the running relay within a second";
 pub const CHANGED_ON_DISK: &str = "The config file changed on disk while you were editing. \
      Reload takes its values and drops your edits; Overwrite saves yours over it.";
@@ -223,6 +237,45 @@ pub fn save_form(path: &Path, form: &Form) -> Result<Settings, String> {
     Ok(s)
 }
 
+/// A row of the form an error can be shown at.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Field {
+    Upstream,
+    Listen,
+    Mode,
+    PollingRate,
+    Range,
+    Smoothing,
+    Clipboard,
+}
+
+impl Field {
+    /// The row an error from checking the form is about, from the key its
+    /// message starts with. Errors of the file carry its path first and
+    /// belong to no row.
+    pub fn of_error(e: &str) -> Option<Field> {
+        Some(match e.split_whitespace().next()? {
+            "upstream" => Field::Upstream,
+            "listen" => Field::Listen,
+            "mode" => Field::Mode,
+            "polling_rate" => Field::PollingRate,
+            "min_polling_rate" | "max_polling_rate" => Field::Range,
+            "smoothing" => Field::Smoothing,
+            "clipboard" => Field::Clipboard,
+            _ => return None,
+        })
+    }
+
+    /// True when `form` has this row on screen.
+    pub fn is_shown(self, form: &Form) -> bool {
+        match self {
+            Field::Range => form.mode == Mode::Adaptive,
+            Field::Clipboard => cfg!(target_os = "linux"),
+            _ => true,
+        }
+    }
+}
+
 /// Live relay state for the status area. Nothing is shown while every
 /// field is `None`.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -262,6 +315,15 @@ pub struct SettingsApp {
     pub status: Status,
     quit_button: bool,
     quit_relay: Arc<AtomicBool>,
+    styled: bool,
+    theme_followed: bool,
+    /// A text field of the form has the keyboard.
+    typing: bool,
+    /// Esc went to a list or a text field in the last frame.
+    esc_taken: bool,
+    /// Height the form left free in its view in the last frame; below 0
+    /// it scrolls.
+    form_spare: f32,
 }
 
 impl SettingsApp {
@@ -280,6 +342,11 @@ impl SettingsApp {
             status: Status::default(),
             quit_button: false,
             quit_relay: Arc::default(),
+            styled: false,
+            theme_followed: false,
+            typing: false,
+            esc_taken: false,
+            form_spare: 0.0,
         }
     }
 
@@ -324,6 +391,21 @@ impl SettingsApp {
     /// True while the file changed on disk under edits not saved yet.
     pub fn has_conflict(&self) -> bool {
         self.conflict.is_some()
+    }
+
+    /// True when Save does something: the form holds edits, or the file
+    /// has an error that saving the form would replace. Not while the file
+    /// changed on disk under the edits.
+    pub fn can_save(&self) -> bool {
+        self.conflict.is_none() && (self.is_edited() || self.error.is_some())
+    }
+
+    /// The error when it belongs at `field`, or with None when it belongs
+    /// to no row on screen.
+    pub fn error_at(&self, field: Option<Field>) -> Option<&str> {
+        let e = self.error.as_deref()?;
+        let at = Field::of_error(e).filter(|f| f.is_shown(&self.form));
+        (at == field).then_some(e)
     }
 
     /// Looks at the file again once `DISK_CHECK_EVERY` has passed since the
@@ -411,111 +493,247 @@ impl SettingsApp {
         }
     }
 
+    /// Ctrl+S saves when Save is offered. Esc closes the window, unless in
+    /// the frame before a list was open or a text field had the keyboard:
+    /// there Esc closes the list or leaves the field.
+    fn keys(&mut self, ctx: &egui::Context) {
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::S))
+            && self.can_save()
+        {
+            self.save();
+        }
+        if !self.esc_taken
+            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+        {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+    }
+
     /// The buttons and what saving did, kept in view below the form.
     pub fn draw_actions(&mut self, ui: &mut egui::Ui) {
-        let green = egui::Color32::from_rgb(40, 160, 70);
-        let amber = egui::Color32::from_rgb(200, 120, 0);
-        ui.add_space(4.0);
+        ui.add_space(8.0);
         if self.conflict.is_some() {
-            ui.colored_label(amber, CHANGED_ON_DISK);
-            ui.horizontal(|ui| {
-                if ui.button(RELOAD_LABEL).clicked() {
-                    self.reload();
-                }
-                if ui.button(OVERWRITE_LABEL).clicked() {
-                    self.overwrite();
-                }
-            });
+            let warn = ui.visuals().warn_fg_color;
+            egui::Frame::new()
+                .stroke(egui::Stroke::new(1.0, warn))
+                .corner_radius(4)
+                .inner_margin(egui::Margin::same(8))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.colored_label(warn, CHANGED_ON_DISK);
+                    ui.horizontal(|ui| {
+                        if ui.button(RELOAD_LABEL).clicked() {
+                            self.reload();
+                        }
+                        if ui.button(OVERWRITE_LABEL).clicked() {
+                            self.overwrite();
+                        }
+                    });
+                });
+            ui.add_space(8.0);
+        }
+        if let Some(e) = self.error_at(None) {
+            ui.colored_label(ui.visuals().error_fg_color, e);
             ui.add_space(4.0);
         }
         ui.horizontal(|ui| {
+            let can_save = self.can_save();
+            let mut save = egui::Button::new(SAVE_LABEL);
+            if can_save {
+                save = save.fill(ui.visuals().selection.bg_fill);
+            }
             if ui
-                .add_enabled(self.conflict.is_none(), egui::Button::new("Save"))
+                .add_enabled(can_save, save)
+                .on_hover_text("Ctrl+S")
                 .clicked()
             {
                 self.save();
             }
-            if ui.button("Close").clicked() {
+            if ui.button(CLOSE_LABEL).on_hover_text("Esc").clicked() {
                 ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
             }
-            if self.quit_button && ui.button(QUIT_RELAY_LABEL).clicked() {
-                self.quit_relay();
-                ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+            if self.is_saved() {
+                ui.colored_label(ok_color(ui.visuals()), SAVED);
+            }
+            if self.quit_button {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.button(QUIT_RELAY_LABEL).clicked() {
+                        self.quit_relay();
+                        ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+                    }
+                });
             }
         });
-        if self.is_saved() {
-            ui.colored_label(green, SAVED);
-        }
-        ui.add_space(4.0);
+        ui.add_space(8.0);
     }
 
-    /// The settings, the error and the relay status.
+    /// The config file, the settings in their sections and the relay status.
     pub fn draw_form(&mut self, ui: &mut egui::Ui) {
-        let red = egui::Color32::from_rgb(220, 50, 50);
+        let path = self.path.display().to_string();
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new("Config file").small().weak());
+            log_view::elided_label(ui, &path, egui::TextStyle::Small);
+        });
 
-        ui.heading(TITLE);
-        ui.weak(format!("Config file: {}", self.path.display()));
-        if let Some(e) = &self.error {
-            ui.colored_label(red, e);
-        }
-        ui.separator();
-
+        let error = self.error.clone();
+        let at = error
+            .as_deref()
+            .and_then(Field::of_error)
+            .filter(|f| f.is_shown(&self.form));
+        let error_of = |f: Field| error.as_deref().filter(|_| at == Some(f));
         let form = &mut self.form;
-        ui.strong("upstream");
-        ui.add(egui::TextEdit::singleline(&mut form.upstream).hint_text("HOST:PORT"));
-        ui.weak(UPSTREAM_HELP);
-        ui.add_space(6.0);
+        let mut typing = false;
 
-        ui.strong("listen");
-        ui.add(egui::TextEdit::singleline(&mut form.listen).hint_text("IP:PORT"));
-        ui.weak(LISTEN_HELP);
-        ui.add_space(6.0);
-
-        ui.strong("mode");
-        egui::ComboBox::from_id_salt("mode")
-            .selected_text(form.mode.as_str())
-            .show_ui(ui, |ui| {
-                for &m in modes() {
-                    ui.selectable_value(&mut form.mode, m, m.as_str());
-                }
+        section(ui, CONNECTION_SECTION, |ui, w| {
+            let e = error_of(Field::Upstream);
+            row(
+                ui,
+                w,
+                "upstream",
+                UPSTREAM_HELP,
+                UPSTREAM_SUMMARY,
+                e,
+                |ui| {
+                    let edit = egui::TextEdit::singleline(&mut form.upstream)
+                        .hint_text("HOST:PORT")
+                        .desired_width(INPUT_WIDTH);
+                    typing |= ui.add(edit).has_focus();
+                },
+            );
+            let e = error_of(Field::Listen);
+            row(ui, w, "listen", LISTEN_HELP, LISTEN_SUMMARY, e, |ui| {
+                let edit = egui::TextEdit::singleline(&mut form.listen)
+                    .hint_text("IP:PORT")
+                    .desired_width(INPUT_WIDTH);
+                typing |= ui.add(edit).has_focus();
             });
-        match form.mode {
-            Mode::Adaptive => ui.weak(adaptive_help()),
-            Mode::Fixed => ui.weak(FIXED_HELP),
-        };
-        ui.add_space(6.0);
+        });
 
-        ui.strong("polling_rate");
-        rate_combo(ui, "polling_rate", &mut form.polling_rate);
-        ui.weak(POLLING_RATE_HELP);
-        ui.add_space(6.0);
-
-        if form.mode == Mode::Adaptive {
-            ui.horizontal(|ui| {
-                ui.strong("min_polling_rate");
-                rate_combo(ui, "min_polling_rate", &mut form.min_polling_rate);
-                ui.add_space(12.0);
-                ui.strong("max_polling_rate");
-                rate_combo(ui, "max_polling_rate", &mut form.max_polling_rate);
+        section(ui, CURSOR_SECTION, |ui, w| {
+            let (summary, help) = match form.mode {
+                Mode::Adaptive => (ADAPTIVE_SUMMARY, adaptive_help()),
+                Mode::Fixed => (FIXED_SUMMARY, FIXED_HELP.to_string()),
+            };
+            let e = error_of(Field::Mode);
+            row(ui, w, "mode", &help, summary, e, |ui| {
+                egui::ComboBox::from_id_salt("mode")
+                    .width(INPUT_WIDTH)
+                    .selected_text(form.mode.as_str())
+                    .show_ui(ui, |ui| {
+                        for &m in modes() {
+                            ui.selectable_value(&mut form.mode, m, m.as_str());
+                        }
+                    });
             });
-            ui.weak(RANGE_HELP);
-            ui.add_space(6.0);
-        }
+            let (help, summary) = (POLLING_RATE_HELP, POLLING_RATE_SUMMARY);
+            let e = error_of(Field::PollingRate);
+            row(ui, w, "polling_rate", help, summary, e, |ui| {
+                rate_combo(ui, "polling_rate", &mut form.polling_rate);
+            });
+            if form.mode == Mode::Adaptive {
+                row(
+                    ui,
+                    w,
+                    "min_polling_rate",
+                    RANGE_HELP,
+                    MIN_SUMMARY,
+                    None,
+                    |ui| {
+                        rate_combo(ui, "min_polling_rate", &mut form.min_polling_rate);
+                    },
+                );
+                let e = error_of(Field::Range);
+                row(
+                    ui,
+                    w,
+                    "max_polling_rate",
+                    RANGE_HELP,
+                    MAX_SUMMARY,
+                    e,
+                    |ui| {
+                        rate_combo(ui, "max_polling_rate", &mut form.max_polling_rate);
+                    },
+                );
+            }
+            let (help, summary) = (SMOOTHING_HELP, SMOOTHING_SUMMARY);
+            let e = error_of(Field::Smoothing);
+            row(ui, w, "smoothing", help, summary, e, |ui| {
+                ui.checkbox(&mut form.smoothing, SMOOTHING_LABEL)
+                    .on_hover_text(help);
+            });
+        });
 
-        ui.checkbox(&mut form.smoothing, SMOOTHING_LABEL);
-        ui.weak(SMOOTHING_HELP);
         if cfg!(target_os = "linux") {
-            ui.add_space(6.0);
-            ui.checkbox(&mut form.clipboard, CLIPBOARD_LABEL);
-            ui.weak(CLIPBOARD_HELP);
+            section(ui, CLIPBOARD_SECTION, |ui, w| {
+                let (help, summary) = (CLIPBOARD_HELP, CLIPBOARD_SUMMARY);
+                let e = error_of(Field::Clipboard);
+                row(ui, w, "clipboard", help, summary, e, |ui| {
+                    ui.checkbox(&mut form.clipboard, CLIPBOARD_LABEL)
+                        .on_hover_text(help);
+                });
+            });
         }
 
+        self.typing = typing;
         status_ui(ui, &self.status);
     }
 }
 
+/// Width of the column of key names, the same in every section.
+const LABEL_WIDTH: f32 = 120.0;
+/// Width of every text field and list.
+const INPUT_WIDTH: f32 = 200.0;
+const COLUMN_GAP: f32 = 14.0;
+
+/// A titled group of rows. `add` gets the width left for the third column.
+fn section(ui: &mut egui::Ui, title: &str, add: impl FnOnce(&mut egui::Ui, f32)) {
+    ui.add_space(4.0);
+    ui.label(egui::RichText::new(title).strong());
+    egui::Frame::group(ui.style())
+        .inner_margin(egui::Margin::symmetric(12, 8))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            let width = ui.available_width() - LABEL_WIDTH - INPUT_WIDTH - 2.0 * COLUMN_GAP;
+            egui::Grid::new(title)
+                .num_columns(3)
+                .min_col_width(LABEL_WIDTH)
+                .spacing([COLUMN_GAP, 8.0])
+                .show(ui, |ui| add(ui, width));
+        });
+}
+
+/// A row of a section: the key with `help` on hover, its widget, and
+/// beside that `summary` with `help` on hover, or in its place the error
+/// that is about the row.
+fn row(
+    ui: &mut egui::Ui,
+    width: f32,
+    key: &str,
+    help: &str,
+    summary: &str,
+    error: Option<&str>,
+    widget: impl FnOnce(&mut egui::Ui),
+) {
+    ui.label(key).on_hover_text(help);
+    ui.horizontal(|ui| {
+        ui.set_width(INPUT_WIDTH);
+        widget(ui);
+    });
+    ui.horizontal(|ui| {
+        ui.set_width(width);
+        let text = match error {
+            Some(e) => egui::RichText::new(e).color(ui.visuals().error_fg_color),
+            None => egui::RichText::new(summary).weak(),
+        };
+        ui.add(egui::Label::new(text.small()).wrap())
+            .on_hover_text(help);
+    });
+    ui.end_row();
+}
+
 fn rate_combo(ui: &mut egui::Ui, id: &str, value: &mut u32) {
     egui::ComboBox::from_id_salt(id)
+        .width(INPUT_WIDTH)
         .selected_text(format!("{value} Hz"))
         .show_ui(ui, |ui| {
             for hz in RATES_HZ {
@@ -524,10 +742,37 @@ fn rate_combo(ui: &mut egui::Ui, id: &str, value: &mut u32) {
         });
 }
 
+/// Green that reads on the light and the dark theme.
+fn ok_color(v: &egui::Visuals) -> egui::Color32 {
+    if v.dark_mode {
+        egui::Color32::from_rgb(90, 200, 120)
+    } else {
+        egui::Color32::from_rgb(20, 130, 50)
+    }
+}
+
+/// Spacing and text sizes of the window, for both themes.
+fn style(ctx: &egui::Context) {
+    ctx.all_styles_mut(|s| {
+        s.spacing.item_spacing = egui::vec2(8.0, 5.0);
+        s.spacing.button_padding = egui::vec2(10.0, 3.0);
+        s.spacing.interact_size.y = 22.0;
+        if let Some(f) = s.text_styles.get_mut(&egui::TextStyle::Small) {
+            f.size = 11.0;
+        }
+    });
+}
+
 /// Lays out the whole window in `ui`: the relay log along the bottom, the
 /// buttons above it, both always in view, and the form on top, scrolling
 /// only if it does not fit.
 pub fn layout(app: &mut SettingsApp, ui: &mut egui::Ui) {
+    if !app.styled {
+        style(ui.ctx());
+        app.styled = true;
+        ui.ctx().request_repaint();
+    }
+    app.keys(ui.ctx());
     egui::Panel::bottom("log")
         .resizable(true)
         .min_size(log_view::MIN_HEIGHT)
@@ -535,15 +780,105 @@ pub fn layout(app: &mut SettingsApp, ui: &mut egui::Ui) {
         .show(ui, log_view::show);
     egui::Panel::bottom("actions").show(ui, |ui| app.draw_actions(ui));
     egui::CentralPanel::default().show(ui, |ui| {
-        egui::ScrollArea::vertical().show(ui, |ui| app.draw_form(ui));
+        let room = ui.available_height();
+        let out = egui::ScrollArea::vertical().show(ui, |ui| app.draw_form(ui));
+        app.form_spare = room - out.content_size.y;
     });
+    app.esc_taken = app.typing || egui::Popup::is_any_open(ui.ctx());
 }
 
 impl eframe::App for SettingsApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        if !self.theme_followed {
+            self.theme_followed = true;
+            #[cfg(target_os = "linux")]
+            system_theme::follow(ui.ctx().clone());
+        }
         self.poll(Instant::now());
         ui.ctx().request_repaint_after(DISK_CHECK_EVERY);
         layout(self, ui);
+    }
+}
+
+/// Takes the light or dark setting of the desktop from the XDG desktop
+/// portal. The window keeps egui's `ThemePreference::System`, which on X11
+/// (and so through Xwayland on GNOME) gets no theme from winit and uses
+/// the fallback theme; this sets that fallback, now and on every change.
+#[cfg(target_os = "linux")]
+mod system_theme {
+    use eframe::egui;
+    use zbus::blocking::{Connection, Proxy, proxy};
+    use zbus::proxy::CacheProperties;
+    use zbus::zvariant::{OwnedValue, Value};
+
+    const PORTAL: &str = "org.freedesktop.portal.Desktop";
+    const PORTAL_PATH: &str = "/org/freedesktop/portal/desktop";
+    const SETTINGS: &str = "org.freedesktop.portal.Settings";
+    const APPEARANCE: &str = "org.freedesktop.appearance";
+    const COLOR_SCHEME: &str = "color-scheme";
+
+    /// Starts a thread that keeps the fallback theme of `ctx` on the
+    /// desktop's setting. Without a portal nothing changes.
+    pub fn follow(ctx: egui::Context) {
+        let _ = std::thread::Builder::new()
+            .name("theme".into())
+            .spawn(move || {
+                let _ = watch(&ctx);
+            });
+    }
+
+    fn watch(ctx: &egui::Context) -> zbus::Result<()> {
+        let conn = Connection::session()?;
+        let portal: Proxy = proxy::Builder::new(&conn)
+            .destination(PORTAL)?
+            .path(PORTAL_PATH)?
+            .interface(SETTINGS)?
+            .cache_properties(CacheProperties::No)
+            .build()?;
+        let changes = portal.receive_signal("SettingChanged")?;
+        let now: zbus::Result<OwnedValue> = portal.call("ReadOne", &(APPEARANCE, COLOR_SCHEME));
+        let now = match now {
+            Ok(v) => v,
+            Err(_) => portal.call("Read", &(APPEARANCE, COLOR_SCHEME))?,
+        };
+        set(ctx, &now);
+        for m in changes {
+            let Ok((namespace, key, value)) =
+                m.body().deserialize::<(String, String, OwnedValue)>()
+            else {
+                continue;
+            };
+            if namespace == APPEARANCE && key == COLOR_SCHEME {
+                set(ctx, &value);
+            }
+        }
+        Ok(())
+    }
+
+    fn set(ctx: &egui::Context, value: &Value<'_>) {
+        if let Some(theme) = color_scheme(value).and_then(super::theme_of_color_scheme) {
+            ctx.options_mut(|o| o.fallback_theme = theme);
+            ctx.request_repaint();
+        }
+    }
+
+    /// The number in `value`; `Read` wraps it in one more variant.
+    fn color_scheme(value: &Value<'_>) -> Option<u32> {
+        match value {
+            Value::U32(n) => Some(*n),
+            Value::Value(inner) => color_scheme(inner),
+            _ => None,
+        }
+    }
+}
+
+/// The theme for the portal's `color-scheme`: 1 prefers dark; 2 prefers
+/// light, and 0 (no preference) is what GNOME sends for its light default.
+pub fn theme_of_color_scheme(n: u32) -> Option<egui::Theme> {
+    match n {
+        1 => Some(egui::Theme::Dark),
+        0 | 2 => Some(egui::Theme::Light),
+        _ => None,
     }
 }
 
@@ -552,7 +887,7 @@ pub const LOG_HEIGHT: f32 = 240.0;
 
 /// The window's inner size: room for the adaptive form, the longest one,
 /// without scrolling, and for the log below it.
-pub const WINDOW_SIZE: [f32; 2] = [560.0, 600.0 + LOG_HEIGHT];
+pub const WINDOW_SIZE: [f32; 2] = [720.0, 560.0 + LOG_HEIGHT];
 
 const WINDOW_ICON_SIZE: u32 = 64;
 
@@ -1052,68 +1387,133 @@ mod tests {
         assert_eq!(app.form().polling_rate, 500);
     }
 
-    #[test]
-    fn the_change_on_disk_notice_fits_the_window() {
-        let dir = temp_dir("notice");
-        let path = dir.join("config.yaml");
-        write_rate(&path, 250);
-        let mut app = SettingsApp::new(&path);
-        app.form_mut().polling_rate = 1000;
-        write_rate(&path, 500);
-        app.check_disk();
-        let shown = texts(&mut app);
-        for want in [CHANGED_ON_DISK, RELOAD_LABEL, OVERWRITE_LABEL, "Save"] {
-            let want = want.split_whitespace().collect::<Vec<_>>().join(" ");
-            assert!(
-                shown
+    /// A window run without a screen: one context kept over the frames.
+    struct Window {
+        ctx: egui::Context,
+        screen: egui::Rect,
+    }
+
+    /// A text drawn, where it is, and the part of the window it may show in.
+    type Drawn = Vec<(String, egui::Rect, egui::Rect)>;
+
+    impl Window {
+        fn new() -> Self {
+            Window {
+                ctx: egui::Context::default(),
+                screen: egui::Rect::from_min_size(egui::Pos2::ZERO, WINDOW_SIZE.into()),
+            }
+        }
+
+        /// Runs one frame that gets `events`. Gives every text drawn and
+        /// whether the window asked to close.
+        fn frame(&self, app: &mut SettingsApp, events: Vec<egui::Event>) -> (Drawn, bool) {
+            fn walk(s: &egui::Shape, clip: egui::Rect, out: &mut Drawn) {
+                match s {
+                    egui::Shape::Vec(v) => v.iter().for_each(|s| walk(s, clip, out)),
+                    egui::Shape::Text(t) => out.push((
+                        t.galley.text().to_string(),
+                        t.galley.rect.translate(t.pos.to_vec2()),
+                        clip,
+                    )),
+                    _ => {}
+                }
+            }
+            let input = egui::RawInput {
+                screen_rect: Some(self.screen),
+                events,
+                ..Default::default()
+            };
+            let mut full = self.ctx.run_ui(input, |ui| layout(app, ui));
+            full.textures_delta.clear();
+            let mut out = Vec::new();
+            for c in &full.shapes {
+                walk(&c.shape, c.clip_rect.intersect(self.screen), &mut out);
+            }
+            let close = full.viewport_output.values().any(|v| {
+                v.commands
                     .iter()
-                    .any(|(t, ..)| t.split_whitespace().collect::<Vec<_>>().join(" ") == want),
+                    .any(|c| matches!(c, egui::ViewportCommand::Close))
+            });
+            (out, close)
+        }
+
+        /// Runs the frames the panels take to settle on their sizes and
+        /// gives what the last one drew.
+        fn settle(&self, app: &mut SettingsApp) -> Drawn {
+            let mut out = Vec::new();
+            for _ in 0..3 {
+                out = self.frame(app, Vec::new()).0;
+            }
+            out
+        }
+    }
+
+    fn texts(app: &mut SettingsApp) -> Drawn {
+        Window::new().settle(app)
+    }
+
+    fn one_line(t: &str) -> String {
+        t.split_whitespace().collect::<Vec<_>>().join(" ")
+    }
+
+    /// Every text of `want` is drawn, nothing drawn is cut off, and the
+    /// form does not scroll.
+    fn assert_all_in_view(app: &SettingsApp, shown: &Drawn, want: &[&str]) {
+        for want in want {
+            assert!(
+                shown.iter().any(|(t, ..)| one_line(t) == one_line(want)),
                 "{want:?} not drawn"
             );
         }
-        for (text, rect, visible) in &shown {
+        for (text, rect, visible) in shown {
             assert!(
                 visible.contains_rect(rect.shrink(0.5)),
                 "{text:?} at {rect:?} is cut off by {visible:?}"
             );
         }
+        assert!(
+            app.form_spare >= 0.0,
+            "the form is {} taller than its view",
+            -app.form_spare
+        );
     }
 
-    /// Every text the window draws, with where it is and the part of it
-    /// that may be seen.
-    fn texts(app: &mut SettingsApp) -> Vec<(String, egui::Rect, egui::Rect)> {
-        fn walk(
-            s: &egui::Shape,
-            clip: egui::Rect,
-            out: &mut Vec<(String, egui::Rect, egui::Rect)>,
-        ) {
-            match s {
-                egui::Shape::Vec(v) => v.iter().for_each(|s| walk(s, clip, out)),
-                egui::Shape::Text(t) => out.push((
-                    t.galley.text().to_string(),
-                    t.galley.rect.translate(t.pos.to_vec2()),
-                    clip,
-                )),
-                _ => {}
-            }
+    /// The labels of the longest form this build shows.
+    fn form_labels() -> Vec<&'static str> {
+        let mut want = vec![
+            CONNECTION_SECTION,
+            "upstream",
+            UPSTREAM_SUMMARY,
+            "listen",
+            CURSOR_SECTION,
+            "mode",
+            "polling_rate",
+            SMOOTHING_LABEL,
+            SMOOTHING_SUMMARY,
+        ];
+        if modes()[0] == Mode::Adaptive {
+            want.extend(["min_polling_rate", "max_polling_rate", MAX_SUMMARY]);
         }
-        let ctx = egui::Context::default();
-        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, WINDOW_SIZE.into());
-        let mut out = Vec::new();
-        // The panels settle on their sizes over the first frames.
-        for _ in 0..3 {
-            let input = egui::RawInput {
-                screen_rect: Some(screen),
-                ..Default::default()
-            };
-            let mut full = ctx.run_ui(input, |ui| layout(app, ui));
-            full.textures_delta.clear();
-            out.clear();
-            for c in &full.shapes {
-                walk(&c.shape, c.clip_rect.intersect(screen), &mut out);
-            }
+        if cfg!(target_os = "linux") {
+            want.extend([CLIPBOARD_SECTION, CLIPBOARD_LABEL, CLIPBOARD_SUMMARY]);
         }
-        out
+        want
+    }
+
+    #[test]
+    fn the_change_on_disk_notice_fits_the_window() {
+        let dir = temp_dir("notice");
+        let path = dir.join("config.yaml");
+        save_form(&path, &form(modes()[0], 1000, 250, 2000)).unwrap();
+        let mut app = SettingsApp::new(&path);
+        app.form_mut().polling_rate = 500;
+        save_form(&path, &form(modes()[0], 2000, 250, 2000)).unwrap();
+        app.check_disk();
+        assert!(app.has_conflict());
+        let shown = texts(&mut app);
+        let mut want = form_labels();
+        want.extend([CHANGED_ON_DISK, RELOAD_LABEL, OVERWRITE_LABEL, SAVE_LABEL]);
+        assert_all_in_view(&app, &shown, &want);
     }
 
     #[test]
@@ -1123,15 +1523,185 @@ mod tests {
         *app.form_mut() = form(modes()[0], 1000, 250, 2000);
         assert!(app.save(), "{:?}", app.error());
         let shown = texts(&mut app);
-        for want in ["upstream", SMOOTHING_LABEL, "Save", "Close", SAVED] {
-            assert!(shown.iter().any(|(t, ..)| t == want), "{want:?} not drawn");
+        let mut want = form_labels();
+        want.extend([SAVE_LABEL, CLOSE_LABEL, SAVED]);
+        assert_all_in_view(&app, &shown, &want);
+    }
+
+    #[test]
+    fn an_error_is_shown_beside_its_row() {
+        let dir = temp_dir("beside");
+        let path = dir.join("config.yaml");
+        let mut app = SettingsApp::new(&path);
+        *app.form_mut() = form(Mode::Fixed, 1000, 250, 2000);
+        app.form_mut().upstream = "192.0.2.10".into();
+        assert!(!app.save());
+        let e = app.error().unwrap().to_string();
+        assert!(e.starts_with("upstream must be HOST:PORT"), "{e}");
+        assert_eq!(app.error_at(Some(Field::Upstream)), Some(e.as_str()));
+        assert_eq!(app.error_at(None), None);
+
+        let shown = texts(&mut app);
+        assert_all_in_view(&app, &shown, &[e.as_str()]);
+        let at = |want: &str| shown.iter().find(|(t, ..)| t == want).unwrap().1;
+        let (error, key) = (at(&e), at("upstream"));
+        assert!(
+            error.y_range().contains(key.center().y),
+            "error at {error:?}, upstream at {key:?}"
+        );
+        assert!(error.left() > key.right());
+        assert!(
+            !shown.iter().any(|(t, ..)| t == UPSTREAM_SUMMARY),
+            "the error takes the place of the summary"
+        );
+    }
+
+    #[test]
+    fn errors_go_to_their_row_while_it_is_shown() {
+        assert_eq!(Field::of_error(UPSTREAM_REQUIRED), Some(Field::Upstream));
+        assert_eq!(
+            Field::of_error("listen must be IP:PORT, for example 127.0.0.1:24800, got x"),
+            Some(Field::Listen)
+        );
+        assert_eq!(
+            Field::of_error("polling_rate 4000 is outside min_polling_rate..max_polling_rate"),
+            Some(Field::PollingRate)
+        );
+        assert_eq!(
+            Field::of_error("min_polling_rate 1000 is larger than max_polling_rate 250"),
+            Some(Field::Range)
+        );
+        assert_eq!(Field::of_error(ADAPTIVE_ON_WINDOWS), Some(Field::Mode));
+        assert_eq!(
+            Field::of_error("/x/config.yaml: polling_rate 4000 is outside"),
+            None,
+            "an error of the file"
+        );
+        assert_eq!(Field::of_error("cannot write /x/config.yaml: denied"), None);
+        assert_eq!(Field::of_error(""), None);
+
+        let fixed = form(Mode::Fixed, 1000, 250, 2000);
+        let adaptive = form(Mode::Adaptive, 1000, 250, 2000);
+        assert!(!Field::Range.is_shown(&fixed));
+        assert!(Field::Range.is_shown(&adaptive));
+        assert!(Field::Upstream.is_shown(&fixed));
+        assert_eq!(Field::Clipboard.is_shown(&fixed), cfg!(target_os = "linux"));
+
+        let mut app = SettingsApp::new(Path::new("/nonexistent/config.yaml"));
+        app.error = Some("min_polling_rate 1000 is larger than max_polling_rate 250".into());
+        *app.form_mut() = adaptive;
+        assert!(app.error_at(Some(Field::Range)).is_some());
+        assert_eq!(app.error_at(None), None);
+        app.form_mut().mode = Mode::Fixed;
+        assert_eq!(app.error_at(Some(Field::Range)), None);
+        assert!(app.error_at(None).is_some(), "its row is hidden");
+    }
+
+    #[test]
+    fn save_is_offered_only_for_a_change() {
+        let dir = temp_dir("offer");
+        let path = dir.join("config.yaml");
+        write_rate(&path, 250);
+        let mut app = SettingsApp::new(&path);
+        assert!(!app.can_save());
+        app.form_mut().polling_rate = 500;
+        assert!(app.can_save());
+        app.form_mut().polling_rate = 250;
+        assert!(!app.can_save(), "edited back to what the file holds");
+
+        app.form_mut().polling_rate = 500;
+        write_rate(&path, 1000);
+        app.check_disk();
+        assert!(app.has_conflict());
+        assert!(!app.can_save(), "Reload or Overwrite first");
+        app.reload();
+        assert!(!app.can_save());
+
+        std::fs::write(&path, "upstream: 192.0.2.10:24800\nfoo: 1\n").unwrap();
+        app.check_disk();
+        assert!(app.error().is_some());
+        assert!(!app.is_edited());
+        assert!(app.can_save(), "saving writes a file that loads");
+    }
+
+    fn key(key: egui::Key, modifiers: egui::Modifiers) -> egui::Event {
+        egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
         }
-        for (text, rect, visible) in &shown {
-            assert!(
-                visible.contains_rect(rect.shrink(0.5)),
-                "{text:?} at {rect:?} is cut off by {visible:?}"
-            );
-        }
+    }
+
+    #[test]
+    fn ctrl_s_saves_and_esc_closes() {
+        let dir = temp_dir("keys");
+        let path = dir.join("config.yaml");
+        write_rate(&path, 250);
+        let before = std::fs::read(&path).unwrap();
+        let mut app = SettingsApp::new(&path);
+        let w = Window::new();
+        w.settle(&mut app);
+        let ctrl_s = || vec![key(egui::Key::S, egui::Modifiers::COMMAND)];
+        let esc = || vec![key(egui::Key::Escape, egui::Modifiers::NONE)];
+
+        let (_, close) = w.frame(&mut app, ctrl_s());
+        assert!(!close);
+        assert!(!app.is_saved(), "nothing to save");
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+
+        app.form_mut().polling_rate = 500;
+        w.frame(&mut app, ctrl_s());
+        assert!(app.is_saved());
+        assert_eq!(load_form(&path).0.polling_rate, 500);
+
+        let (_, close) = w.frame(&mut app, esc());
+        assert!(close);
+    }
+
+    #[test]
+    fn esc_in_a_text_field_leaves_the_field() {
+        let dir = temp_dir("esc");
+        let path = dir.join("config.yaml");
+        write_rate(&path, 250);
+        let mut app = SettingsApp::new(&path);
+        let w = Window::new();
+        let shown = w.settle(&mut app);
+        let field = shown
+            .iter()
+            .find(|(t, ..)| t == "192.0.2.10:24800")
+            .expect("upstream field")
+            .1
+            .center();
+        let button = |pressed| egui::Event::PointerButton {
+            pos: field,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        w.frame(
+            &mut app,
+            vec![egui::Event::PointerMoved(field), button(true)],
+        );
+        w.frame(&mut app, vec![button(false)]);
+        w.frame(&mut app, Vec::new());
+        assert!(app.typing, "the click put the keyboard in the field");
+
+        let esc = || vec![key(egui::Key::Escape, egui::Modifiers::NONE)];
+        let (_, close) = w.frame(&mut app, esc());
+        assert!(!close, "the first Esc leaves the field");
+        assert!(!app.typing);
+        let (_, close) = w.frame(&mut app, esc());
+        assert!(close);
+    }
+
+    #[test]
+    fn color_scheme_picks_the_theme() {
+        assert_eq!(theme_of_color_scheme(1), Some(egui::Theme::Dark));
+        assert_eq!(theme_of_color_scheme(2), Some(egui::Theme::Light));
+        assert_eq!(theme_of_color_scheme(0), Some(egui::Theme::Light));
+        assert_eq!(theme_of_color_scheme(3), None);
     }
 
     #[test]

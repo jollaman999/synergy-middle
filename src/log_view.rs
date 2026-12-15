@@ -193,10 +193,91 @@ impl View {
     }
 }
 
+/// `[2026-12-15T21:40:02.123] `, the time stamp `log_file` puts before
+/// every line, with `d` for a digit.
+const STAMP_PATTERN: &[u8] = b"[dddd-dd-ddTdd:dd:dd.ddd] ";
+
+/// The length of the time stamp `line` starts with, or 0 when it starts
+/// with none.
+pub fn stamp_len(line: &str) -> usize {
+    let b = line.as_bytes();
+    let stamped = b.len() >= STAMP_PATTERN.len()
+        && STAMP_PATTERN.iter().zip(b).all(|(&p, &c)| {
+            if p == b'd' {
+                c.is_ascii_digit()
+            } else {
+                c == p
+            }
+        });
+    if stamped { STAMP_PATTERN.len() } else { 0 }
+}
+
+/// `text` laid out in `font`: the time stamp of each line in `weak`, the
+/// rest in `normal`.
+pub fn log_job(
+    text: &str,
+    font: egui::FontId,
+    normal: egui::Color32,
+    weak: egui::Color32,
+) -> egui::text::LayoutJob {
+    let mut job = egui::text::LayoutJob::default();
+    let format = |color| egui::TextFormat::simple(font.clone(), color);
+    for line in text.split_inclusive('\n') {
+        let n = stamp_len(line);
+        if n > 0 {
+            job.append(&line[..n], 0.0, format(weak));
+        }
+        job.append(&line[n..], 0.0, format(normal));
+    }
+    job
+}
+
+/// `text` cut to its first and last `keep` characters in all, with `…`
+/// between them; `text` itself when it is no longer than that.
+pub fn elide_middle(text: &str, keep: usize) -> String {
+    let n = text.chars().count();
+    if n <= keep {
+        return text.to_string();
+    }
+    let head: String = text.chars().take(keep.div_ceil(2)).collect();
+    let tail: String = text.chars().skip(n - keep / 2).collect();
+    format!("{head}…{tail}")
+}
+
+/// Shows `text` weak in `style` on one line, cut in the middle to the
+/// width left in `ui`, the whole of it on hover when cut.
+pub fn elided_label(ui: &mut egui::Ui, text: &str, style: egui::TextStyle) -> egui::Response {
+    let font = style.resolve(ui.style());
+    let color = ui.visuals().weak_text_color();
+    let max = ui.available_width();
+    let width = |t: &str| {
+        ui.fonts_mut(|f| f.layout_no_wrap(t.to_string(), font.clone(), color))
+            .size()
+            .x
+    };
+    let mut shown = text.to_string();
+    if width(text) > max {
+        let (mut lo, mut hi) = (0, text.chars().count());
+        while lo < hi {
+            let mid = (lo + hi).div_ceil(2);
+            if width(&elide_middle(text, mid)) <= max {
+                lo = mid;
+            } else {
+                hi = mid - 1;
+            }
+        }
+        shown = elide_middle(text, lo);
+    }
+    let cut = shown != text;
+    let r = ui.add(egui::Label::new(egui::RichText::new(shown).font(font).color(color)).extend());
+    if cut { r.on_hover_text(text) } else { r }
+}
+
 /// Draws the log panel into `ui`, filling it: a title row with the file
 /// and a Copy button, and below it the last `MAX_LINES` lines in a
-/// monospace font. The view follows new lines while it is scrolled to the
-/// bottom and stays put while the user reads further up.
+/// monospace font, each time stamp dimmed. The view follows new lines
+/// while it is scrolled to the bottom and stays put while the user reads
+/// further up.
 pub fn show(ui: &mut egui::Ui) {
     let id = egui::Id::unique("synergy-middle-log-view");
     let view = ui.data_mut(|d| {
@@ -210,38 +291,49 @@ pub fn show(ui: &mut egui::Ui) {
     let View {
         tail, text, error, ..
     } = &mut *view;
+    ui.add_space(2.0);
     ui.horizontal(|ui| {
         ui.strong("Log");
-        if ui
-            .add_enabled(!text.is_empty(), egui::Button::new("Copy"))
-            .clicked()
-        {
-            ui.ctx().copy_text(text.clone());
-        }
-        if let Some(t) = tail {
-            ui.add(
-                egui::Label::new(egui::RichText::new(t.path().display().to_string()).weak())
-                    .truncate(),
-            );
-        }
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if ui
+                .add_enabled(!text.is_empty(), egui::Button::new("Copy"))
+                .on_hover_text("Copy the whole log")
+                .clicked()
+            {
+                ui.ctx().copy_text(text.clone());
+            }
+            if let Some(t) = tail {
+                elided_label(ui, &t.path().display().to_string(), egui::TextStyle::Small);
+            }
+        });
     });
     if let Some(e) = error {
-        ui.colored_label(egui::Color32::from_rgb(220, 50, 50), e.as_str());
+        ui.colored_label(ui.visuals().error_fg_color, e.as_str());
     }
-    match tail {
-        None => {
-            ui.weak("No log file: HOME is not set.");
-            return;
-        }
-        Some(t) if !t.found() => {
-            ui.weak(format!(
-                "No log yet. The relay writes it to {} once it runs.",
-                t.path().display()
-            ));
-            return;
-        }
-        Some(_) => {}
+    let missing = match tail {
+        None => Some("No log file: HOME is not set.".to_string()),
+        Some(t) if !t.found() => Some(format!(
+            "No log yet. The relay writes it to {} once it runs.",
+            t.path().display()
+        )),
+        Some(_) => None,
+    };
+    if let Some(m) = missing {
+        ui.weak(m);
+        ui.allocate_space(ui.available_size());
+        return;
     }
+    let mut layouter = |ui: &egui::Ui, buf: &dyn egui::TextBuffer, wrap_width: f32| {
+        let v = ui.visuals();
+        let mut job = log_job(
+            buf.as_str(),
+            egui::TextStyle::Monospace.resolve(ui.style()),
+            v.text_color(),
+            v.weak_text_color(),
+        );
+        job.wrap.max_width = wrap_width;
+        ui.fonts_mut(|f| f.layout_job(job))
+    };
     egui::ScrollArea::vertical()
         .id_salt("log")
         .auto_shrink(false)
@@ -250,7 +342,8 @@ pub fn show(ui: &mut egui::Ui) {
             ui.add(
                 egui::TextEdit::multiline(&mut text.as_str())
                     .font(egui::TextStyle::Monospace)
-                    .desired_width(f32::INFINITY),
+                    .desired_width(f32::INFINITY)
+                    .layouter(&mut layouter),
             );
         });
 }
@@ -378,5 +471,62 @@ mod tests {
         append(&path, "back\n");
         assert!(t.read().unwrap());
         assert_eq!(*lines(&t).last().unwrap(), "back");
+    }
+
+    const STAMP: &str = "[2026-12-15T21:40:02.123] ";
+
+    #[test]
+    fn only_a_whole_time_stamp_counts() {
+        assert_eq!(STAMP.len(), 26);
+        assert_eq!(stamp_len(&format!("{STAMP}listening")), 26);
+        assert_eq!(stamp_len(STAMP), 26);
+        assert_eq!(stamp_len(STAMP.trim_end()), 0, "no space after it");
+        assert_eq!(stamp_len("[2026-12-15T21:40:02.123]listening"), 0);
+        assert_eq!(stamp_len("[2026-12-15T21:40:02.12x] listening"), 0);
+        assert_eq!(stamp_len("[2026-12-15 21:40:02.123] listening"), 0);
+        assert_eq!(stamp_len("    a line without a stamp"), 0);
+        assert_eq!(stamp_len(""), 0);
+        assert_eq!(stamp_len("[가나다라마바사아자차카타파하] x"), 0);
+    }
+
+    #[test]
+    fn time_stamps_are_dimmed_and_the_rest_is_not() {
+        let font = egui::FontId::monospace(12.0);
+        let (normal, weak) = (egui::Color32::WHITE, egui::Color32::GRAY);
+        let text = format!("{STAMP}one\n  two\n{STAMP}three");
+        let job = log_job(&text, font.clone(), normal, weak);
+        assert_eq!(job.text, text);
+        let got: Vec<_> = job
+            .sections
+            .iter()
+            .map(|s| {
+                (
+                    &job.text[s.byte_range.start.0..s.byte_range.end.0],
+                    s.format.color,
+                )
+            })
+            .collect();
+        assert_eq!(
+            got,
+            [
+                (STAMP, weak),
+                ("one\n  two\n", normal),
+                (STAMP, weak),
+                ("three", normal),
+            ]
+        );
+        assert!(job.sections.iter().all(|s| s.format.font_id == font));
+        assert!(log_job("", font, normal, weak).sections.is_empty());
+    }
+
+    #[test]
+    fn a_long_text_loses_its_middle() {
+        assert_eq!(elide_middle("abcdefghij", 4), "ab…ij");
+        assert_eq!(elide_middle("abcdefghij", 5), "abc…ij");
+        assert_eq!(elide_middle("abcdefghij", 9), "abcde…ghij");
+        assert_eq!(elide_middle("abcdefghij", 10), "abcdefghij");
+        assert_eq!(elide_middle("abcdefghij", 99), "abcdefghij");
+        assert_eq!(elide_middle("abcdefghij", 0), "…");
+        assert_eq!(elide_middle("가나다라마바", 2), "가…바");
     }
 }

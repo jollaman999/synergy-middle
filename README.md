@@ -147,7 +147,8 @@ settings" entry to the application menu. Then:
 1. Start it once without logging out: `~/.local/bin/synergy-middle &`
 2. Open the settings from the tray icon (or the application menu), set
    `upstream` to your Synergy server, for example `192.0.2.10:24800`, and
-   save. Changes apply at once.
+   save (Save or Ctrl+S; Esc closes the window). Changes apply at once.
+   Hover over a setting to see its full description.
 3. In the Synergy client, set the server address to `127.0.0.1` (port 24800).
 
 The tray icon uses StatusNotifierItem (KDE, XFCE, Cinnamon, MATE, LXQt, and
