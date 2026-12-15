@@ -1,0 +1,220 @@
+//! The Windows notification area icon. tray-icon needs a message loop on
+//! the thread that created the icon, so the icon lives on its own thread
+//! and updates are posted to it.
+
+use std::sync::mpsc::{self, Sender};
+use std::sync::{Arc, Mutex};
+
+use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
+use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
+use windows_sys::Win32::System::Threading::GetCurrentThreadId;
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    DispatchMessageW, GetMessageW, MSG, PM_NOREMOVE, PeekMessageW, PostThreadMessageW,
+    TranslateMessage, WM_APP, WM_USER,
+};
+
+use super::{APP_NAME, QUIT_LABEL, SETTINGS_LABEL, TrayAction, TrayStatus, icon};
+
+const WM_TRAY_UPDATE: u32 = WM_APP + 1;
+const WM_TRAY_QUIT: u32 = WM_APP + 2;
+const ICON_SIZE: u32 = 32;
+/// NOTIFYICONDATAW.szTip holds 128 UTF-16 units including the terminator.
+const TOOLTIP_MAX: usize = 127;
+const SETTINGS_ID: &str = "synergy-middle-settings";
+const QUIT_ID: &str = "synergy-middle-quit";
+
+pub struct Handle {
+    thread_id: u32,
+    pending: Arc<Mutex<Option<TrayStatus>>>,
+}
+
+impl Handle {
+    pub fn update(&self, status: TrayStatus) {
+        *self.pending.lock().unwrap() = Some(status);
+        unsafe {
+            PostThreadMessageW(self.thread_id, WM_TRAY_UPDATE, 0, 0);
+        }
+    }
+}
+
+impl Drop for Handle {
+    fn drop(&mut self) {
+        unsafe {
+            PostThreadMessageW(self.thread_id, WM_TRAY_QUIT, 0, 0);
+        }
+    }
+}
+
+fn tooltip(status: &TrayStatus) -> String {
+    let mut text = status.tooltip();
+    for line in status.details() {
+        text.push('\n');
+        text.push_str(&line);
+    }
+    let units: Vec<u16> = text.encode_utf16().take(TOOLTIP_MAX).collect();
+    String::from_utf16_lossy(&units)
+}
+
+fn make_icon(status: &TrayStatus) -> Result<Icon, String> {
+    let image = icon::render(ICON_SIZE, status.state.color());
+    Icon::from_rgba(image.rgba_bytes(), ICON_SIZE, ICON_SIZE).map_err(|e| e.to_string())
+}
+
+/// Win32 menus read a single ampersand as an access key marker.
+fn escape_label(s: &str) -> String {
+    s.replace('&', "&&")
+}
+
+fn build_menu(status: &TrayStatus) -> Result<Menu, String> {
+    let menu = Menu::new();
+    let e = |e: tray_icon::menu::Error| e.to_string();
+    menu.append(&MenuItem::new(escape_label(&status.summary()), false, None))
+        .map_err(e)?;
+    if let Some(error) = &status.last_error {
+        menu.append(&MenuItem::new(
+            escape_label(&format!("Error: {error}")),
+            false,
+            None,
+        ))
+        .map_err(e)?;
+    }
+    menu.append(&PredefinedMenuItem::separator()).map_err(e)?;
+    menu.append(&MenuItem::with_id(SETTINGS_ID, SETTINGS_LABEL, true, None))
+        .map_err(e)?;
+    menu.append(&MenuItem::with_id(QUIT_ID, QUIT_LABEL, true, None))
+        .map_err(e)?;
+    Ok(menu)
+}
+
+fn build(status: &TrayStatus) -> Result<TrayIcon, String> {
+    TrayIconBuilder::new()
+        .with_id(APP_NAME)
+        .with_menu(Box::new(build_menu(status)?))
+        .with_menu_on_left_click(false)
+        .with_tooltip(tooltip(status))
+        .with_icon(make_icon(status)?)
+        .build()
+        .map_err(|e| e.to_string())
+}
+
+/// The menu is rebuilt because muda items cannot be hidden, and the error
+/// line comes and goes.
+fn apply(tray: &TrayIcon, status: &TrayStatus) {
+    if let Ok(menu) = build_menu(status) {
+        tray.set_menu(Some(Box::new(menu)));
+    }
+    let _ = tray.set_tooltip(Some(tooltip(status)));
+    if let Ok(icon) = make_icon(status) {
+        let _ = tray.set_icon(Some(icon));
+    }
+}
+
+fn run(
+    initial: TrayStatus,
+    actions: Sender<TrayAction>,
+    pending: Arc<Mutex<Option<TrayStatus>>>,
+    ready: Sender<Result<u32, String>>,
+) {
+    let mut msg: MSG = unsafe { std::mem::zeroed() };
+    // Creates this thread's message queue before anyone posts to it.
+    unsafe {
+        PeekMessageW(
+            &mut msg,
+            std::ptr::null_mut(),
+            WM_USER,
+            WM_USER,
+            PM_NOREMOVE,
+        );
+    }
+    let tray = match build(&initial) {
+        Ok(tray) => tray,
+        Err(e) => {
+            let _ = ready.send(Err(e));
+            return;
+        }
+    };
+    let menu_actions = actions.clone();
+    MenuEvent::set_event_handler(Some(Arc::new(move |event: MenuEvent| {
+        let action = if event.id == SETTINGS_ID {
+            TrayAction::OpenSettings
+        } else if event.id == QUIT_ID {
+            TrayAction::Quit
+        } else {
+            return;
+        };
+        let _ = menu_actions.send(action);
+    })));
+    TrayIconEvent::set_event_handler(Some(move |event: TrayIconEvent| {
+        if let TrayIconEvent::Click {
+            button: MouseButton::Left,
+            button_state: MouseButtonState::Up,
+            ..
+        } = event
+        {
+            let _ = actions.send(TrayAction::OpenSettings);
+        }
+    }));
+    let _ = ready.send(Ok(unsafe { GetCurrentThreadId() }));
+
+    loop {
+        let r = unsafe { GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) };
+        if r <= 0 {
+            break;
+        }
+        if msg.hwnd.is_null() && msg.message == WM_TRAY_QUIT {
+            break;
+        }
+        if msg.hwnd.is_null() && msg.message == WM_TRAY_UPDATE {
+            if let Some(status) = pending.lock().unwrap().take() {
+                apply(&tray, &status);
+            }
+            continue;
+        }
+        unsafe {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+    MenuEvent::set_event_handler(None);
+    drop(tray);
+}
+
+pub fn spawn(initial: TrayStatus, actions: Sender<TrayAction>) -> Result<Handle, String> {
+    let pending = Arc::new(Mutex::new(None));
+    let (ready_tx, ready_rx) = mpsc::channel();
+    let thread_pending = pending.clone();
+    std::thread::Builder::new()
+        .name("tray-windows".into())
+        .spawn(move || run(initial, actions, thread_pending, ready_tx))
+        .map_err(|e| e.to_string())?;
+    let thread_id = ready_rx
+        .recv()
+        .map_err(|_| "tray thread ended before the icon was created".to_string())??;
+    Ok(Handle { thread_id, pending })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Mode;
+    use crate::tray::State;
+
+    #[test]
+    fn ampersands_are_doubled() {
+        assert_eq!(escape_label("a & b"), "a && b");
+    }
+
+    #[test]
+    fn tooltip_fits_the_notification_area() {
+        let status = TrayStatus {
+            state: State::ConfigError,
+            polling_rate_hz: 1000,
+            mode: Mode::Fixed,
+            adaptive_signal: None,
+            last_error: Some("x".repeat(500)),
+        };
+        let text = tooltip(&status);
+        assert_eq!(text.encode_utf16().count(), TOOLTIP_MAX);
+        assert!(text.starts_with("synergy-middle - Config error - 1000 Hz fixed\nError: x"));
+    }
+}
