@@ -552,6 +552,120 @@ pub fn replace(exe: &Path, bytes: &[u8], swap: Swap) -> Result<(), String> {
     Ok(())
 }
 
+/// The app bundle `exe` runs from, when it is the program of one
+/// (`NAME.app/Contents/MacOS/PROGRAM`).
+pub fn app_bundle_of(exe: &Path) -> Option<PathBuf> {
+    let macos = exe.parent()?;
+    let contents = macos.parent()?;
+    let app = contents.parent()?;
+    let named = |p: &Path, name: &str| p.file_name().is_some_and(|n| n == name);
+    let is_app = app.extension().is_some_and(|e| e == "app");
+    (named(macos, "MacOS") && named(contents, "Contents") && is_app).then(|| app.to_path_buf())
+}
+
+/// Unpacks the `synergy-middle.app` folder of a `.tar.gz` release archive,
+/// at the top or in its one folder, as the new folder `dest`. Only folders
+/// and plain files are taken; a link in the bundle refuses the archive.
+pub fn unpack_app_from_tar_gz(bytes: &[u8], dest: &Path) -> Result<(), String> {
+    let app = MACOS_APP;
+    let mut archive = tar::Archive::new(flate2::read::GzDecoder::new(bytes));
+    let bad = |e: io::Error| format!("cannot read the archive: {e}");
+    let cannot = |p: &Path, e: io::Error| format!("cannot write {}: {e}", p.display());
+    std::fs::create_dir(dest).map_err(|e| cannot(dest, e))?;
+    for entry in archive.entries().map_err(bad)? {
+        let mut entry = entry.map_err(bad)?;
+        let name = String::from_utf8_lossy(&entry.path_bytes()).into_owned();
+        let parts = entry_parts(&name)?;
+        let rel = match parts.iter().position(|p| *p == app) {
+            Some(i) if i <= 1 => &parts[i + 1..],
+            _ => continue,
+        };
+        let path = rel.iter().fold(dest.to_path_buf(), |p, part| p.join(part));
+        let kind = entry.header().entry_type();
+        if kind.is_dir() {
+            std::fs::create_dir_all(&path).map_err(|e| cannot(&path, e))?;
+            continue;
+        }
+        if !kind.is_file() || rel.is_empty() {
+            return Err(format!(
+                "the app in the archive has a link or device: {name:?}"
+            ));
+        }
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir).map_err(|e| cannot(dir, e))?;
+        }
+        let mode = entry.header().mode().unwrap_or(0o644) & 0o777 | 0o644;
+        let data = read_limited(&mut entry, &name)?;
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(mode);
+        }
+        #[cfg(not(unix))]
+        let _ = mode;
+        let mut f = opts.open(&path).map_err(|e| cannot(&path, e))?;
+        f.write_all(&data).map_err(|e| cannot(&path, e))?;
+        f.sync_all().map_err(|e| cannot(&path, e))?;
+    }
+    let program = binary_path("macos")[1..]
+        .iter()
+        .fold(dest.to_path_buf(), |p, part| p.join(part));
+    if !program.is_file() {
+        return Err(format!(
+            "the archive has no {}",
+            shown(binary_path("macos"))
+        ));
+    }
+    Ok(())
+}
+
+/// Puts the app bundle in the `.tar.gz` release archive `bytes` in place of
+/// the bundle `app`, so its program, its Info.plist and its signature all
+/// come from the new release. The running program keeps the old files open.
+pub fn replace_app(app: &Path, bytes: &[u8]) -> Result<(), String> {
+    let dir = app
+        .parent()
+        .ok_or_else(|| format!("{} has no folder", app.display()))?;
+    let pid = std::process::id();
+    let new = dir.join(format!(".synergy-middle-update-{pid}.app"));
+    let old = dir.join(format!(".synergy-middle-old-{pid}.app"));
+    let _ = std::fs::remove_dir_all(&new);
+    let _ = std::fs::remove_dir_all(&old);
+    if let Err(e) = unpack_app_from_tar_gz(bytes, &new) {
+        let _ = std::fs::remove_dir_all(&new);
+        let hint = if e.contains("Permission denied") {
+            ": update it the way it was installed"
+        } else {
+            ""
+        };
+        return Err(format!("{e}{hint}"));
+    }
+    if let Err(e) = std::fs::rename(app, &old) {
+        let _ = std::fs::remove_dir_all(&new);
+        return Err(format!(
+            "cannot move {} to {}: {e}",
+            app.display(),
+            old.display()
+        ));
+    }
+    if let Err(e) = std::fs::rename(&new, app) {
+        let back = std::fs::rename(&old, app)
+            .err()
+            .map_or_else(String::new, |b| format!("; moving it back failed too: {b}"));
+        let _ = std::fs::remove_dir_all(&new);
+        return Err(format!("cannot replace {}: {e}{back}", app.display()));
+    }
+    if let Err(e) = std::fs::remove_dir_all(&old) {
+        eprintln!("update: cannot remove {}: {e}", old.display());
+    }
+    Ok(())
+}
+
+/// The app bundle's folder in the macOS release archives.
+const MACOS_APP: &str = "synergy-middle.app";
+
 /// Talks to GitHub, or to what `URL_ENV` names.
 pub struct Client {
     agent: ureq::Agent,
@@ -622,6 +736,17 @@ impl Client {
     /// Downloads the archive of `release` for this system and `SHA256SUMS`
     /// to `dir`, checks the archive and gives the binary in it.
     pub fn download(&self, release: &Release, dir: &Path) -> Result<Vec<u8>, String> {
+        let (name, bytes) = self.download_archive(release, dir)?;
+        binary_from(&name, &bytes, this_binary_path())
+    }
+
+    /// Downloads the archive of `release` for this system and `SHA256SUMS`
+    /// to `dir`, checks the archive and gives its name and bytes.
+    pub fn download_archive(
+        &self,
+        release: &Release,
+        dir: &Path,
+    ) -> Result<(String, Vec<u8>), String> {
         let name = this_bundle(release.version).ok_or_else(|| {
             format!(
                 "no release archive for {} {}",
@@ -649,18 +774,23 @@ impl Client {
             let bytes = std::fs::read(&bundle_path)
                 .map_err(|e| format!("cannot read {}: {e}", bundle_path.display()))?;
             verify(&bytes, &text, &name)?;
-            binary_from(&name, &bytes, this_binary_path())
+            Ok(bytes)
         })();
         let _ = std::fs::remove_file(&sums_path);
         let _ = std::fs::remove_file(&bundle_path);
         let _ = std::fs::remove_dir(dir);
-        result
+        result.map(|bytes| (name, bytes))
     }
 
-    /// Downloads `release` and puts its binary in place of `exe`.
+    /// Downloads `release` and puts its binary in place of `exe`; on macOS,
+    /// when `exe` runs from an app bundle, its whole bundle in place of
+    /// that bundle.
     pub fn install(&self, release: &Release, exe: &Path, dir: &Path) -> Result<(), String> {
-        let bytes = self.download(release, dir)?;
-        replace(exe, &bytes, SWAP)
+        let (name, bytes) = self.download_archive(release, dir)?;
+        match app_bundle_of(exe) {
+            Some(app) if cfg!(target_os = "macos") => replace_app(&app, &bytes),
+            _ => replace(exe, &binary_from(&name, &bytes, this_binary_path())?, SWAP),
+        }
     }
 }
 
@@ -1345,6 +1475,99 @@ mod tests {
                 .unwrap_err()
                 .contains("has no")
         );
+    }
+
+    #[test]
+    fn the_app_bundle_is_found_from_its_program() {
+        assert_eq!(
+            app_bundle_of(Path::new(
+                "/Users/u/Applications/synergy-middle.app/Contents/MacOS/synergy-middle"
+            )),
+            Some(PathBuf::from("/Users/u/Applications/synergy-middle.app"))
+        );
+        assert_eq!(
+            app_bundle_of(Path::new("/usr/local/bin/synergy-middle")),
+            None
+        );
+        assert_eq!(
+            app_bundle_of(Path::new("/x/plain/Contents/MacOS/synergy-middle")),
+            None
+        );
+    }
+
+    #[test]
+    fn on_macos_the_whole_app_bundle_is_replaced() {
+        let dir = temp_dir("app");
+        let app = dir.join("synergy-middle.app");
+        std::fs::create_dir_all(app.join("Contents/MacOS")).unwrap();
+        std::fs::write(app.join("Contents/MacOS/synergy-middle"), b"old").unwrap();
+        std::fs::write(app.join("Contents/Info.plist"), b"0.3.0").unwrap();
+        std::fs::write(app.join("Contents/only-in-the-old"), b"x").unwrap();
+        let top = "synergy-middle-v0.4.0-aarch64-macos";
+        let a = tar_gz(&[
+            (
+                &format!("{top}/synergy-middle.app/Contents/Info.plist"),
+                b"0.4.0",
+            ),
+            (
+                &format!("{top}/synergy-middle.app/Contents/MacOS/synergy-middle"),
+                b"new",
+            ),
+            (
+                &format!("{top}/synergy-middle.app/Contents/_CodeSignature/CodeResources"),
+                b"seal",
+            ),
+            (&format!("{top}/install-mac.sh"), b"not in the bundle"),
+        ]);
+        replace_app(&app, &a).unwrap();
+        let read = |p: &str| std::fs::read(app.join(p)).unwrap();
+        assert_eq!(read("Contents/MacOS/synergy-middle"), b"new");
+        assert_eq!(read("Contents/Info.plist"), b"0.4.0");
+        assert_eq!(read("Contents/_CodeSignature/CodeResources"), b"seal");
+        assert!(!app.join("Contents/only-in-the-old").exists());
+        assert!(!app.join("install-mac.sh").exists());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let meta = std::fs::metadata(app.join("Contents/MacOS/synergy-middle")).unwrap();
+            assert_eq!(meta.permissions().mode() & 0o777, 0o755);
+        }
+        let mut left: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        left.sort();
+        assert_eq!(left, ["synergy-middle.app"]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_bad_archive_leaves_the_app_bundle_as_it_was() {
+        let dir = temp_dir("app-bad");
+        let app = dir.join("synergy-middle.app");
+        std::fs::create_dir_all(app.join("Contents/MacOS")).unwrap();
+        std::fs::write(app.join("Contents/MacOS/synergy-middle"), b"old").unwrap();
+        let no_program = tar_gz(&[("t/synergy-middle.app/Contents/Info.plist", b"p")]);
+        let unsafe_path = tar_gz(&[
+            ("t/synergy-middle.app/Contents/MacOS/synergy-middle", b"new"),
+            ("t/synergy-middle.app/../../evil", b"x"),
+        ]);
+        assert!(
+            replace_app(&app, &no_program)
+                .unwrap_err()
+                .contains("has no")
+        );
+        assert!(
+            replace_app(&app, &unsafe_path)
+                .unwrap_err()
+                .contains("unsafe")
+        );
+        assert_eq!(
+            std::fs::read(app.join("Contents/MacOS/synergy-middle")).unwrap(),
+            b"old"
+        );
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     fn temp_dir(name: &str) -> PathBuf {

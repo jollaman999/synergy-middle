@@ -399,10 +399,13 @@ in the log; the same failure again is logged once a day.
 Installing downloads the release archive for this system
 (`synergy-middle-vX.Y.Z-ARCH-OS.tar.gz`, `.zip` on Windows) and the release's
 `SHA256SUMS` into `update/` in the state folder, refuses an archive whose
-SHA-256 differs from its line there, and takes only the program out of it. The
-program then replaces the running one in place: on Linux and macOS a new file
-beside it is renamed over it, on Windows the running file is moved aside to
-`synergy-middle.old.exe` (removed at the next start). The relay ends the way
+SHA-256 differs from its line there, and takes only the program out of it
+(on macOS, when it runs from `synergy-middle.app`, the whole app bundle, so its
+`Info.plist` and signature match the new program). The program then replaces
+the running one in place: on Linux a new file beside it is renamed over it, on
+macOS the new bundle is unpacked beside the old one and renamed over it, on
+Windows the running file is moved aside to `synergy-middle.old.exe` (removed
+at the next start). The relay ends the way
 Quit does (the tray and the clipboard session are closed, and a settings or
 info window opened from the tray) and the new version starts with the same options: on Linux
 and macOS in the same process, so a systemd service or the login session

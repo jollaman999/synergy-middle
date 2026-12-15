@@ -365,9 +365,11 @@ Synergy 클라이언트도 마찬가지라 서버와 이 PC 사이의 복사·�
 
 설치는 이 시스템용 릴리스 묶음(`synergy-middle-vX.Y.Z-ARCH-OS.tar.gz`, Windows 는
 `.zip`)과 릴리스의 `SHA256SUMS` 를 상태 폴더의 `update/` 에 내려받고, 묶음의
-SHA-256 이 `SHA256SUMS` 의 줄과 다르면 멈추며, 묶음에서 프로그램만 꺼냅니다. 그다음
-실행 중인 프로그램 자리에 넣습니다. Linux 와 macOS 는 옆에 새 파일을 쓴 뒤 이름을
-바꿔 덮고, Windows 는 실행 중인 파일을 `synergy-middle.old.exe` 로 옮겨 두고(다음
+SHA-256 이 `SHA256SUMS` 의 줄과 다르면 멈추며, 묶음에서 프로그램만 꺼냅니다(macOS 에서
+`synergy-middle.app` 으로 실행 중이면 앱 번들 전체를 꺼내 `Info.plist` 와 서명도 새
+프로그램과 맞춥니다). 그다음 실행 중인 프로그램 자리에 넣습니다. Linux 는 옆에 새
+파일을 쓴 뒤 이름을 바꿔 덮고, macOS 는 옛 번들 옆에 새 번들을 풀어 이름을 바꿔 덮고,
+Windows 는 실행 중인 파일을 `synergy-middle.old.exe` 로 옮겨 두고(다음
 시작 때 지움) 그 자리에 넣습니다. 중계는 종료 메뉴와 같은 길로 끝나고(트레이와
 클립보드 세션을 닫고, 트레이에서 연 설정 창·정보 창도 닫음) 새 버전이 같은 옵션으로
 시작합니다. Linux 와 macOS 는 같은 프로세스에서 이어지므로 systemd 서비스나 로그인
