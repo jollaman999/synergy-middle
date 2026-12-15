@@ -33,6 +33,7 @@ fn main() {
     let Some(dir) = pngs else { return };
     let dots = [
         ("", None),
+        ("-lime", Some(icon::LIME)),
         ("-gray", Some(icon::GRAY)),
         ("-amber", Some(icon::AMBER)),
         ("-red", Some(icon::RED)),

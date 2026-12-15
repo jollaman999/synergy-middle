@@ -26,6 +26,7 @@ use x11rb::{COPY_DEPTH_FROM_PARENT, COPY_FROM_PARENT, CURRENT_TIME};
 const PANEL_BG: u32 = 0x404040;
 const AMBER: u32 = 0xd29922;
 const GRAY: u32 = 0x8c959f;
+const LIME: u32 = 0x8fd14f;
 const WHITE: u32 = 0xffffff;
 const ICON_X: i16 = 8;
 const ICON_Y: i16 = 8;
@@ -246,7 +247,7 @@ fn docks_draws_updates_and_reports_clicks() {
     handle.update(status(State::UpstreamUnreachable));
     assert_eq!(px(26, 26, AMBER), AMBER);
     handle.update(status(State::Connected));
-    assert_eq!(px(26, 26, PANEL_BG), PANEL_BG, "no dot once connected");
+    assert_eq!(px(26, 26, LIME), LIME, "light green once connected");
     assert_eq!(px(12, 17, WHITE), WHITE);
 
     if let Ok(out) = std::env::var("TRAY_XWD_OUT") {

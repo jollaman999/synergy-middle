@@ -161,10 +161,10 @@ settings" entry to the application menu with its icon in
 The tray icon uses StatusNotifierItem (KDE, XFCE, Cinnamon, MATE, LXQt, and
 GNOME with the AppIndicator extension, which Ubuntu enables by default) and
 falls back to an XEmbed tray on X11. Plain GNOME without the extension has no
-tray; use the application menu entry there. The icon is a white pointer; a dot
-at its lower right shows the relay is not connected: grey while it waits for
-the Synergy client, amber when the server cannot be reached, red for an error
-in the config file.
+tray; use the application menu entry there. The icon is a white pointer with
+a dot at its lower right: light green while connected, grey while it waits
+for the Synergy client, amber when the server cannot be reached, red for an
+error in the config file.
 
 `./install.sh --systemd` runs it as a systemd user service without a tray
 instead (`systemctl --user enable --now synergy-middle`).

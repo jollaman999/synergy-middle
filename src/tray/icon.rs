@@ -1,7 +1,7 @@
 //! The icon, drawn in code from one outline: a white arrow pointer with a
 //! thin black edge, like the desktop's own pointer, so it reads on light and
-//! dark panels. While the relay is not connected a small dot at the lower
-//! right tells why. `contrib/synergy-middle.svg` has the same outline for
+//! dark panels. A small dot at the lower right tells the state: light
+//! green while connected, otherwise why it is not. `contrib/synergy-middle.svg` has the same outline for
 //! launchers and menus.
 
 use super::State;
@@ -12,6 +12,7 @@ pub struct Rgb(pub u8, pub u8, pub u8);
 pub const AMBER: Rgb = Rgb(0xd2, 0x99, 0x22);
 pub const RED: Rgb = Rgb(0xcf, 0x22, 0x2e);
 pub const GRAY: Rgb = Rgb(0x8c, 0x95, 0x9f);
+pub const LIME: Rgb = Rgb(0x8f, 0xd1, 0x4f);
 pub const WHITE: Rgb = Rgb(0xff, 0xff, 0xff);
 pub const BLACK: Rgb = Rgb(0x00, 0x00, 0x00);
 
@@ -83,7 +84,7 @@ impl Image {
 /// error in the config file.
 pub fn dot(state: State) -> Option<Rgb> {
     match state {
-        State::Connected => None,
+        State::Connected => Some(LIME),
         State::WaitingForClient => Some(GRAY),
         State::UpstreamUnreachable => Some(AMBER),
         State::ConfigError => Some(RED),
@@ -245,13 +246,13 @@ mod tests {
     }
 
     #[test]
-    fn dot_shows_the_state_unless_connected() {
-        assert_eq!(dot(State::Connected), None);
+    fn dot_shows_the_state() {
+        assert_eq!(dot(State::Connected), Some(LIME));
         assert_eq!(dot(State::WaitingForClient), Some(GRAY));
         assert_eq!(dot(State::UpstreamUnreachable), Some(AMBER));
         assert_eq!(dot(State::ConfigError), Some(RED));
         let (cx, cy, r) = DOT;
-        for color in [GRAY, AMBER, RED] {
+        for color in [LIME, GRAY, AMBER, RED] {
             let img = render(64, Some(color));
             let Rgb(cr, cg, cb) = color;
             assert_eq!(at(&img, cx, cy), [cr, cg, cb, 255]);
