@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!-- The synergy-middle icon: the outline in src/tray/icon.rs (POINTER, EDGE). -->
 <svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256">
-  <path d="M56 12 L56 216 L100 171 L133 244 L179 223 L146 152 L196 152 Z"
+  <path d="M56 12 L56 216 L107 164 L143 244 L172 230 L136 152 L196 152 Z"
         fill="#ffffff" stroke="#000000" stroke-width="10" stroke-linejoin="round"/>
 </svg>

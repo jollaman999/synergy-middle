@@ -22,10 +22,10 @@ pub const VIEW: f32 = 256.0;
 pub const POINTER: [(f32, f32); 7] = [
     (56.0, 12.0),
     (56.0, 216.0),
-    (100.0, 171.0),
-    (133.0, 244.0),
-    (179.0, 223.0),
-    (146.0, 152.0),
+    (107.0, 164.0),
+    (143.0, 244.0),
+    (172.0, 230.0),
+    (136.0, 152.0),
     (196.0, 152.0),
 ];
 /// Width of the black edge, centred on the outline.
@@ -79,9 +79,9 @@ impl Image {
     }
 }
 
-/// The dot for `state`: none while connected, grey while waiting for the
-/// Synergy client, amber when the server cannot be reached, red for an
-/// error in the config file.
+/// The dot for `state`: light green while connected, grey while waiting
+/// for the Synergy client, amber when the server cannot be reached, red for
+/// an error in the config file.
 pub fn dot(state: State) -> Option<Rgb> {
     match state {
         State::Connected => Some(LIME),
@@ -243,6 +243,27 @@ mod tests {
         assert_eq!(img.pixel(3, 8), [0, 0, 0, 255]);
         assert_eq!(img.pixel(4, 8)[..3], [255, 255, 255]);
         assert_eq!(img.pixel(2, 8), [0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn tail_is_slim_but_kept_at_16_px() {
+        let img = render(256, None);
+        let white = (100..256)
+            .filter(|&x| img.pixel(x, 200) == [255, 255, 255, 255])
+            .count();
+        assert!(
+            (20..=30).contains(&white),
+            "{white} px of white in the tail"
+        );
+        let img = render(16, None);
+        for y in 11..=13 {
+            let brightest = (6..16)
+                .map(|x| img.pixel(x, y))
+                .filter(|p| p[3] == 255)
+                .map(|p| p[0])
+                .max();
+            assert!(brightest >= Some(180), "row {y}: {brightest:?}");
+        }
     }
 
     #[test]
