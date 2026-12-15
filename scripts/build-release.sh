@@ -122,11 +122,20 @@ if [ "$build_windows" = 1 ]; then
 fi
 
 if [ -n "$archives" ]; then
-    : >dist/SHA256SUMS
     for a in $archives; do
-        (cd dist && sha256sum "$a") >>dist/SHA256SUMS
         echo "dist/$a"
     done
+    # List every archive of this version in dist/, not only the ones built
+    # now, so building one target does not drop the other's checksum.
+    (
+        cd dist
+        for a in "synergy-middle-v$version-x86_64-linux.tar.gz" \
+            "synergy-middle-v$version-x86_64-windows.zip"; do
+            if [ -f "$a" ]; then
+                sha256sum "$a"
+            fi
+        done
+    ) >dist/SHA256SUMS
     cat dist/SHA256SUMS
 fi
 
