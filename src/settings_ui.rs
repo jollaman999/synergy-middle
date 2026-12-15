@@ -1004,7 +1004,7 @@ pub const LOG_HEIGHT: f32 = 240.0;
 /// The window's inner size: room for the adaptive form, the longest one,
 /// without scrolling, and for the log below it. A shorter form leaves the
 /// log more.
-pub const WINDOW_SIZE: [f32; 2] = [720.0, 560.0 + LOG_HEIGHT];
+pub const WINDOW_SIZE: [f32; 2] = [600.0, 560.0 + LOG_HEIGHT];
 
 const WINDOW_ICON_SIZE: u32 = 64;
 
