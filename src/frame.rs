@@ -10,6 +10,18 @@ use std::fmt;
 /// stay far below this; anything bigger means the stream is not Synergy.
 pub const MAX_FRAME: usize = 16 * 1024 * 1024;
 
+/// Capacity an emptied buffer may keep. A large frame such as a clipboard
+/// chunk grows a buffer; this gives the memory back once it is drained.
+pub const KEEP_CAPACITY: usize = 64 * 1024;
+
+/// Empties `buf` and gives back memory beyond `KEEP_CAPACITY`.
+pub fn trim(buf: &mut Vec<u8>) {
+    buf.clear();
+    if buf.capacity() > KEEP_CAPACITY {
+        buf.shrink_to(KEEP_CAPACITY);
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub struct FrameTooLarge(pub usize);
 
@@ -43,6 +55,11 @@ impl FrameBuf {
 
     /// Returns the next complete frame, length prefix included.
     pub fn next_frame(&mut self) -> Result<Option<Vec<u8>>, FrameTooLarge> {
+        if self.start == self.buf.len() {
+            self.start = 0;
+            trim(&mut self.buf);
+            return Ok(None);
+        }
         let avail = &self.buf[self.start..];
         if avail.len() < 4 {
             return Ok(None);
@@ -104,6 +121,40 @@ mod tests {
         let mut fb = FrameBuf::new();
         fb.extend(&u32::MAX.to_be_bytes());
         assert!(fb.next_frame().is_err());
+    }
+
+    #[test]
+    fn a_drained_buffer_gives_back_a_large_frame() {
+        let big = encode(&vec![7u8; 1024 * 1024]);
+        let mut fb = FrameBuf::new();
+        fb.extend(&big[..100]);
+        assert_eq!(fb.next_frame().unwrap(), None);
+        fb.extend(&big[100..]);
+        fb.extend(&abs_move(1, 1)[..6]);
+        assert_eq!(fb.next_frame().unwrap().unwrap(), big);
+        assert_eq!(fb.next_frame().unwrap(), None);
+        assert!(
+            fb.buf.capacity() > KEEP_CAPACITY,
+            "partial frame still held"
+        );
+        fb.extend(&abs_move(1, 1)[6..]);
+        assert_eq!(fb.next_frame().unwrap().unwrap(), abs_move(1, 1));
+        assert_eq!(fb.next_frame().unwrap(), None);
+        assert!(fb.buf.capacity() <= KEEP_CAPACITY);
+        fb.extend(&abs_move(2, 2));
+        assert_eq!(fb.next_frame().unwrap().unwrap(), abs_move(2, 2));
+    }
+
+    #[test]
+    fn trim_keeps_small_buffers() {
+        let mut v = Vec::with_capacity(1024);
+        v.extend_from_slice(b"abc");
+        trim(&mut v);
+        assert!(v.is_empty());
+        assert_eq!(v.capacity(), 1024);
+        let mut v = vec![0u8; 1024 * 1024];
+        trim(&mut v);
+        assert!(v.is_empty() && v.capacity() <= KEEP_CAPACITY);
     }
 
     #[test]

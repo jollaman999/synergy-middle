@@ -38,9 +38,12 @@ Turning it off made the pointer speed the same at every polling rate.
 ## How it works
 
 - Server to client: messages are read as Synergy frames (4-byte big-endian
-  length + payload). A cursor move is sent at once if the interval since the
-  last sent move has passed; otherwise it waits and is replaced by any newer
-  move. Any other message (clicks, keys, clipboard, screen enter and leave,
+  length + payload). While the cursor moves, moves go out on a fixed clock,
+  one tick per `1 / polling_rate`, and only the newest move since the last
+  tick is sent. A move that arrives after a quiet tick goes out at once and
+  starts a new clock. On Linux, while a client on the same machine has not
+  read what it was sent, moves are held and only the newest goes out once it
+  has. Any other message (clicks, keys, clipboard, screen enter and leave,
   keep-alive) first releases the waiting move, so clicks land where the
   cursor was shown.
 - Client to server: copied unchanged.

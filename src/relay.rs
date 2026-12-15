@@ -3,7 +3,7 @@
 //! Server to client goes through the coalescer. Client to server is copied
 //! unchanged.
 
-use std::io::{self, Read, Write};
+use std::io::{self, Write};
 use std::net::{Shutdown, SocketAddr, TcpStream};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -11,10 +11,9 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::coalesce::Coalescer;
-use crate::frame::{FrameBuf, is_abs_move};
+use crate::frame::{FrameBuf, is_abs_move, trim};
+use crate::wait::{self, ClientQueue};
 
-/// Shortest read timeout; std rejects a zero timeout.
-const MIN_WAIT: Duration = Duration::from_micros(50);
 const STATS_EVERY: Duration = Duration::from_secs(60);
 
 pub struct Stats {
@@ -22,13 +21,17 @@ pub struct Stats {
     pub sent: u64,
 }
 
+/// Opens the connection to the upstream server.
+pub fn connect(upstream: SocketAddr) -> io::Result<TcpStream> {
+    TcpStream::connect_timeout(&upstream, Duration::from_secs(5))
+}
+
 pub fn serve(
     client: TcpStream,
-    upstream: SocketAddr,
+    server: TcpStream,
     interval_us: Arc<AtomicU64>,
     moves_in: Arc<AtomicU64>,
 ) -> io::Result<Stats> {
-    let server = TcpStream::connect_timeout(&upstream, Duration::from_secs(5))?;
     client.set_nodelay(true)?;
     server.set_nodelay(true)?;
 
@@ -41,6 +44,7 @@ pub fn serve(
         let _ = from.shutdown(Shutdown::Both);
     });
 
+    wait::precise_timers();
     let result = downward(&server, &client, &interval_us, &moves_in);
     let _ = server.shutdown(Shutdown::Both);
     let _ = client.shutdown(Shutdown::Both);
@@ -49,29 +53,27 @@ pub fn serve(
 }
 
 fn downward(
-    mut server: &TcpStream,
+    server: &TcpStream,
     mut client: &TcpStream,
     interval_us: &AtomicU64,
     moves_in: &AtomicU64,
 ) -> io::Result<Stats> {
     let mut frames = FrameBuf::new();
     let mut moves = Coalescer::new();
+    let mut queue = ClientQueue::new(client);
     let mut buf = vec![0u8; 64 * 1024];
-    let mut out = Vec::with_capacity(64 * 1024);
-    let mut next_stats = Instant::now() + STATS_EVERY;
+    let mut out = Vec::new();
+    let mut stats_from = Instant::now();
     let (mut last_received, mut last_sent) = (0, 0);
 
     loop {
-        let interval = Duration::from_micros(interval_us.load(Ordering::Relaxed));
-        let now = Instant::now();
-        let wait = moves
-            .deadline(now, interval)
-            .map(|due| due.saturating_duration_since(now).max(MIN_WAIT));
-        server.set_read_timeout(wait)?;
+        let us = interval_us.load(Ordering::Relaxed).max(1);
+        let interval = Duration::from_micros(us);
 
-        match server.read(&mut buf) {
-            Ok(0) => break,
-            Ok(n) => {
+        match wait::read_until(server, &mut buf, moves.deadline(Instant::now())) {
+            Ok(Some(0)) => break,
+            Ok(Some(n)) => {
+                let now = Instant::now();
                 frames.extend(&buf[..n]);
                 while let Some(frame) = frames
                     .next_frame()
@@ -79,46 +81,48 @@ fn downward(
                 {
                     if is_abs_move(&frame) {
                         moves_in.fetch_add(1, Ordering::Relaxed);
-                        moves.on_move(frame);
+                        moves.on_move(frame, now);
                     } else {
-                        if let Some(m) = moves.flush(Instant::now()) {
+                        if let Some(m) = moves.flush() {
                             out.extend_from_slice(&m);
                         }
                         out.extend_from_slice(&frame);
                     }
                 }
             }
-            Err(e)
-                if matches!(
-                    e.kind(),
-                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
-                ) => {}
+            Ok(None) => {}
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
             Err(e) => return Err(e),
         }
 
-        if let Some(m) = moves.on_tick(Instant::now(), interval) {
-            out.extend_from_slice(&m);
+        let now = Instant::now();
+        if moves.is_due(now) {
+            if queue.unread() > 0 {
+                moves.hold(now, interval);
+            } else if let Some(m) = moves.on_tick(now, interval) {
+                out.extend_from_slice(&m);
+            }
         }
         if !out.is_empty() {
             client.write_all(&out)?;
-            out.clear();
+            trim(&mut out);
         }
 
-        if Instant::now() >= next_stats {
+        let elapsed = now.saturating_duration_since(stats_from);
+        if elapsed >= STATS_EVERY {
             eprintln!(
-                "moves last {}s: received {} sent {} interval {:.2}ms",
-                STATS_EVERY.as_secs(),
+                "moves last {:.0}s: received {} sent {} polling rate {}Hz",
+                elapsed.as_secs_f64(),
                 moves.received - last_received,
                 moves.sent - last_sent,
-                interval.as_secs_f64() * 1000.0
+                1_000_000 / us
             );
             (last_received, last_sent) = (moves.received, moves.sent);
-            next_stats += STATS_EVERY;
+            stats_from = now;
         }
     }
 
-    if let Some(m) = moves.flush(Instant::now()) {
+    if let Some(m) = moves.flush() {
         let _ = client.write_all(&m);
     }
     Ok(Stats {
