@@ -452,15 +452,38 @@ mod tests {
         (a, b)
     }
 
+    /// The middle of `d`, sorted in place.
+    fn median(d: &mut [Duration]) -> Duration {
+        d.sort();
+        d[d.len() / 2]
+    }
+
     #[test]
     fn deadline_passes_without_data() {
+        // The wait ends at the deadline, not rounded up to the next
+        // millisecond as a socket read timeout is. A busy machine wakes any
+        // thread late, so the wait is held against a plain sleep just as long
+        // taken in turn with it: their medians stay within 300 us, where a
+        // millisecond rounding would be 500 us late on average.
+        #[cfg(target_os = "linux")]
+        linux::precise_timers();
         let (mut a, b) = pair();
         let mut buf = [0u8; 8];
-        let t0 = Instant::now();
-        let due = t0 + Duration::from_micros(1500);
-        assert_eq!(read_until(&b, &mut buf, Some(due)).unwrap(), None);
-        let late = Instant::now().duration_since(due);
-        assert!(late < Duration::from_micros(500), "woke {late:?} late");
+        let wait = Duration::from_micros(1500);
+        let (mut waited, mut slept) = (Vec::new(), Vec::new());
+        for _ in 0..15 {
+            let due = Instant::now() + wait;
+            assert_eq!(read_until(&b, &mut buf, Some(due)).unwrap(), None);
+            waited.push(Instant::now().duration_since(due));
+            let due = Instant::now() + wait;
+            std::thread::sleep(wait);
+            slept.push(Instant::now().duration_since(due));
+        }
+        let (waited, slept) = (median(&mut waited), median(&mut slept));
+        assert!(
+            waited < slept + Duration::from_micros(300),
+            "woke {waited:?} late, a sleep {slept:?}"
+        );
         a.write_all(b"xyz").unwrap();
         let due = Instant::now() + Duration::from_secs(5);
         assert_eq!(read_until(&b, &mut buf, Some(due)).unwrap(), Some(3));
