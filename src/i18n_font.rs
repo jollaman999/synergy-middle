@@ -80,7 +80,7 @@ fn fontconfig(_lang: Lang) -> Option<FontFile> {
 
 /// Font files known to cover `lang`, best first, as distributions and
 /// Windows install them.
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 pub fn known_fonts(lang: Lang) -> Vec<FontFile> {
     // Noto Sans CJK collections hold JP, KR, SC, TC and HK in this order.
     let noto = |index: u32| {
@@ -163,6 +163,32 @@ pub fn known_fonts(lang: Lang) -> Vec<FontFile> {
     names
         .iter()
         .map(|n| FontFile::new(dir.join(n), 0))
+        .collect()
+}
+
+/// Font files known to cover `lang`, best first, as macOS installs them.
+/// Arial Unicode, which covers all four, comes last.
+#[cfg(target_os = "macos")]
+pub fn known_fonts(lang: Lang) -> Vec<FontFile> {
+    const FONTS: &str = "/System/Library/Fonts";
+    let own: &[&str] = match lang {
+        Lang::Ko => &["AppleSDGothicNeo.ttc"],
+        Lang::Ja => &["ヒラギノ角ゴシック W3.ttc", "Hiragino Sans GB.ttc"],
+        Lang::ZhCn => &["Hiragino Sans GB.ttc", "STHeiti Light.ttc"],
+        Lang::ZhTw => &["STHeiti Light.ttc", "Hiragino Sans GB.ttc"],
+        _ => return Vec::new(),
+    };
+    own.iter()
+        .map(|n| FontFile::new(Path::new(FONTS).join(n), 0))
+        .chain([
+            FontFile::new(
+                Path::new(FONTS)
+                    .join("Supplemental")
+                    .join("Arial Unicode.ttf"),
+                0,
+            ),
+            FontFile::new("/Library/Fonts/Arial Unicode.ttf", 0),
+        ])
         .collect()
 }
 
@@ -332,13 +358,14 @@ mod tests {
     }
 
     /// The fonts of this machine: run where a CJK font is installed.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn this_system_has_a_font_for_each_cjk_language() {
-        if std::process::Command::new("fc-match")
-            .arg("--version")
-            .output()
-            .is_err()
+        if cfg!(target_os = "linux")
+            && std::process::Command::new("fc-match")
+                .arg("--version")
+                .output()
+                .is_err()
             && !known_fonts(Lang::Ko).iter().any(|f| f.path.is_file())
         {
             eprintln!("skipped: no fontconfig and no known CJK font");

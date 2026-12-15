@@ -6,7 +6,10 @@
 //! which made a waiting move go out late. On Windows a socket read timeout
 //! follows the system timer, about 15.6 ms by default; there a zero-byte
 //! overlapped receive signals an event when bytes arrive, and the wait is
-//! on that event and a high resolution waitable timer.
+//! on that event and a high resolution waitable timer. On macOS a socket
+//! read timeout follows the kernel's clock tick as well; there the wait is a
+//! kqueue on the socket and a nanosecond timer marked critical, which the
+//! kernel does not move later to batch it with other timers.
 //!
 //! `ClientQueue` reports how many bytes the client has not read yet. On
 //! loopback the bytes we send land in the client's receive queue at once and
@@ -19,7 +22,7 @@ use std::io::{self, Read};
 use std::net::TcpStream;
 use std::time::Instant;
 
-#[cfg(not(any(target_os = "linux", windows)))]
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 use std::time::Duration;
 
 /// Reads from `sock`, waiting at most until `deadline`. `Ok(None)` means the
@@ -55,7 +58,23 @@ pub fn read_until(
 
 /// Reads from `sock`, waiting at most until `deadline`. `Ok(None)` means the
 /// deadline passed first.
-#[cfg(not(any(target_os = "linux", windows)))]
+#[cfg(target_os = "macos")]
+pub fn read_until(
+    mut sock: &TcpStream,
+    buf: &mut [u8],
+    deadline: Option<Instant>,
+) -> io::Result<Option<usize>> {
+    if let Some(deadline) = deadline
+        && !macos::wait_in(sock, deadline)?
+    {
+        return Ok(None);
+    }
+    sock.read(buf).map(Some)
+}
+
+/// Reads from `sock`, waiting at most until `deadline`. `Ok(None)` means the
+/// deadline passed first.
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 pub fn read_until(
     mut sock: &TcpStream,
     buf: &mut [u8],
@@ -294,6 +313,159 @@ mod linux {
     }
 }
 
+#[cfg(target_os = "macos")]
+mod macos {
+    use std::cell::RefCell;
+    use std::ffi::c_void;
+    use std::io;
+    use std::net::TcpStream;
+    use std::os::fd::AsRawFd;
+    use std::time::Instant;
+
+    #[repr(C)]
+    struct Kevent {
+        ident: usize,
+        filter: i16,
+        flags: u16,
+        fflags: u32,
+        data: isize,
+        udata: *mut c_void,
+    }
+
+    #[repr(C)]
+    struct Timespec {
+        sec: i64,
+        nsec: i64,
+    }
+
+    unsafe extern "C" {
+        fn kqueue() -> i32;
+        fn kevent(
+            kq: i32,
+            changes: *const Kevent,
+            n_changes: i32,
+            events: *mut Kevent,
+            n_events: i32,
+            timeout: *const Timespec,
+        ) -> i32;
+        fn close(fd: i32) -> i32;
+    }
+
+    const EVFILT_READ: i16 = -1;
+    const EVFILT_TIMER: i16 = -7;
+    const EV_ADD: u16 = 0x0001;
+    const EV_ONESHOT: u16 = 0x0010;
+    const EV_ERROR: u16 = 0x4000;
+    const NOTE_NSECONDS: u32 = 0x0000_0004;
+    const NOTE_CRITICAL: u32 = 0x0000_0020;
+    /// The ident of the deadline timer; no descriptor has it.
+    const TIMER: usize = usize::MAX;
+
+    fn event(ident: usize, filter: i16, flags: u16, fflags: u32, data: isize) -> Kevent {
+        Kevent {
+            ident,
+            filter,
+            flags,
+            fflags,
+            data,
+            udata: std::ptr::null_mut(),
+        }
+    }
+
+    /// The kqueue of one relay thread, closed when the thread ends.
+    struct Queue(i32);
+
+    impl Drop for Queue {
+        fn drop(&mut self) {
+            // SAFETY: the descriptor is owned here and closed once.
+            unsafe { close(self.0) };
+        }
+    }
+
+    thread_local! {
+        static QUEUE: RefCell<Option<Queue>> = const { RefCell::new(None) };
+    }
+
+    fn queue() -> io::Result<i32> {
+        QUEUE.with(|q| {
+            if let Some(q) = q.borrow().as_ref() {
+                return Ok(q.0);
+            }
+            // SAFETY: plain call; the result is checked.
+            let fd = unsafe { kqueue() };
+            if fd < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            *q.borrow_mut() = Some(Queue(fd));
+            Ok(fd)
+        })
+    }
+
+    /// Waits until `sock` has bytes (or is closed) or `deadline` passes.
+    /// True when it has. Bytes already waiting end the wait at once, even
+    /// past the deadline.
+    ///
+    /// The deadline is a kqueue timer marked critical: a timeout given to
+    /// kevent itself is coalesced with other timers and was measured to
+    /// wake the relay about 0.4 ms late on a GitHub macOS runner.
+    pub fn wait_in(sock: &TcpStream, deadline: Instant) -> io::Result<bool> {
+        let kq = queue()?;
+        let fd = sock.as_raw_fd();
+        loop {
+            let wait = deadline.saturating_duration_since(Instant::now());
+            let read = event(fd as usize, EVFILT_READ, EV_ADD | EV_ONESHOT, 0, 0);
+            let mut got = [event(0, 0, 0, 0, 0), event(0, 0, 0, 0, 0)];
+            let n = if wait.is_zero() {
+                let now = Timespec { sec: 0, nsec: 0 };
+                // SAFETY: one change, room for two events, all valid for the call.
+                unsafe { kevent(kq, &read, 1, got.as_mut_ptr(), 2, &now) }
+            } else {
+                let ns = isize::try_from(wait.as_nanos()).unwrap_or(isize::MAX);
+                let timer = event(
+                    TIMER,
+                    EVFILT_TIMER,
+                    EV_ADD | EV_ONESHOT,
+                    NOTE_NSECONDS | NOTE_CRITICAL,
+                    ns,
+                );
+                let changes = [read, timer];
+                // SAFETY: two changes and room for two events, valid for the
+                // call; the timer ends the wait, so no timeout is needed.
+                unsafe {
+                    kevent(
+                        kq,
+                        changes.as_ptr(),
+                        2,
+                        got.as_mut_ptr(),
+                        2,
+                        std::ptr::null(),
+                    )
+                }
+            };
+            if n < 0 {
+                let e = io::Error::last_os_error();
+                if e.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(e);
+            }
+            for e in &got[..n as usize] {
+                if e.flags & EV_ERROR != 0 && e.data != 0 {
+                    return Err(io::Error::from_raw_os_error(e.data as i32));
+                }
+                if e.ident == fd as usize && e.filter == EVFILT_READ {
+                    return Ok(true);
+                }
+            }
+            if Instant::now() >= deadline {
+                return Ok(false);
+            }
+            // The timer of an earlier wait, or a socket this thread waited
+            // on before: their events are gone now.
+        }
+    }
+}
+
 #[cfg(windows)]
 mod windows {
     use std::cell::RefCell;
@@ -502,6 +674,24 @@ mod tests {
         a.write_all(b"d").unwrap();
         std::thread::sleep(Duration::from_millis(20));
         assert_eq!(read_until(&b, &mut buf, Some(past)).unwrap(), Some(1));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn bytes_on_another_socket_do_not_end_the_wait() {
+        let (mut a_far, a) = pair();
+        let (mut b_far, b) = pair();
+        let mut buf = [0u8; 8];
+        let soon = || Instant::now() + Duration::from_millis(5);
+        assert_eq!(read_until(&a, &mut buf, Some(soon())).unwrap(), None);
+        a_far.write_all(b"a").unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+        assert_eq!(read_until(&b, &mut buf, Some(soon())).unwrap(), None);
+        b_far.write_all(b"bb").unwrap();
+        let due = Instant::now() + Duration::from_secs(5);
+        assert_eq!(read_until(&b, &mut buf, Some(due)).unwrap(), Some(2));
+        assert_eq!(read_until(&a, &mut buf, Some(due)).unwrap(), Some(1));
+        assert_eq!(&buf[..1], b"a");
     }
 
     #[cfg(target_os = "linux")]

@@ -21,8 +21,10 @@ ksni = { version = "0.3", default-features = false, features = ["async-io", "blo
 x11rb = "0.13"
 zbus = { version = "5.19", default-features = false, features = ["async-io", "blocking-api"] }
 
-[target.'cfg(windows)'.dependencies]
+[target.'cfg(any(windows, target_os = "macos"))'.dependencies]
 tray-icon = { version = "0.28", default-features = false }
+
+[target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_Globalization",

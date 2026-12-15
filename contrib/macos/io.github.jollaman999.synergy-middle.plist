@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- Starts synergy-middle at login. install-mac.sh replaces @PROGRAM@ with
+     the program in the installed app and puts this file in
+     ~/Library/LaunchAgents. Settings:
+     ~/Library/Application Support/synergy-middle/config.yaml.
+     Interactive: launchd applies no limits meant for background work. -->
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>io.github.jollaman999.synergy-middle</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>@PROGRAM@</string>
+	</array>
+	<key>AssociatedBundleIdentifiers</key>
+	<string>io.github.jollaman999.synergy-middle</string>
+	<key>RunAtLoad</key>
+	<true/>
+	<key>ProcessType</key>
+	<string>Interactive</string>
+	<key>LimitLoadToSessionType</key>
+	<string>Aqua</string>
+</dict>
+</plist>

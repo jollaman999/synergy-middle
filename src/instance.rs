@@ -15,7 +15,7 @@ pub const SETTINGS: &str = "settings.lock";
 /// Held by the open info window.
 pub const INFO: &str = "info.lock";
 
-/// `name` in the state folder, next to the log file.
+/// `name` in the state folder (`trace::default_dir`).
 pub fn path(name: &str) -> Option<PathBuf> {
     crate::trace::default_dir().map(|d| d.join(name))
 }

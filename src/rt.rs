@@ -30,6 +30,13 @@
 //! On Windows each thread joins the MMCSS "Games" task at high priority, or
 //! failing that gets THREAD_PRIORITY_HIGHEST. Either is undone when the
 //! thread ends.
+//!
+//! On macOS each thread gets the Mach time constraint policy, the realtime
+//! class audio threads use: the kernel runs it ahead of ordinary threads as
+//! long as it needs no more than its computation time per period, and puts
+//! it back to ordinary scheduling for a while when it keeps running past
+//! that, so it cannot take the machine. Failing that it gets the
+//! user-interactive QoS class. Either ends with the thread.
 
 use std::cell::Cell;
 use std::fmt;
@@ -52,6 +59,11 @@ pub enum Outcome {
     Mmcss,
     /// THREAD_PRIORITY_HIGHEST, after MMCSS was refused.
     Highest { mmcss_refused: String },
+    /// The Mach time constraint policy (macOS).
+    TimeConstraint,
+    /// The user-interactive QoS class, after the time constraint policy
+    /// was refused (macOS).
+    UserInteractive { time_constraint_refused: String },
     /// Left as it was.
     Unchanged { reason: String },
 }
@@ -71,6 +83,13 @@ impl fmt::Display for Outcome {
             Self::Highest { mmcss_refused } => {
                 write!(f, "highest (MMCSS refused: {mmcss_refused})")
             }
+            Self::TimeConstraint => write!(f, "realtime (Mach time constraint)"),
+            Self::UserInteractive {
+                time_constraint_refused,
+            } => write!(
+                f,
+                "QoS user-interactive (time constraint refused: {time_constraint_refused})"
+            ),
             Self::Unchanged { reason } => write!(f, "unchanged ({reason})"),
         }
     }
@@ -92,6 +111,8 @@ pub fn raise_this_thread() {
     linux::raise();
     #[cfg(windows)]
     report(windows::raise());
+    #[cfg(target_os = "macos")]
+    report(macos::raise());
 }
 
 /// Logs the realtime threads that ran past RLIMIT_RTTIME and were put back
@@ -163,7 +184,10 @@ pub fn last_outcome() -> Option<Outcome> {
     LAST.lock().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
-#[cfg_attr(not(any(target_os = "linux", windows)), allow(dead_code))]
+#[cfg_attr(
+    not(any(target_os = "linux", target_os = "macos", windows)),
+    allow(dead_code)
+)]
 fn report(o: Outcome) {
     let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
     if last.as_ref() != Some(&o) {
@@ -319,6 +343,31 @@ pub fn decide(
             Err(e) => unchanged(format!("realtime: {refused}; nice: {e}")),
         },
     }
+}
+
+/// Nominal time between two ticks the time constraint policy is set up for:
+/// one tick at 1000 Hz. The policy does not hold the thread to it.
+pub const MACH_PERIOD_NS: u64 = 1_000_000;
+/// Most CPU time a relay thread takes in one period.
+pub const MACH_COMPUTATION_NS: u64 = 200_000;
+/// The work of a period is done within this long of its start.
+pub const MACH_CONSTRAINT_NS: u64 = 1_000_000;
+
+/// The thread_time_constraint_policy (period, computation, constraint,
+/// preemptible) in Mach absolute time units, for a timebase of
+/// `numer / denom` nanoseconds per unit.
+#[cfg(any(target_os = "macos", test))]
+pub fn mach_time_constraint(numer: u32, denom: u32) -> [u32; 4] {
+    let units = |ns: u64| {
+        let u = u128::from(ns) * u128::from(denom.max(1)) / u128::from(numer.max(1));
+        u32::try_from(u).unwrap_or(u32::MAX)
+    };
+    [
+        units(MACH_PERIOD_NS),
+        units(MACH_COMPUTATION_NS),
+        units(MACH_CONSTRAINT_NS),
+        1,
+    ]
 }
 
 fn unchanged(reason: String) -> Outcome {
@@ -686,6 +735,79 @@ mod windows {
     }
 }
 
+#[cfg(target_os = "macos")]
+mod macos {
+    use std::io;
+
+    use super::{Outcome, mach_time_constraint};
+
+    #[repr(C)]
+    struct Timebase {
+        numer: u32,
+        denom: u32,
+    }
+
+    unsafe extern "C" {
+        static mach_task_self_: u32;
+        fn mach_thread_self() -> u32;
+        fn mach_port_deallocate(task: u32, name: u32) -> i32;
+        fn mach_timebase_info(info: *mut Timebase) -> i32;
+        fn thread_policy_set(thread: u32, flavor: u32, info: *const u32, count: u32) -> i32;
+        fn pthread_set_qos_class_self_np(class: u32, relative_priority: i32) -> i32;
+    }
+
+    const THREAD_TIME_CONSTRAINT_POLICY: u32 = 2;
+    const THREAD_TIME_CONSTRAINT_POLICY_COUNT: u32 = 4;
+    const QOS_CLASS_USER_INTERACTIVE: u32 = 0x21;
+
+    pub fn raise() -> Outcome {
+        let refused = match time_constraint() {
+            Ok(()) => return Outcome::TimeConstraint,
+            Err(e) => e,
+        };
+        // SAFETY: plain call on the calling thread.
+        let r = unsafe { pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0) };
+        if r == 0 {
+            return Outcome::UserInteractive {
+                time_constraint_refused: refused,
+            };
+        }
+        Outcome::Unchanged {
+            reason: format!(
+                "time constraint: {refused}; QoS: {}",
+                io::Error::from_raw_os_error(r)
+            ),
+        }
+    }
+
+    fn time_constraint() -> Result<(), String> {
+        let mut tb = Timebase { numer: 0, denom: 0 };
+        // SAFETY: fills the one struct it is given.
+        let kr = unsafe { mach_timebase_info(&mut tb) };
+        if kr != 0 || tb.numer == 0 || tb.denom == 0 {
+            return Err(format!("mach_timebase_info: kern_return {kr}"));
+        }
+        let policy = mach_time_constraint(tb.numer, tb.denom);
+        // SAFETY: the port names this thread; it is given back below.
+        let thread = unsafe { mach_thread_self() };
+        // SAFETY: `policy` holds THREAD_TIME_CONSTRAINT_POLICY_COUNT words.
+        let kr = unsafe {
+            thread_policy_set(
+                thread,
+                THREAD_TIME_CONSTRAINT_POLICY,
+                policy.as_ptr(),
+                THREAD_TIME_CONSTRAINT_POLICY_COUNT,
+            )
+        };
+        // SAFETY: gives back the reference mach_thread_self took.
+        unsafe { mach_port_deallocate(mach_task_self_, thread) };
+        if kr != 0 {
+            return Err(format!("thread_policy_set: kern_return {kr}"));
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -951,6 +1073,35 @@ mod tests {
         assert_eq!(run(true), 0);
         let busy = run(false);
         assert!((3..=5).contains(&busy), "{busy}");
+    }
+
+    #[test]
+    fn mach_policy_is_in_timebase_units() {
+        // Intel Macs count nanoseconds; Apple silicon 24 MHz ticks, 125/3 ns each.
+        assert_eq!(
+            mach_time_constraint(1, 1),
+            [1_000_000, 200_000, 1_000_000, 1]
+        );
+        assert_eq!(mach_time_constraint(125, 3), [24_000, 4_800, 24_000, 1]);
+        assert_eq!(mach_time_constraint(1, u32::MAX)[0], u32::MAX);
+        assert_eq!(
+            Outcome::TimeConstraint.to_string(),
+            "realtime (Mach time constraint)"
+        );
+        assert_eq!(
+            Outcome::UserInteractive {
+                time_constraint_refused: "kern_return 4".into()
+            }
+            .to_string(),
+            "QoS user-interactive (time constraint refused: kern_return 4)"
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_thread_gets_the_time_constraint_policy() {
+        let o = std::thread::spawn(macos::raise).join().unwrap();
+        assert_eq!(o, Outcome::TimeConstraint);
     }
 
     #[test]

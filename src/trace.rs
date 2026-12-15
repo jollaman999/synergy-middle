@@ -245,8 +245,19 @@ pub fn default_dir() -> Option<PathBuf> {
     }
 }
 
+/// `$XDG_STATE_HOME/synergy-middle` when that is set, else
+/// `~/Library/Application Support/synergy-middle`, next to the config file.
+#[cfg(target_os = "macos")]
+pub fn default_dir() -> Option<PathBuf> {
+    crate::config::macos_dir(
+        std::env::var_os("XDG_STATE_HOME"),
+        std::env::var_os("HOME"),
+        "Application Support",
+    )
+}
+
 /// `$XDG_STATE_HOME/synergy-middle`, or the same under `~/.local/state`.
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 pub fn default_dir() -> Option<PathBuf> {
     let base = match std::env::var_os("XDG_STATE_HOME") {
         Some(dir) if !dir.is_empty() => PathBuf::from(dir),

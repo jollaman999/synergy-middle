@@ -42,6 +42,11 @@ fn apply(status: &mut TrayStatus, line: &str) -> Result<(), String> {
 }
 
 fn main() {
+    tray::with_event_loop(demo);
+}
+
+/// The demo itself; on macOS it runs beside the main thread's event loop.
+fn demo() {
     let mut status = TrayStatus {
         state: State::WaitingForClient,
         polling_rate_hz: 1000,

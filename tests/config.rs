@@ -29,7 +29,7 @@ fn save_then_load_round_trips() {
         language: Choice::Lang(Lang::Ko),
         update: Policy::Off,
     }];
-    if cfg!(not(windows)) {
+    if !synergy_middle::config::FIXED_ONLY {
         cases.push(Settings {
             listen: "127.0.0.1:24801".parse().unwrap(),
             upstream: "server.example:24800".into(),
@@ -112,7 +112,7 @@ fn save_refuses_invalid_settings() {
 /// The shipped example is exactly what the settings window would write for
 /// the defaults, so the two cannot drift apart.
 #[test]
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 fn example_file_matches_render() {
     use synergy_middle::config::{DEFAULT_POLLING_RATE, DEFAULT_SMOOTHING, render};
     let s = Settings {

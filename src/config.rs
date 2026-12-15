@@ -25,9 +25,9 @@ pub const DEFAULT_POLLING_RATE: u32 = 1000;
 pub const DEFAULT_MIN_POLLING_RATE: u32 = 250;
 pub const DEFAULT_MAX_POLLING_RATE: u32 = 8000;
 pub const DEFAULT_SMOOTHING: bool = true;
-/// Clipboard sharing is on by default on Linux; on Windows the Synergy
-/// client shares the clipboard itself and the relay has none.
-pub const DEFAULT_CLIPBOARD: bool = !ON_WINDOWS;
+/// Clipboard sharing is on by default on Linux; on Windows and macOS the
+/// Synergy client shares the clipboard itself and the relay has none.
+pub const DEFAULT_CLIPBOARD: bool = !FIXED_ONLY;
 pub const DEFAULT_UPDATE: Policy = Policy::Notify;
 
 pub const KEYS: [&str; 10] = [
@@ -43,7 +43,19 @@ pub const KEYS: [&str; 10] = [
     "update",
 ];
 
-const ON_WINDOWS: bool = cfg!(windows);
+/// The system this build runs on when it has fixed mode only and no
+/// clipboard of the relay's own; `None` on Linux, which has both.
+const LIMITED_ON: Option<&str> = if cfg!(windows) {
+    Some("Windows")
+} else if cfg!(target_os = "macos") {
+    Some("macOS")
+} else {
+    None
+};
+
+/// True where adaptive mode is not available (Windows and macOS): it
+/// measures the backlog of a Linux desktop.
+pub const FIXED_ONLY: bool = LIMITED_ON.is_some();
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
@@ -61,8 +73,12 @@ impl Mode {
         }
     }
 
-    fn default_for(windows: bool) -> Self {
-        if windows { Mode::Fixed } else { Mode::Adaptive }
+    fn default_for(fixed_only: bool) -> Self {
+        if fixed_only {
+            Mode::Fixed
+        } else {
+            Mode::Adaptive
+        }
     }
 }
 
@@ -151,9 +167,41 @@ pub fn default_path() -> Option<PathBuf> {
     }
 }
 
+/// `$XDG_CONFIG_HOME/synergy-middle/config.yaml` when that is set, else
+/// `~/Library/Application Support/synergy-middle/config.yaml`.
+#[cfg(target_os = "macos")]
+pub fn default_path() -> Option<PathBuf> {
+    let dir = macos_dir(
+        std::env::var_os("XDG_CONFIG_HOME"),
+        std::env::var_os("HOME"),
+        "Application Support",
+    )?;
+    Some(dir.join("config.yaml"))
+}
+
+/// `synergy-middle` under `xdg` when that is set and not empty, else under
+/// `~/Library/<library>`: macOS keeps settings in Application Support and
+/// logs in Logs. The XDG variables still win, so a test or a user who sets
+/// them gets the same layout as on Linux.
+#[cfg(any(target_os = "macos", test))]
+pub fn macos_dir(
+    xdg: Option<std::ffi::OsString>,
+    home: Option<std::ffi::OsString>,
+    library: &str,
+) -> Option<PathBuf> {
+    let base = match xdg {
+        Some(dir) if !dir.is_empty() => PathBuf::from(dir),
+        _ => match home {
+            Some(home) if !home.is_empty() => PathBuf::from(home).join("Library").join(library),
+            _ => return None,
+        },
+    };
+    Some(base.join("synergy-middle"))
+}
+
 /// `$XDG_CONFIG_HOME/synergy-middle/config.yaml`, or the same under
 /// `~/.config`.
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 pub fn default_path() -> Option<PathBuf> {
     let base = match std::env::var_os("XDG_CONFIG_HOME") {
         Some(dir) if !dir.is_empty() => PathBuf::from(dir),
@@ -413,10 +461,12 @@ fn is_local(ip: IpAddr) -> bool {
 
 /// Merges the command line over the file and checks the result.
 pub fn resolve(cli: RawConfig, file: RawConfig) -> Result<Settings, String> {
-    resolve_on(cli, file, ON_WINDOWS)
+    resolve_on(cli, file, LIMITED_ON)
 }
 
-fn resolve_on(cli: RawConfig, file: RawConfig, windows: bool) -> Result<Settings, String> {
+/// `limited` names the system when it has fixed mode only and no clipboard
+/// of the relay's own (see `LIMITED_ON`).
+fn resolve_on(cli: RawConfig, file: RawConfig, limited: Option<&str>) -> Result<Settings, String> {
     let listen = parse_listen(
         cli.listen
             .or(file.listen)
@@ -434,13 +484,17 @@ fn resolve_on(cli: RawConfig, file: RawConfig, windows: bool) -> Result<Settings
         ));
     }
     let mode = match cli.mode.or(file.mode).as_deref() {
-        None => Mode::default_for(windows),
+        None => Mode::default_for(limited.is_some()),
         Some("adaptive") => Mode::Adaptive,
         Some("fixed") => Mode::Fixed,
         Some(other) => return Err(format!("mode must be adaptive or fixed, got {other}")),
     };
-    if windows && mode == Mode::Adaptive {
-        return Err("mode adaptive is not available on Windows, use fixed".into());
+    if let Some(system) = limited
+        && mode == Mode::Adaptive
+    {
+        return Err(format!(
+            "mode adaptive is not available on {system}, use fixed"
+        ));
     }
     let polling_rate = cli
         .polling_rate
@@ -450,13 +504,17 @@ fn resolve_on(cli: RawConfig, file: RawConfig, windows: bool) -> Result<Settings
         .smoothing
         .or(file.smoothing)
         .unwrap_or(DEFAULT_SMOOTHING);
-    let clipboard = cli.clipboard.or(file.clipboard).unwrap_or(!windows);
-    if windows && clipboard {
-        return Err(
-            "clipboard is not available on Windows, where the Synergy client shares the \
+    let clipboard = cli
+        .clipboard
+        .or(file.clipboard)
+        .unwrap_or(limited.is_none());
+    if let Some(system) = limited
+        && clipboard
+    {
+        return Err(format!(
+            "clipboard is not available on {system}, where the Synergy client shares the \
              clipboard itself: set it to false"
-                .into(),
-        );
+        ));
     }
     let language = cli.language.or(file.language).unwrap_or_default();
     let update = cli.update.or(file.update).unwrap_or(DEFAULT_UPDATE);
@@ -539,7 +597,8 @@ pub fn render(s: &Settings) -> String {
         "\
 # synergy-middle configuration
 # Location: ~/.config/synergy-middle/config.yaml
-#   (Windows: %APPDATA%\\synergy-middle\\config.yaml)
+#   (Windows: %APPDATA%\\synergy-middle\\config.yaml,
+#   macOS: ~/Library/Application Support/synergy-middle/config.yaml)
 # Changes are applied as soon as the file is saved.
 # Every key except upstream is optional; command line options win over this file.
 # Unknown keys and values that are not in the allowed lists are errors.
@@ -569,7 +628,7 @@ polling_rate: {rate}
 #   {max_drop}%, more for a larger share (below {strong_pct}% only {busy_run} times in a row).
 #   No backlog at all: the rate rises by {raise_pct}%. After a drop it rises again
 #   only after {clean_after} clean verdicts and stays below the busy rate for {ceiling} verdicts.
-# fixed: always use polling_rate (the only mode on Windows).
+# fixed: always use polling_rate (the only mode on Windows and macOS).
 mode: {mode}
 
 # The range adaptive mode moves within. min_polling_rate <= polling_rate <=
@@ -584,8 +643,8 @@ mode: {mode}
 # come evenly there is no delay.
 smoothing: {smoothing}
 
-# clipboard: true or false (Linux only; on Windows the Synergy client shares
-# the clipboard itself, so it must be false there). Shares text, HTML and
+# clipboard: true or false (Linux only; on Windows and macOS the Synergy client
+# shares the clipboard itself, so it must be false there). Shares text, HTML and
 # images with the server through the desktop portal, both ways; the server's
 # clipboard size limit applies. The desktop asks once for permission when the
 # relay starts. Files are not shared. Off, clipboard messages pass unchanged.
@@ -676,7 +735,7 @@ mod tests {
     const UP: &str = "upstream: 192.0.2.10:24800\n";
 
     fn load_str(text: &str) -> Result<Settings, String> {
-        resolve_on(RawConfig::default(), parse(text)?, false)
+        resolve_on(RawConfig::default(), parse(text)?, None)
     }
 
     fn with(extra: &str) -> Result<Settings, String> {
@@ -760,7 +819,7 @@ mod tests {
         };
         let file = parse(&format!("{UP}update: off\n")).unwrap();
         assert_eq!(
-            resolve_on(cli, file, false).unwrap().update,
+            resolve_on(cli, file, None).unwrap().update,
             Policy::Notify,
             "the command line wins"
         );
@@ -812,7 +871,7 @@ mod tests {
             ..Default::default()
         };
         let file = parse(&format!("{UP}language: ja\n")).unwrap();
-        let s = resolve_on(cli, file, false).unwrap();
+        let s = resolve_on(cli, file, None).unwrap();
         assert_eq!(s.language, Choice::Lang(Lang::De), "the command line wins");
         let s = load_str(UP).unwrap();
         assert_eq!(s.language, Choice::Auto);
@@ -912,7 +971,7 @@ mod tests {
             ..Default::default()
         };
         let file = parse(&format!("{UP}smoothing: false\n")).unwrap();
-        assert!(resolve_on(cli, file, false).unwrap().smoothing);
+        assert!(resolve_on(cli, file, None).unwrap().smoothing);
     }
 
     #[test]
@@ -932,9 +991,10 @@ mod tests {
             ..Default::default()
         };
         let file = parse(&format!("{UP}clipboard: true\n")).unwrap();
-        assert!(!resolve_on(cli, file, false).unwrap().clipboard);
+        assert!(!resolve_on(cli, file, None).unwrap().clipboard);
 
-        let win = |text: &str| resolve_on(RawConfig::default(), parse(text).unwrap(), true);
+        let win =
+            |text: &str| resolve_on(RawConfig::default(), parse(text).unwrap(), Some("Windows"));
         assert!(!win(UP).unwrap().clipboard);
         assert!(!win(&format!("{UP}clipboard: false\n")).unwrap().clipboard);
         let e = win(&format!("{UP}clipboard: true\n")).unwrap_err();
@@ -943,7 +1003,7 @@ mod tests {
             clipboard: Some(true),
             ..Default::default()
         };
-        assert!(resolve_on(cli, parse(UP).unwrap(), true).is_err());
+        assert!(resolve_on(cli, parse(UP).unwrap(), Some("Windows")).is_err());
     }
 
     #[test]
@@ -1114,7 +1174,7 @@ mod tests {
             upstream: Some("192.0.2.11:24800".into()),
             ..Default::default()
         };
-        let s = resolve_on(cli, file, false).unwrap();
+        let s = resolve_on(cli, file, None).unwrap();
         assert_eq!(
             (s.upstream.as_str(), s.mode, s.polling_rate),
             ("192.0.2.11:24800", Mode::Fixed, 1000)
@@ -1122,17 +1182,56 @@ mod tests {
     }
 
     #[test]
-    fn windows_is_fixed_only() {
-        let s = resolve_on(RawConfig::default(), parse(UP).unwrap(), true).unwrap();
-        assert_eq!(s.mode, Mode::Fixed);
-        let e = resolve_on(
-            RawConfig::default(),
-            parse(&format!("{UP}mode: adaptive\n")).unwrap(),
-            true,
-        )
-        .unwrap_err();
-        assert!(e.contains("not available on Windows"), "{e}");
+    fn windows_and_macos_are_fixed_only() {
+        for system in ["Windows", "macOS"] {
+            let s = resolve_on(RawConfig::default(), parse(UP).unwrap(), Some(system)).unwrap();
+            assert_eq!(s.mode, Mode::Fixed);
+            assert!(!s.clipboard);
+            let e = resolve_on(
+                RawConfig::default(),
+                parse(&format!("{UP}mode: adaptive\n")).unwrap(),
+                Some(system),
+            )
+            .unwrap_err();
+            assert_eq!(
+                e,
+                format!("mode adaptive is not available on {system}, use fixed")
+            );
+            let e = resolve_on(
+                RawConfig::default(),
+                parse(&format!("{UP}clipboard: true\n")).unwrap(),
+                Some(system),
+            )
+            .unwrap_err();
+            assert!(
+                e.starts_with(&format!("clipboard is not available on {system},")),
+                "{e}"
+            );
+        }
         assert_eq!(load_str(UP).unwrap().mode, Mode::Adaptive);
+        assert_eq!(FIXED_ONLY, cfg!(any(windows, target_os = "macos")));
+        assert_eq!(DEFAULT_CLIPBOARD, !FIXED_ONLY);
+    }
+
+    #[test]
+    fn macos_folders_follow_xdg_then_the_library() {
+        let some = |s: &str| Some(std::ffi::OsString::from(s));
+        assert_eq!(
+            macos_dir(None, some("/Users/u"), "Application Support"),
+            Some(PathBuf::from(
+                "/Users/u/Library/Application Support/synergy-middle"
+            ))
+        );
+        assert_eq!(
+            macos_dir(some(""), some("/Users/u"), "Logs"),
+            Some(PathBuf::from("/Users/u/Library/Logs/synergy-middle"))
+        );
+        assert_eq!(
+            macos_dir(some("/x/config"), some("/Users/u"), "Application Support"),
+            Some(PathBuf::from("/x/config/synergy-middle"))
+        );
+        assert_eq!(macos_dir(None, None, "Logs"), None);
+        assert_eq!(macos_dir(None, some(""), "Logs"), None);
     }
 
     #[cfg(windows)]
@@ -1152,7 +1251,20 @@ mod tests {
         );
     }
 
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_defaults() {
+        assert_eq!(
+            resolve(RawConfig::default(), parse(UP).unwrap())
+                .unwrap()
+                .mode,
+            Mode::Fixed
+        );
+        let p = default_path().unwrap();
+        assert!(p.ends_with("synergy-middle/config.yaml"), "{}", p.display());
+    }
+
+    #[cfg(not(any(windows, target_os = "macos")))]
     #[test]
     fn linux_defaults() {
         assert_eq!(
@@ -1187,7 +1299,7 @@ mod tests {
         assert!(render(&s).contains("\nsmoothing: false\n"));
         assert!(render(&s).contains("\nclipboard: false\n"));
         assert_eq!(
-            resolve_on(RawConfig::default(), parse(&render(&s)).unwrap(), false).unwrap(),
+            resolve_on(RawConfig::default(), parse(&render(&s)).unwrap(), None).unwrap(),
             s
         );
     }

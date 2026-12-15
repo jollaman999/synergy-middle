@@ -89,7 +89,8 @@ Windows 서버 참고: "포인터 정확도 향상" 이 켜져 있으면, 저희
 - 중계 스레드 둘(서버 → 클라이언트: 이동·클릭·키, 클라이언트 → 서버: 연결 유지·화면
   정보·클립보드)은 CPU 가 바쁠 때도 박자가 밀리지 않게 우선순위를 올려 달라고 요청합니다. Linux 는 rtkit 으로
   SCHED_RR, 실시간이 거절되면 nice 를 낮추고, Windows 는 MMCSS "Games" 작업에
-  들어갑니다. 결과는 `thread priority: ...` 로그로 남깁니다. Linux 에서 이 요청은
+  들어갑니다. macOS 는 Mach time constraint 정책(오디오 스레드가 쓰는 실시간 등급)을,
+  거절되면 user-interactive QoS 등급을 씁니다. 결과는 `thread priority: ...` 로그로 남깁니다. Linux 에서 이 요청은
   뒤에서 따로 보내므로 시스템 버스가 응답하지 않아도 중계가 기다리지 않습니다. 중계
   스레드는 rtkit 요청을 20초에 10번까지만 쓰고, rtkit 이 바쁘다고 하면 같은
   스레드를 21초 뒤에 다시 요청합니다. 실시간 스레드가 오래 쉬지 못하면(바이트가 쉬지
@@ -102,8 +103,8 @@ Windows 서버 참고: "포인터 정확도 향상" 이 켜져 있으면, 저희
   번만 요청하고, rtkit 의 사용자별 상한(20초에 약 25번)을 사운드 서버 몫으로 남기게
   20초에 12번까지만 씁니다. 다른 사용자의 클라이언트나 다른 컴퓨터의 클라이언트는
   건드리지 않습니다. Windows 는 중계기와 클라이언트 프로세스를 "높음" 우선순위
-  클래스로 올립니다. 결과는 `client priority: ...` (Windows 는
-  `process priority: ...` 도) 로그로 남깁니다.
+  클래스로 올립니다. macOS 는 클라이언트를 건드리지 않습니다. 결과는
+  `client priority: ...` (Windows 는 `process priority: ...` 도) 로그로 남깁니다.
 - 1분마다 받은 이동 수, 보낸 이동 수, 현재 레이트를 로그로 남깁니다.
 
 TLS 없는 TCP 만 지원합니다. Synergy 에서 TLS 를 켜면 중계 프로그램이 내용을
@@ -115,7 +116,8 @@ synergy-middle 은 하나만 돕니다. 도는 중에 다시 띄우면(로그인
 것이 겹칠 때 등) 새로 띄운 쪽이 `synergy-middle is already running` 을 로그에 남기고
 0 으로 끝납니다. 설정 창과 정보 창도 하나씩만 열립니다. 트레이 아이콘을 누르면 설정
 창이 열립니다. GNOME 에서는 한 번 누르면 메뉴가 나오므로 두 번 누릅니다. 다른 곳에서는
-메뉴가 오른쪽 버튼에 있습니다. 메뉴의 "정보..." 는 버전·빌드 커밋과 중계기가 지금 하는
+메뉴가 오른쪽 버튼에 있습니다. macOS 에서는 다른 메뉴 막대 아이콘처럼 누르면 메뉴가
+나옵니다. 메뉴의 "정보..." 는 버전·빌드 커밋과 중계기가 지금 하는
 일(상태, 폴링 레이트, 붙은 클라이언트, 스레드 우선순위, 실행 시간)을 보여 주는 창을
 엽니다(명령줄에서는 `synergy-middle --info`).
 
@@ -181,6 +183,42 @@ CPU 에 맞는 압축 파일을 내려받습니다(PowerShell 에서 `$env:PROCE
 로 지웁니다. Windows 는 fixed 모드만 됩니다. 맞춰 조절할 컴포지터 대기열이 없기
 때문입니다.
 
+### macOS
+
+실제 Mac 에서는 아직 돌려 보지 않았습니다. macOS 빌드는 GitHub 의 macOS 러너에서만
+빌드·시험·실행해 봤습니다(`.github/workflows/macos.yml`).
+
+`synergy-middle-vX.Y.Z-aarch64-macos.tar.gz`(Apple silicon) 또는
+`synergy-middle-vX.Y.Z-x86_64-macos.tar.gz`(Intel) 를 내려받고 터미널에서:
+
+```sh
+tar xzf synergy-middle-v*-macos.tar.gz
+cd synergy-middle-v*-macos
+sh install-mac.sh
+```
+
+`install-mac.sh` 는 `synergy-middle.app` 을 `~/Applications` 에 복사하고,
+`~/Library/Application Support/synergy-middle/config.yaml` 이 없으면 예시로 만들고,
+`~/Library/LaunchAgents/io.github.jollaman999.synergy-middle.plist` 로 로그인할 때
+띄우게 한 뒤 바로 띄웁니다. 메뉴 막대에 포인터 아이콘이 나옵니다. 그 아이콘의 설정에서
+`upstream` 을 Synergy 서버로 정하고, Synergy 클라이언트의 서버 주소를 `127.0.0.1`
+(포트 24800)로 바꿉니다. `sh install-mac.sh --uninstall` 은 설정 파일만 남기고
+지웁니다.
+
+앱은 등록된 개발자 서명이 없습니다. `install-mac.sh` 가 설치한 사본의 격리(quarantine)
+표시를 지우므로 macOS 가 묻지 않고 엽니다. 압축을 푼 앱을 직접 열려면 오른쪽 버튼으로
+눌러 "열기" 를 고르거나, 먼저 `xattr -dr com.apple.quarantine synergy-middle.app` 을
+실행합니다.
+
+macOS 에서는:
+
+- Windows 처럼 fixed 모드만 됩니다. adaptive 모드는 Linux 데스크톱의 밀림을 재기
+  때문입니다. `mode: adaptive` 는 에러입니다.
+- `clipboard` 는 `false` 만 됩니다. macOS 용 Synergy 클라이언트가 클립보드를 직접
+  공유합니다.
+- 중계 스레드는 Mach time constraint 정책을 받고(동작 방식 참고), Synergy
+  클라이언트의 우선순위는 건드리지 않습니다.
+
 ### 소스에서 빌드
 
 ```sh
@@ -196,6 +234,10 @@ make test
 make install        # cargo build --release 뒤 ./install.sh
 make release        # dist/ 에 x86_64·aarch64 압축 파일과 SHA256SUMS
 ```
+
+Mac 에서는 `cargo build --release` 로 프로그램을 빌드합니다. 앱 묶음과 압축 파일은
+`v*` 태그나 손으로 돌리는 `.github/workflows/macos.yml` 이 만들어 artifact 로
+남깁니다.
 
 `make release` 는 `scripts/build-release.sh` 를 돌리고, 이 스크립트는 docker 로
 `Dockerfile`(BuildKit)에서 Linux 와 Windows 바이너리를 x86_64 와 aarch64 로 빌드합니다.
@@ -217,7 +259,9 @@ docker build --target windows-aarch64 -o dist/out .   # dist/out/synergy-middle.
 
 ## 설정
 
-`~/.config/synergy-middle/config.yaml` (또는 `$XDG_CONFIG_HOME/synergy-middle/config.yaml`):
+`~/.config/synergy-middle/config.yaml` (또는 `$XDG_CONFIG_HOME/synergy-middle/config.yaml`,
+Windows 는 `%APPDATA%\synergy-middle\config.yaml`, macOS 는
+`~/Library/Application Support/synergy-middle/config.yaml`):
 
 ```yaml
 upstream: 192.0.2.10:24800     # 필수: Synergy 서버, HOST:PORT
@@ -245,8 +289,8 @@ update: notify                 # notify | off, 하루에 한 번 새 릴리스 �
 최신 이동 하나만 보냅니다. 값은 `true` 와 `false` 만 받습니다.
 
 `clipboard: true`(Linux 기본)는 클립보드를 공유합니다. 아래 클립보드 절을
-보세요. Windows 에서는 Synergy 클라이언트가 클립보드를 직접 공유하므로 이 키는
-`false` 만 받고 기본값도 `false` 입니다.
+보세요. Windows 와 macOS 에서는 Synergy 클라이언트가 클립보드를 직접 공유하므로 이
+키는 `false` 만 받고 기본값도 `false` 입니다.
 
 `language: auto`(기본)는 트레이와 설정 창을 시스템 언어로 보여 줍니다. 아래 언어
 절을 보세요.
@@ -265,13 +309,13 @@ update: notify                 # notify | off, 하루에 한 번 새 릴리스 �
 --config FILE              읽을 YAML 설정 파일
 --listen IP:PORT           로컬 Synergy 클라이언트가 붙을 주소 (기본 127.0.0.1:24800)
 --upstream HOST:PORT       실제 Synergy 서버 (여기나 설정 파일 중 한 곳에 필수)
---mode adaptive|fixed      데스크톱 밀림에 맞춰 레이트 조절, 또는 고정 (기본 adaptive)
+--mode adaptive|fixed      데스크톱 밀림에 맞춰 레이트 조절, 또는 고정 (기본 adaptive, Windows·macOS 는 fixed 만)
 --polling-rate HZ          클라이언트로 넘기는 커서 이동의 초당 최대 횟수,
                            자동 조절에서는 시작값 (기본 1000)
 --min-polling-rate HZ      자동 조절 최저 레이트 (기본 250)
 --max-polling-rate HZ      자동 조절 최고 레이트 (기본 8000)
 --smoothing true|false     몰려 올 때 이동을 고르게 펴기, 최대 두 박자 늦어짐 (기본 true)
---clipboard true|false     데스크톱 포털로 클립보드 공유 (기본 true, Windows 는 false 만)
+--clipboard true|false     데스크톱 포털로 클립보드 공유 (기본 true, Windows·macOS 는 false 만)
 --trace FILE               시각 기록을 FILE 에 남김 (아래 측정 기록 참고)
 --language LANG            트레이와 설정 창의 언어 (기본 auto)
 --update notify|off        새 릴리스를 스스로 확인, 또는 요청할 때만 (기본 notify)
@@ -341,7 +385,8 @@ SHA-256 이 `SHA256SUMS` 의 줄과 다르면 멈추며, 묶음에서 프로그�
 
 트레이 메뉴와 툴팁, 설정 창, 정보 창은 시스템 언어로 나옵니다. Linux 에서는 `LC_ALL`,
 `LC_MESSAGES`, `LANG` 순으로 보고 `C`·`POSIX` 가 아닌 값이 처음 잡힌 것을, Windows
-에서는 표시 언어를 따릅니다. 영어, 한국어, 일본어, 중국어 간체·번체, 독일어,
+에서는 표시 언어를, macOS 에서는 같은 변수가 있으면(터미널이 정합니다) 그것을, 없으면
+시스템 설정의 첫 번째 선호 언어를 따릅니다. 영어, 한국어, 일본어, 중국어 간체·번체, 독일어,
 프랑스어, 스페인어를 지원하고 그 밖의 언어는 영어로 나옵니다. 중국어는 대만·홍콩·마카오면
 번체, 나머지는 간체입니다.
 
@@ -355,7 +400,8 @@ SHA-256 이 `SHA256SUMS` 의 줄과 다르면 멈추며, 묶음에서 프로그�
 한국어·일본어·중국어는 설정 창이 글꼴을 따로 들고 있지 않아 시스템에 깔린 글꼴을
 씁니다. fontconfig 가 그 언어에 고르는 글꼴, 없으면 배포판이 두는 자리의 Noto Sans
 CJK, 나눔고딕, IPA 고딕, WenQuanYi, AR PL UMing, Droid Sans Fallback 을 찾고,
-Windows 에서는 맑은 고딕, Yu Gothic, Microsoft YaHei, Microsoft JhengHei 를 씁니다.
+Windows 에서는 맑은 고딕, Yu Gothic, Microsoft YaHei, Microsoft JhengHei 를, macOS
+에서는 Apple SD Gothic Neo, Hiragino, Heiti, Arial Unicode 를 씁니다.
 하나도 없으면 설정 창은 영어로 나오고 로그에 그렇게 남습니다. Debian·Ubuntu 에서는
 `sudo apt install fonts-noto-cjk` 로 깔 수 있습니다. 트레이는 데스크톱이 그리므로
 따로 글꼴이 필요 없습니다.
@@ -384,6 +430,13 @@ Windows 에서는 `%LOCALAPPDATA%\synergy-middle\synergy-middle.log` 에 남고,
 `--version`, 설정 에러가 그 창에 나옵니다(창 프로그램이라 프롬프트가 먼저 돌아올 수
 있습니다).
 
+macOS 에서는 `~/Library/Logs/synergy-middle/synergy-middle.log` 에 남고(콘솔 앱 목록에
+나옵니다), 1MB 를 넘으면 `synergy-middle.log.1` 로 옮겨집니다. 잠금 파일과 정보 창이
+읽는 `status.json` 은 `~/Library/Application Support/synergy-middle/` 에 있습니다.
+synergy-middle 이 도는 환경에 `XDG_CONFIG_HOME` 이나 `XDG_STATE_HOME` 이 있으면 설정
+파일, 또는 로그와 나머지 파일이 Linux 처럼 그 아래로 갑니다. launchd 가 띄운 로그인
+항목에는 둘 다 없습니다.
+
 ## 측정 기록
 
 커서가 고르지 않게 느껴질 때 측정 기록으로 원인을 가를 수 있습니다. 서버에서
@@ -392,7 +445,8 @@ Windows 에서는 `%LOCALAPPDATA%\synergy-middle\synergy-middle.log` 에 남고,
 트레이에서는 아이콘을 가운데 버튼으로 누릅니다). `--trace FILE` 로
 시작해도 됩니다. 트레이에서 켜면 파일은
 `$XDG_STATE_HOME/synergy-middle/trace-<UTC 시각>.tsv` (`XDG_STATE_HOME` 이 없으면
-`~/.local/state/...`, Windows 는 `%LOCALAPPDATA%\synergy-middle\`) 이고, 경로는 로그와 트레이 툴팁에 나옵니다. 파일이
+`~/.local/state/...`, Windows 는 `%LOCALAPPDATA%\synergy-middle\`, macOS 는
+`~/Library/Application Support/synergy-middle/`) 이고, 경로는 로그와 트레이 툴팁에 나옵니다. 파일이
 50 MB 가 되면 스스로 멈춥니다. 초당 이동 3500개면 10분쯤입니다.
 
 기록에는 시각만 들어갑니다. 서버에서 한 번 읽을 때마다의 도착 시각과 그 안의

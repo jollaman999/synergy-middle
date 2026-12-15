@@ -1173,7 +1173,7 @@ fn serve(opts: Options) -> (ExitCode, Option<PathBuf>) {
     let started = Started::now();
     #[cfg(windows)]
     let log = console::Log::early();
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     let tee = crate::log_file::Tee::stderr();
     let watch_path = opts.config.clone().or_else(config::default_path);
     let mut watch = watch_path.map(|p| Watch::new(p, opts.config.is_some()));
@@ -1236,11 +1236,11 @@ fn serve(opts: Options) -> (ExitCode, Option<PathBuf>) {
         env!("CARGO_PKG_VERSION"),
         source
     );
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     let log_path = tee.as_ref().map(|t| t.path().to_path_buf());
     #[cfg(windows)]
     let log_path = log.as_ref().map(|l| l.path.clone());
-    #[cfg(not(any(target_os = "linux", windows)))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     let log_path: Option<PathBuf> = None;
     if let Some(p) = log_path {
         eprintln!("log file: {}", p.display());

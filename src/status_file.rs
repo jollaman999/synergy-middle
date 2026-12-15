@@ -28,7 +28,7 @@ pub const FILE: &str = "status.json";
 /// Least time between two writes.
 pub const WRITE_EVERY: Duration = Duration::from_secs(1);
 
-/// `status.json` in the state folder, next to the log file.
+/// `status.json` in the state folder (`trace::default_dir`).
 pub fn path() -> Option<PathBuf> {
     crate::trace::default_dir().map(|d| d.join(FILE))
 }
@@ -499,8 +499,26 @@ pub fn alive(pid: u32) -> bool {
     ok && code == STILL_ACTIVE
 }
 
+/// Whether a process with this id runs: signal 0 checks that it could be
+/// sent a signal. EPERM means it runs as another user.
+#[cfg(target_os = "macos")]
+pub fn alive(pid: u32) -> bool {
+    const EPERM: i32 = 1;
+    unsafe extern "C" {
+        fn kill(pid: i32, sig: i32) -> i32;
+    }
+    let Ok(pid) = i32::try_from(pid) else {
+        return false;
+    };
+    if pid <= 0 {
+        return false;
+    }
+    // SAFETY: signal 0 sends nothing; it only checks.
+    unsafe { kill(pid, 0) == 0 || io::Error::last_os_error().raw_os_error() == Some(EPERM) }
+}
+
 /// Whether a process with this id runs.
-#[cfg(not(any(target_os = "linux", windows)))]
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 pub fn alive(_pid: u32) -> bool {
     true
 }
@@ -705,7 +723,7 @@ mod tests {
 
     #[test]
     fn this_process_is_alive_and_a_reaped_one_is_not() {
-        if !cfg!(any(target_os = "linux", windows)) {
+        if !cfg!(any(target_os = "linux", target_os = "macos", windows)) {
             return;
         }
         assert!(alive(std::process::id()));

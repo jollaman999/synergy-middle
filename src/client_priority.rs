@@ -20,6 +20,8 @@
 //! On Windows the relay process and the client process go to
 //! HIGH_PRIORITY_CLASS. The client is found in the TCP table
 //! (GetExtendedTcpTable); one this user may not change is only logged.
+//!
+//! On macOS the client is left as it is; the log says so once.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::{SocketAddr, TcpStream};
@@ -102,6 +104,8 @@ pub fn watch(client: &TcpStream) -> Watch {
         windows::raise(ours, theirs);
         #[cfg(not(windows))]
         let _ = (ours, theirs);
+        #[cfg(target_os = "macos")]
+        log("client priority: unchanged (not supported on macOS)".into());
         Watch {}
     }
 }

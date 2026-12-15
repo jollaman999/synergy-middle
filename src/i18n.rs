@@ -153,15 +153,20 @@ pub fn from_locale(locale: &str) -> Lang {
 /// `LC_ALL`, `LC_MESSAGES` and `LANG` that is set to something other than
 /// an empty value, "C" or "POSIX" decides. None set gives English.
 pub fn from_env(get: impl Fn(&str) -> Option<String>) -> Lang {
+    env_locale(get).map_or(Lang::En, |l| from_locale(&l))
+}
+
+/// The locale `from_env` goes by, `None` when no variable names one.
+pub fn env_locale(get: impl Fn(&str) -> Option<String>) -> Option<String> {
     for var in ["LC_ALL", "LC_MESSAGES", "LANG"] {
         let Some(value) = get(var) else { continue };
         let base = value.split(['.', '@']).next().unwrap_or("");
         if base.is_empty() || base == "C" || base == "POSIX" {
             continue;
         }
-        return from_locale(&value);
+        return Some(value);
     }
-    Lang::En
+    None
 }
 
 /// The language of a Windows LANGID, as `GetUserDefaultUILanguage`
@@ -202,8 +207,61 @@ pub fn detect() -> Lang {
     from_langid(unsafe { GetUserDefaultUILanguage() })
 }
 
+/// The language the user runs the desktop in: the locale variables when
+/// set (a terminal sets them), else the first of the preferred languages
+/// in System Settings, as an app started from the Finder or at login has
+/// no locale variables.
+#[cfg(target_os = "macos")]
+pub fn detect() -> Lang {
+    env_locale(|var| std::env::var(var).ok())
+        .or_else(macos::preferred_language)
+        .map_or(Lang::En, |l| from_locale(&l))
+}
+
+#[cfg(target_os = "macos")]
+mod macos {
+    use std::ffi::{CStr, c_char, c_void};
+
+    type CfRef = *const c_void;
+
+    #[link(name = "CoreFoundation", kind = "framework")]
+    unsafe extern "C" {
+        fn CFLocaleCopyPreferredLanguages() -> CfRef;
+        fn CFArrayGetCount(array: CfRef) -> isize;
+        fn CFArrayGetValueAtIndex(array: CfRef, index: isize) -> CfRef;
+        fn CFStringGetCString(s: CfRef, buf: *mut c_char, size: isize, encoding: u32) -> u8;
+        fn CFRelease(cf: CfRef);
+    }
+
+    const UTF8: u32 = 0x0800_0100;
+
+    /// The user's first preferred language, such as "ko-KR" or "zh-Hant-TW".
+    pub fn preferred_language() -> Option<String> {
+        // SAFETY: the array is released below; the string in it is only
+        // read while the array holds it.
+        unsafe {
+            let langs = CFLocaleCopyPreferredLanguages();
+            if langs.is_null() {
+                return None;
+            }
+            let mut out = None;
+            if CFArrayGetCount(langs) > 0 {
+                let first = CFArrayGetValueAtIndex(langs, 0);
+                let mut buf = [0 as c_char; 64];
+                if !first.is_null()
+                    && CFStringGetCString(first, buf.as_mut_ptr(), buf.len() as isize, UTF8) != 0
+                {
+                    out = Some(CStr::from_ptr(buf.as_ptr()).to_string_lossy().into_owned());
+                }
+            }
+            CFRelease(langs);
+            out
+        }
+    }
+}
+
 /// The language the user runs the desktop in.
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 pub fn detect() -> Lang {
     from_env(|var| std::env::var(var).ok())
 }
@@ -1395,6 +1453,35 @@ mod tests {
         ] {
             assert_eq!(from_env(env(vars)), want, "{vars:?}");
         }
+        assert_eq!(env_locale(env(&[])), None);
+        assert_eq!(env_locale(env(&[("LANG", "C.UTF-8")])), None);
+        assert_eq!(
+            env_locale(env(&[("LANG", "ko_KR.UTF-8"), ("LC_ALL", "C")])),
+            Some("ko_KR.UTF-8".to_string())
+        );
+    }
+
+    #[test]
+    fn macos_preferred_language_names() {
+        for (name, want) in [
+            ("ko-KR", Lang::Ko),
+            ("ja-JP", Lang::Ja),
+            ("zh-Hans-CN", Lang::ZhCn),
+            ("zh-Hant-TW", Lang::ZhTw),
+            ("zh-Hant-HK", Lang::ZhTw),
+            ("de-DE", Lang::De),
+            ("en-US", Lang::En),
+            ("fr", Lang::Fr),
+        ] {
+            assert_eq!(from_locale(name), want, "{name}");
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_has_a_preferred_language() {
+        let lang = macos::preferred_language().expect("a preferred language");
+        assert!(!lang.is_empty() && lang.is_ascii(), "{lang}");
     }
 
     #[test]

@@ -1,0 +1,197 @@
+# Builds and tests synergy-middle on macOS: the tests on Apple silicon, the
+# release binaries for Apple silicon and Intel, the app bundles and their
+# archives. On the runner's desktop it installs the Apple silicon archive,
+# runs the relay with its menu bar icon and takes screenshots of it. The
+# archives, logs and screenshots are kept as artifacts; nothing is uploaded
+# to a release.
+name: macOS
+
+on:
+  workflow_dispatch:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: never
+  RUST_VERSION: "1.97.1"
+
+jobs:
+  macos:
+    runs-on: macos-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Toolchain
+        run: |
+          rustup toolchain install "$RUST_VERSION" --profile minimal \
+            --target aarch64-apple-darwin --target x86_64-apple-darwin
+          rustup default "$RUST_VERSION"
+          rustc --version
+          sw_vers
+          uname -m
+          mkdir -p out/shots
+
+      - name: Test
+        run: |
+          set -o pipefail
+          cargo test --locked --no-fail-fast 2>&1 | tee out/cargo-test.log
+
+      - name: Timing tests with their measurements
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        run: |
+          set -o pipefail
+          cargo test --locked --test relay -- --nocapture 2>&1 | tee out/relay-timing.log
+          cargo test --locked --lib wait:: -- --nocapture 2>&1 | tee out/wait-timing.log
+
+      - name: Beat at 1000 Hz
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        run: |
+          set -o pipefail
+          cargo test --locked --release --test relay -- --ignored --nocapture beat 2>&1 | tee out/beat.log
+
+      - name: Build
+        if: ${{ !cancelled() }}
+        run: |
+          cargo build --locked --release --bin synergy-middle \
+            --target aarch64-apple-darwin --target x86_64-apple-darwin
+
+      - name: Binaries
+        if: ${{ !cancelled() }}
+        run: |
+          set -o pipefail
+          {
+            for arch in aarch64 x86_64; do
+              bin=target/$arch-apple-darwin/release/synergy-middle
+              file "$bin"
+              case $arch in aarch64) cpu=arm64 ;; *) cpu=$arch ;; esac
+              arch "-$cpu" "$bin" --version
+              codesign -dv "$bin" 2>&1 || true
+            done
+            echo "Rosetta: $(pgrep -q oahd && echo running || echo not running)"
+          } 2>&1 | tee out/binaries.log
+
+      - name: App bundles and archives
+        if: ${{ !cancelled() }}
+        run: |
+          set -o pipefail
+          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)
+          mkdir -p target/mac
+          cargo run --locked --release --example make_icons -- --iconset target/mac/synergy-middle.iconset
+          iconutil -c icns -o target/mac/synergy-middle.icns target/mac/synergy-middle.iconset
+          for arch in aarch64 x86_64; do
+            name=synergy-middle-v$version-$arch-macos
+            stage=target/mac/$name
+            app=$stage/synergy-middle.app
+            rm -rf "$stage"
+            mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
+            cp "target/$arch-apple-darwin/release/synergy-middle" "$app/Contents/MacOS/"
+            sed "s/@VERSION@/$version/g" contrib/macos/Info.plist >"$app/Contents/Info.plist"
+            plutil -lint "$app/Contents/Info.plist"
+            cp target/mac/synergy-middle.icns "$app/Contents/Resources/"
+            cp contrib/macos/io.github.jollaman999.synergy-middle.plist "$app/Contents/Resources/"
+            codesign --force --sign - "$app"
+            codesign --verify --verbose "$app"
+            cp install-mac.sh contrib/config.example.yaml scripts/trace-summary.py \
+              README.md README.ko.md LICENSE "$stage/"
+            tar -C target/mac -czf "out/$name.tar.gz" "$name"
+            tar -tzvf "out/$name.tar.gz"
+          done 2>&1 | tee out/archives.log
+          (cd out && shasum -a 256 -- *.tar.gz | tee SHA256SUMS)
+
+      - name: Menu bar icon of the demo, which ends with its input
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        run: |
+          set -o pipefail
+          cargo build --locked --release --example tray_demo
+          {
+            sleep 3
+            echo connected
+            sleep 2
+            screencapture -x out/shots/demo-connected.png
+            echo "lang ko"
+            echo config-error
+            sleep 2
+            screencapture -x out/shots/demo-config-error.png
+          } | perl -e 'alarm 60; exec @ARGV' target/release/examples/tray_demo 2>&1 | tee out/tray-demo.log
+          echo "tray_demo exit: $?"
+
+      - name: Install, run and look at it
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        run: |
+          set +e -x
+          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)
+          work=$RUNNER_TEMP/install
+          mkdir -p "$work"
+          tar -C "$work" -xzf "out/synergy-middle-v$version-aarch64-macos.tar.gz"
+          # A server that takes connections and a client that connects
+          # through the relay, so the icon shows a connected relay.
+          python3 -c '
+          import socket, time
+          s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+          s.bind(("127.0.0.1", 24900)); s.listen(4)
+          conns = []
+          while True:
+              c, _ = s.accept(); conns.append(c)
+          ' &
+          server=$!
+          conf="$HOME/Library/Application Support/synergy-middle/config.yaml"
+          mkdir -p "$(dirname "$conf")"
+          sed 's/^upstream: .*/upstream: 127.0.0.1:24900/' contrib/config.example.yaml \
+            | sed 's/^mode: .*/mode: fixed/; s/^min_polling_rate: /# min_polling_rate: /; s/^max_polling_rate: /# max_polling_rate: /; s/^clipboard: .*/clipboard: false/' >"$conf"
+          sh "$work/synergy-middle-v$version-aarch64-macos/install-mac.sh" 2>&1 | tee out/install.log
+          sleep 3
+          launchctl print "gui/$(id -u)/io.github.jollaman999.synergy-middle" | head -n 30 >out/launchctl.log 2>&1
+          pgrep -lf synergy-middle | tee out/processes.log
+          python3 -c '
+          import socket, time
+          c = socket.create_connection(("127.0.0.1", 24800)); time.sleep(40)
+          ' &
+          client=$!
+          sleep 3
+          screencapture -x out/shots/relay-menubar.png
+          osascript -e 'tell application "System Events" to tell process "synergy-middle" to get {count of menu bars, name of every menu bar item of every menu bar}' >out/menu-click.log 2>&1
+          osascript -e 'tell application "System Events" to tell process "synergy-middle" to click menu bar item 1 of last menu bar' >>out/menu-click.log 2>&1
+          sleep 1
+          screencapture -x out/shots/relay-menu.png
+          osascript -e 'tell application "System Events" to key code 53' >>out/menu-click.log 2>&1
+          app="$HOME/Applications/synergy-middle.app/Contents/MacOS/synergy-middle"
+          "$app" --settings &
+          settings=$!
+          sleep 6
+          screencapture -x out/shots/settings.png
+          kill "$settings"
+          "$app" --info &
+          info=$!
+          sleep 6
+          screencapture -x out/shots/info.png
+          kill "$info"
+          cat "$HOME/Library/Logs/synergy-middle/synergy-middle.log" >out/relay.log
+          sh "$work/synergy-middle-v$version-aarch64-macos/install-mac.sh" --uninstall 2>&1 | tee out/uninstall.log
+          sleep 2
+          pgrep -lf synergy-middle >>out/processes.log || echo "none left" >>out/processes.log
+          ls -la "$HOME/Library/LaunchAgents" "$HOME/Applications" >>out/uninstall.log 2>&1
+          kill "$client" "$server" || true
+
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: synergy-middle-macos-archives
+          path: |
+            out/*.tar.gz
+            out/SHA256SUMS
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: macos-logs-and-screenshots
+          path: |
+            out/*.log
+            out/shots/

@@ -380,7 +380,9 @@ fn open_url(url: &str) {
         c.arg("url.dll,FileProtocolHandler");
         c
     };
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    let mut cmd = Command::new("open");
+    #[cfg(not(any(windows, target_os = "macos")))]
     let mut cmd = Command::new("xdg-open");
     match cmd
         .arg(url)

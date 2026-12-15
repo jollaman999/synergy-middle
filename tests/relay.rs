@@ -593,3 +593,76 @@ fn moves_do_not_pile_up_while_the_client_is_not_reading() {
     let got = stamped_moves(&mut client, &abs_move(999, 0));
     assert_eq!(got.last().unwrap().0, abs_move(999, 0));
 }
+
+/// The beat at 1000 Hz as this machine keeps it, for a new platform or a
+/// loaded machine: moves every 0.25 ms for 3 s through a 1 ms interval,
+/// arrival gaps away from feeder pauses, how far they are from 1 ms. Run
+/// with `cargo test --release --test relay -- --ignored --nocapture beat`.
+/// Fails when the median gap is off by 250 us plus twice the median
+/// wake-up delay, as `moves_leave_on_a_fixed_clock` allows.
+#[test]
+#[ignore = "a measurement; prints the beat at 1000 Hz"]
+fn beat_at_1000_hz() {
+    let interval = Duration::from_millis(1);
+    let (mut client, mut server) = setup(interval.as_micros() as u64);
+    let noise = WakeNoise::start();
+    let last = abs_move(i16::MAX, 0);
+    let feeder = thread::spawn(move || {
+        let t0 = Instant::now();
+        let mut written = Vec::with_capacity(12_000);
+        for i in 0..12_000u32 {
+            spin_until(t0 + Duration::from_micros(250) * i);
+            server.write_all(&abs_move((i % 30_000) as i16, 0)).unwrap();
+            written.push(Instant::now());
+        }
+        server.write_all(&last).unwrap();
+        (server, written)
+    });
+    let got = stamped_moves(&mut client, &abs_move(i16::MAX, 0));
+    let (_server, written) = feeder.join().unwrap();
+    let noise = noise.finish();
+    let pauses: Vec<(Instant, Instant)> = written
+        .windows(2)
+        .filter(|w| w[1] - w[0] > interval / 2)
+        .map(|w| (w[0], w[1] + interval))
+        .collect();
+    let times: Vec<Instant> = got[..got.len() - 1].iter().map(|(_, t)| *t).collect();
+    let mut off: Vec<Duration> = times
+        .windows(2)
+        .filter(|w| !pauses.iter().any(|(from, to)| *from < w[1] && *to > w[0]))
+        .map(|w| (w[1] - w[0]).abs_diff(interval))
+        .collect();
+    off.sort();
+    assert!(
+        off.len() > 100,
+        "{} gaps kept of {}",
+        off.len(),
+        times.len()
+    );
+    let at = |q: usize| off[(off.len() - 1) * q / 100];
+    let within = |d: Duration| off.iter().filter(|&&o| o <= d).count() * 100 / off.len();
+    println!(
+        "beat 1000 Hz: {} moves out, {} gaps kept ({} feeder pauses); \
+         gap off 1 ms: p50 {:?} p90 {:?} p99 {:?} max {:?}; \
+         within 100 us {}%, within 250 us {}%; \
+         wake-up delay p50 {:?} p90 {:?} max {:?}; relay thread priority: {}",
+        times.len(),
+        off.len(),
+        pauses.len(),
+        at(50),
+        at(90),
+        at(99),
+        off[off.len() - 1],
+        within(Duration::from_micros(100)),
+        within(Duration::from_micros(250)),
+        noise.p50,
+        noise.p90,
+        noise.max,
+        synergy_middle::rt::last_outcome().map_or_else(|| "not raised".into(), |o| o.to_string())
+    );
+    assert!(
+        at(50) < Duration::from_micros(250) + noise.p50 * 2,
+        "median gap off by {:?}",
+        at(50)
+    );
+}

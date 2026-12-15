@@ -4,7 +4,8 @@
 //!
 //! Linux tries a StatusNotifierItem first (KDE, GNOME with the AppIndicator
 //! extension, XFCE and others with an SNI host), then the older XEmbed
-//! system tray when `DISPLAY` is set. Windows uses the notification area.
+//! system tray when `DISPLAY` is set. Windows uses the notification area,
+//! macOS the menu bar (see `with_event_loop`).
 //! When no tray can be shown, `spawn` says why on stderr and returns `None`;
 //! the relay keeps running without one.
 //!
@@ -20,6 +21,8 @@ use crate::i18n::{Key, Lang, fill};
 use crate::update::{self, Phase};
 
 pub mod icon;
+#[cfg(target_os = "macos")]
+mod macos;
 #[cfg(target_os = "linux")]
 mod sni;
 #[cfg(windows)]
@@ -264,6 +267,8 @@ enum Backend {
     Xembed(xembed::Handle),
     #[cfg(windows)]
     Windows(windows::Handle),
+    #[cfg(target_os = "macos")]
+    Macos(macos::Handle),
 }
 
 impl TrayHandle {
@@ -275,10 +280,12 @@ impl TrayHandle {
             Backend::Xembed(h) => h.update(status),
             #[cfg(windows)]
             Backend::Windows(h) => h.update(status),
+            #[cfg(target_os = "macos")]
+            Backend::Macos(h) => h.update(status),
         }
     }
 
-    /// "StatusNotifierItem", "XEmbed" or "Windows".
+    /// "StatusNotifierItem", "XEmbed", "Windows" or "macOS".
     pub fn kind(&self) -> &'static str {
         match &self.inner {
             #[cfg(target_os = "linux")]
@@ -287,6 +294,8 @@ impl TrayHandle {
             Backend::Xembed(_) => "XEmbed",
             #[cfg(windows)]
             Backend::Windows(_) => "Windows",
+            #[cfg(target_os = "macos")]
+            Backend::Macos(_) => "macOS",
         }
     }
 }
@@ -347,9 +356,34 @@ pub fn try_spawn(initial: TrayStatus, actions: Sender<TrayAction>) -> Result<Tra
     })
 }
 
-#[cfg(not(any(target_os = "linux", windows)))]
+#[cfg(target_os = "macos")]
+pub fn try_spawn(initial: TrayStatus, actions: Sender<TrayAction>) -> Result<TrayHandle, String> {
+    macos::spawn(initial, actions).map(|h| TrayHandle {
+        inner: Backend::Macos(h),
+    })
+}
+
+#[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
 pub fn try_spawn(_initial: TrayStatus, _actions: Sender<TrayAction>) -> Result<TrayHandle, String> {
     Err("no tray support on this platform".into())
+}
+
+/// Runs `f`, which shows the tray, and returns what it returned. On macOS
+/// the menu bar icon needs the main thread to run the application's event
+/// loop: call this on the main thread there, and `f` runs on a thread of
+/// its own while the main thread runs the loop. Elsewhere `f` simply runs.
+#[cfg(target_os = "macos")]
+pub fn with_event_loop<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
+    macos::with_event_loop(f)
+}
+
+/// Runs `f`, which shows the tray, and returns what it returned. On macOS
+/// the menu bar icon needs the main thread to run the application's event
+/// loop: call this on the main thread there, and `f` runs on a thread of
+/// its own while the main thread runs the loop. Elsewhere `f` simply runs.
+#[cfg(not(target_os = "macos"))]
+pub fn with_event_loop<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
+    f()
 }
 
 /// How often to try again while no tray could be shown: often at first,

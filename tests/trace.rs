@@ -24,6 +24,11 @@ fn server() -> SocketAddr {
         for conn in l.incoming() {
             let Ok(mut s) = conn else { return };
             thread::spawn(move || {
+                // On a macOS runner a 0.7 ms sleep of an ordinary thread
+                // took 3.5 ms (median), too slow for the moves counted
+                // below; the relay's own priority makes it keep time.
+                #[cfg(target_os = "macos")]
+                synergy_middle::wait::precise_timers();
                 let _ = s.set_nodelay(true);
                 let mut key = b"DKDN".to_vec();
                 key.extend_from_slice(&[0, 0x61, 0, 0, 0, 0x1e]);

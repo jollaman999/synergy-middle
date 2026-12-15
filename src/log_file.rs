@@ -1,11 +1,11 @@
-//! The relay's log file: where it is, how it is rotated, and on Linux the
-//! copy of stderr that fills it.
+//! The relay's log file: where it is, how it is rotated, and on Linux and
+//! macOS the copy of stderr that fills it.
 //!
 //! The relay writes its log with `eprintln!` from many threads. On Windows
 //! stderr is pointed at a pipe that a thread copies into the file (see
-//! `app::console`). On Linux stderr stays where it was (the terminal, or
-//! the journal when started at login) and a thread copies everything
-//! written to it into the file as well.
+//! `app::console`). On Linux and macOS stderr stays where it was (the
+//! terminal, or the journal or nowhere when started at login) and a thread
+//! copies everything written to it into the file as well.
 //!
 //! Every line in the file starts with the local time it was written at,
 //! as in the Synergy log: `[2026-12-15T21:40:02.123] `. What goes to the
@@ -20,8 +20,21 @@ pub const LIMIT: u64 = 1024 * 1024;
 /// `synergy-middle.log` in the state folder: `$XDG_STATE_HOME/synergy-middle`
 /// (or `~/.local/state/synergy-middle`) on Linux and
 /// `%LOCALAPPDATA%\synergy-middle` on Windows.
+#[cfg(not(target_os = "macos"))]
 pub fn path() -> Option<PathBuf> {
     crate::trace::default_dir().map(|d| d.join("synergy-middle.log"))
+}
+
+/// `synergy-middle.log` in `~/Library/Logs/synergy-middle`, where Console
+/// finds it, or in `$XDG_STATE_HOME/synergy-middle` when that is set.
+#[cfg(target_os = "macos")]
+pub fn path() -> Option<PathBuf> {
+    crate::config::macos_dir(
+        std::env::var_os("XDG_STATE_HOME"),
+        std::env::var_os("HOME"),
+        "Logs",
+    )
+    .map(|d| d.join("synergy-middle.log"))
 }
 
 /// `path` with `.1` added.
@@ -84,7 +97,7 @@ impl LocalTime {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod clock {
     use std::ffi::{c_char, c_int, c_long};
     use std::time::{SystemTime, UNIX_EPOCH};
@@ -177,7 +190,7 @@ mod clock {
     }
 }
 
-#[cfg(not(any(target_os = "linux", windows)))]
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 mod clock {
     pub fn now() -> Option<super::LocalTime> {
         None
@@ -267,10 +280,10 @@ impl Writer {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use tee::Tee;
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod tee {
     use std::fs::File;
     use std::io::{self, Read, Write};
@@ -290,15 +303,59 @@ mod tee {
     }
 
     unsafe extern "C" {
+        #[cfg(target_os = "linux")]
         fn pipe2(fds: *mut i32, flags: i32) -> i32;
+        #[cfg(target_os = "macos")]
+        fn pipe(fds: *mut i32) -> i32;
         fn dup2(old: i32, new: i32) -> i32;
         fn fcntl(fd: i32, cmd: i32, ...) -> i32;
+        #[cfg(target_os = "linux")]
         fn poll(fds: *mut PollFd, n: std::ffi::c_ulong, timeout_ms: i32) -> i32;
+        #[cfg(target_os = "macos")]
+        fn poll(fds: *mut PollFd, n: std::ffi::c_uint, timeout_ms: i32) -> i32;
     }
 
+    #[cfg(target_os = "linux")]
     const O_CLOEXEC: i32 = 0o2000000;
+    #[cfg(target_os = "linux")]
     const F_DUPFD_CLOEXEC: i32 = 1030;
+    #[cfg(target_os = "macos")]
+    const F_DUPFD_CLOEXEC: i32 = 67;
+    #[cfg(target_os = "macos")]
+    const F_SETFD: i32 = 2;
+    #[cfg(target_os = "macos")]
+    const FD_CLOEXEC: i32 = 1;
     const POLLIN: i16 = 1;
+
+    /// A pipe whose two ends are not passed on to child processes.
+    #[cfg(target_os = "linux")]
+    fn cloexec_pipe(fds: &mut [i32; 2]) -> io::Result<()> {
+        // SAFETY: `fds` has room for the two descriptors.
+        if unsafe { pipe2(fds.as_mut_ptr(), O_CLOEXEC) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    /// A pipe whose two ends are not passed on to child processes. macOS
+    /// has no pipe2; no child is started while the relay sets up its log.
+    #[cfg(target_os = "macos")]
+    fn cloexec_pipe(fds: &mut [i32; 2]) -> io::Result<()> {
+        // SAFETY: `fds` has room for the two descriptors.
+        if unsafe { pipe(fds.as_mut_ptr()) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        for fd in *fds {
+            // SAFETY: `fd` was just made and is open.
+            if unsafe { fcntl(fd, F_SETFD, FD_CLOEXEC) } != 0 {
+                let e = io::Error::last_os_error();
+                // SAFETY: both were made above and are owned by nobody else.
+                unsafe { drop((File::from_raw_fd(fds[0]), File::from_raw_fd(fds[1]))) };
+                return Err(e);
+            }
+        }
+        Ok(())
+    }
     /// How long the copying thread waits for output before it looks
     /// whether it is to stop.
     const STOP_CHECK_MS: i32 = 250;
@@ -363,10 +420,7 @@ mod tee {
             // SAFETY: `before` was just made and nothing else owns it.
             let before = unsafe { File::from_raw_fd(before) };
             let mut fds = [0i32; 2];
-            // SAFETY: `fds` has room for the two descriptors.
-            if unsafe { pipe2(fds.as_mut_ptr(), O_CLOEXEC) } != 0 {
-                return Err(io::Error::last_os_error());
-            }
+            cloexec_pipe(&mut fds)?;
             // SAFETY: both were just made and nothing else owns them.
             let (read, write) =
                 unsafe { (File::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
@@ -495,7 +549,7 @@ mod tests {
         assert_eq!(unstamp(&format!("{}x\n", t.stamp())), "x\n");
     }
 
-    #[cfg(any(target_os = "linux", windows))]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     #[test]
     fn now_agrees_with_the_system_clock() {
         // Time zones are whole minutes apart from UTC (a few historical
@@ -566,7 +620,7 @@ mod tests {
         );
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn tee_copies_to_both_and_rotates() {
         use std::io::Write;
@@ -607,7 +661,7 @@ mod tests {
         );
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn a_folder_that_cannot_be_made_leaves_the_descriptor_alone() {
         use std::io::Write;

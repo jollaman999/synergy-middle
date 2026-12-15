@@ -99,7 +99,9 @@ Turning it off made the pointer speed the same at every polling rate.
   server: keep-alives, screen info and clipboard) ask
   for a higher priority so ticks stay on time while the CPU is busy: on Linux
   SCHED_RR through rtkit, or a lower nice value if realtime is refused; on
-  Windows the MMCSS "Games" task. The result is logged as
+  Windows the MMCSS "Games" task; on macOS the Mach time constraint policy
+  (the realtime class of audio threads), or the user-interactive QoS class
+  if that is refused. The result is logged as
   `thread priority: ...`. On Linux the request goes out in the background,
   so a system bus that does not answer never holds up the relay. The relay
   threads spend at most 10 rtkit requests per 20 s, and when rtkit is busy
@@ -114,8 +116,9 @@ Turning it off made the pointer speed the same at every polling rate.
   thread is asked for once, and at most 12 requests per 20 s are spent so
   rtkit's per-user limit (about 25 per 20 s) is left for the sound server. A
   client of another user or on another machine is left alone. On Windows the
-  relay and the client process go to the High priority class. The result is
-  logged as `client priority: ...` (and `process priority: ...` on Windows).
+  relay and the client process go to the High priority class. On macOS the
+  client is left as it is. The result is logged as `client priority: ...`
+  (and `process priority: ...` on Windows).
 - Every minute it logs how many moves came in and went out and the current
   rate.
 
@@ -129,7 +132,8 @@ by hand, say), the new one logs `synergy-middle is already running` and exits
 with 0. The settings window and the info window, too, open only once each.
 Clicking the tray icon opens the settings window. On GNOME that takes a
 double-click, since a single click there opens the menu; elsewhere the menu is
-on the right button. "Info..." in the menu opens a window with the version and
+on the right button. On macOS a click on the menu bar icon opens the menu,
+as with other menu bar icons. "Info..." in the menu opens a window with the version and
 build commit and what the relay is doing: state, polling rate, connected
 clients, thread priority and how long it has run (`synergy-middle --info`
 opens it from the command line).
@@ -201,6 +205,43 @@ adds a "synergy-middle settings" Start menu entry with the icon from
 removes it. Windows has fixed mode only: there is no compositor queue to
 adapt to.
 
+### macOS
+
+Not tried on a real Mac yet: the macOS build is built, tested and started on
+GitHub's macOS runner only (`.github/workflows/macos.yml`).
+
+Download `synergy-middle-vX.Y.Z-aarch64-macos.tar.gz` (Apple silicon) or
+`synergy-middle-vX.Y.Z-x86_64-macos.tar.gz` (Intel), then in Terminal:
+
+```sh
+tar xzf synergy-middle-v*-macos.tar.gz
+cd synergy-middle-v*-macos
+sh install-mac.sh
+```
+
+`install-mac.sh` copies `synergy-middle.app` to `~/Applications`, creates
+`~/Library/Application Support/synergy-middle/config.yaml` from the example
+if it does not exist yet, starts synergy-middle at login through
+`~/Library/LaunchAgents/io.github.jollaman999.synergy-middle.plist` and starts
+it right away: a pointer icon appears in the menu bar. Then choose Settings
+from that icon, set `upstream` to your Synergy server, and set the server
+address in the Synergy client to `127.0.0.1` (port 24800).
+`sh install-mac.sh --uninstall` removes everything but the config file.
+
+The app is not signed by a registered developer. `install-mac.sh` takes the
+quarantine flag off the copy it installs, so macOS opens it without asking.
+To open the app from the archive yourself instead, right-click it and choose
+Open, or run `xattr -dr com.apple.quarantine synergy-middle.app` first.
+
+On macOS:
+
+- Fixed mode only, as on Windows: adaptive mode measures the backlog of a
+  Linux desktop. `mode: adaptive` is an error.
+- `clipboard` may only be `false`: the Synergy client for macOS shares the
+  clipboard itself.
+- The relay threads get the Mach time constraint policy (see How it works);
+  the Synergy client's priority is left alone.
+
 ### From source
 
 ```sh
@@ -216,6 +257,10 @@ make test
 make install        # cargo build --release, then ./install.sh
 make release        # x86_64 and aarch64 archives and SHA256SUMS in dist/
 ```
+
+On a Mac, `cargo build --release` builds the program; the app bundle and the
+archives are put together by `.github/workflows/macos.yml`, which runs on a
+`v*` tag or by hand and keeps them as artifacts.
 
 `make release` runs `scripts/build-release.sh`, which builds the Linux and
 Windows binaries for x86_64 and aarch64 with docker from the `Dockerfile`
@@ -239,7 +284,9 @@ run the same commands.
 
 ## Configuration
 
-`~/.config/synergy-middle/config.yaml` (or `$XDG_CONFIG_HOME/synergy-middle/config.yaml`):
+`~/.config/synergy-middle/config.yaml` (or `$XDG_CONFIG_HOME/synergy-middle/config.yaml`;
+on Windows `%APPDATA%\synergy-middle\config.yaml`, on macOS
+`~/Library/Application Support/synergy-middle/config.yaml`):
 
 ```yaml
 upstream: 192.0.2.10:24800     # required: your Synergy server, HOST:PORT
@@ -270,8 +317,8 @@ two ticks (2 ms at 1000 Hz); while they come evenly there is no delay.
 `false` are accepted.
 
 `clipboard: true` (the default on Linux) shares the clipboard; see Clipboard
-below. On Windows the Synergy client shares the clipboard itself, so there
-the key may only be `false` and is `false` by default.
+below. On Windows and macOS the Synergy client shares the clipboard itself,
+so there the key may only be `false` and is `false` by default.
 
 `language: auto` (the default) shows the tray and the settings window in the
 system language; see Language below.
@@ -291,13 +338,13 @@ Command line options override the file:
 --config FILE              YAML config file to read
 --listen IP:PORT           where the local Synergy client connects (default 127.0.0.1:24800)
 --upstream HOST:PORT       the real Synergy server (required, here or in the file)
---mode adaptive|fixed      follow the desktop backlog, or keep one rate (default adaptive)
+--mode adaptive|fixed      follow the desktop backlog, or keep one rate (default adaptive; Windows, macOS: fixed only)
 --polling-rate HZ          most cursor moves per second sent to the client;
                            the starting rate in adaptive mode (default 1000)
 --min-polling-rate HZ      lowest rate adaptive mode may pick (default 250)
 --max-polling-rate HZ      highest rate adaptive mode may pick (default 8000)
 --smoothing true|false     spread bunched up moves evenly, up to two ticks later (default true)
---clipboard true|false     share the clipboard through the desktop portal (default true; Windows: false only)
+--clipboard true|false     share the clipboard through the desktop portal (default true; Windows, macOS: false only)
 --trace FILE               record a timing trace to FILE (see Trace below)
 --language LANG            language of the tray and the settings window (default auto)
 --update notify|off        look for new releases by itself, or only when asked (default notify)
@@ -376,7 +423,8 @@ debugging only (with it set, plain `http://` is accepted).
 The tray menu, its tooltip, the settings window and the info window come up
 in the system language: on Linux the first of `LC_ALL`, `LC_MESSAGES` and
 `LANG` that is set to something other than `C` or `POSIX`, on Windows the
-display language. English, Korean, Japanese, Simplified and Traditional
+display language, on macOS the same variables when set (a terminal sets
+them) and else the first preferred language in System Settings. English, Korean, Japanese, Simplified and Traditional
 Chinese, German, French and Spanish are available; any other language gets
 English. Chinese for Taiwan, Hong Kong and Macau gets Traditional Chinese, the
 rest Simplified.
@@ -394,7 +442,8 @@ Korean, Japanese and Chinese need a font the settings window does not bring
 along. It uses one installed on the system: the one fontconfig picks for the
 language, or else Noto Sans CJK, Nanum Gothic, IPA Gothic, WenQuanYi, AR PL
 UMing or Droid Sans Fallback where distributions put them; on Windows Malgun
-Gothic, Yu Gothic, Microsoft YaHei or Microsoft JhengHei. Without one the
+Gothic, Yu Gothic, Microsoft YaHei or Microsoft JhengHei; on macOS Apple SD
+Gothic Neo, Hiragino, Heiti or Arial Unicode. Without one the
 window is shown in English and the log says so; on Debian and Ubuntu
 `sudo apt install fonts-noto-cjk` adds one. The tray needs no font of its own,
 the desktop draws it.
@@ -425,6 +474,14 @@ On Windows the log is `%LOCALAPPDATA%\synergy-middle\synergy-middle.log`; past
 `--version` and setting errors print there; the prompt may come back before
 the output, as with any windowed program.
 
+On macOS the log is `~/Library/Logs/synergy-middle/synergy-middle.log`, where
+the Console app lists it; past 1 MB it moves to `synergy-middle.log.1`. The
+lock files and `status.json` of the info window are in
+`~/Library/Application Support/synergy-middle/`. When `XDG_CONFIG_HOME` or
+`XDG_STATE_HOME` is set in the environment synergy-middle runs in, the config
+file, or the log and the rest, go under it as on Linux; launchd sets neither
+for the login item.
+
 ## Trace
 
 When the cursor feels uneven, a trace shows where it comes from: moves
@@ -434,8 +491,9 @@ middle-click the icon) and choose it again to stop, or start with
 `--trace FILE`. From the tray the file is
 `$XDG_STATE_HOME/synergy-middle/trace-<UTC time>.tsv` (`~/.local/state/...`
 when `XDG_STATE_HOME` is not set; on Windows
-`%LOCALAPPDATA%\synergy-middle\`); the path is shown in the log and the tray
-tooltip. A trace stops by itself at 50 MB, about 10 minutes at
+`%LOCALAPPDATA%\synergy-middle\`, on macOS
+`~/Library/Application Support/synergy-middle/`); the path is shown in the
+log and the tray tooltip. A trace stops by itself at 50 MB, about 10 minutes at
 3500 moves a second.
 
 A trace holds timing only: when each read from the server arrived and how

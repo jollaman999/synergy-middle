@@ -1,6 +1,7 @@
 # synergy-middle configuration
 # Location: ~/.config/synergy-middle/config.yaml
-#   (Windows: %APPDATA%\synergy-middle\config.yaml)
+#   (Windows: %APPDATA%\synergy-middle\config.yaml,
+#   macOS: ~/Library/Application Support/synergy-middle/config.yaml)
 # Changes are applied as soon as the file is saved.
 # Every key except upstream is optional; command line options win over this file.
 # Unknown keys and values that are not in the allowed lists are errors.
@@ -30,7 +31,7 @@ polling_rate: 1000
 #   25%, more for a larger share (below 30% only 2 times in a row).
 #   No backlog at all: the rate rises by 10%. After a drop it rises again
 #   only after 3 clean verdicts and stays below the busy rate for 10 verdicts.
-# fixed: always use polling_rate (the only mode on Windows).
+# fixed: always use polling_rate (the only mode on Windows and macOS).
 mode: adaptive
 
 # The range adaptive mode moves within. min_polling_rate <= polling_rate <=
@@ -45,8 +46,8 @@ max_polling_rate: 8000
 # come evenly there is no delay.
 smoothing: true
 
-# clipboard: true or false (Linux only; on Windows the Synergy client shares
-# the clipboard itself, so it must be false there). Shares text, HTML and
+# clipboard: true or false (Linux only; on Windows and macOS the Synergy client
+# shares the clipboard itself, so it must be false there). Shares text, HTML and
 # images with the server through the desktop portal, both ways; the server's
 # clipboard size limit applies. The desktop asks once for permission when the
 # relay starts. Files are not shared. Off, clipboard messages pass unchanged.
