@@ -68,9 +68,12 @@ TLS 없는 TCP 만 지원합니다. Synergy 에서 TLS 를 켜면 중계 프로�
 
 ## 설치
 
+### Linux
+
 [Releases](https://github.com/jollaman999/synergy-middle/releases) 에서
-`synergy-middle-vX.Y.Z-x86_64-linux.tar.gz` 를 내려받습니다. 정적 링크된
-바이너리라서 x86_64 리눅스라면 배포판과 상관없이 돌아갑니다.
+`synergy-middle-vX.Y.Z-x86_64-linux.tar.gz` 를 내려받습니다. glibc 2.31 기준으로
+빌드해서 2020년 무렵 이후의 x86_64 리눅스 데스크톱(Ubuntu 20.04, Debian 11 이후)에서
+돌아갑니다. 설정 창은 열 때 시스템의 X11, Wayland, OpenGL 라이브러리를 씁니다.
 
 ```sh
 tar xzf synergy-middle-v*-x86_64-linux.tar.gz
@@ -79,16 +82,34 @@ cd synergy-middle-v*-x86_64-linux
 ```
 
 `install.sh` 는 바이너리를 `~/.local/bin` 에 복사하고,
-`~/.config/synergy-middle/config.yaml` 이 없으면 예시로 만들고, systemd
-사용자 유닛을 설치한 뒤 systemd 를 다시 읽힙니다. 그다음:
+`~/.config/synergy-middle/config.yaml` 이 없으면 예시로 만들고,
+`~/.config/autostart/synergy-middle.desktop` 으로 로그인할 때 자동으로 띄우고,
+앱 메뉴에 "synergy-middle settings" 항목을 넣습니다. 그다음:
 
-1. `~/.config/synergy-middle/config.yaml` 의 `upstream` 을 Synergy 서버 주소로
-   바꿉니다. 예: `upstream: 192.168.0.10:24800`
-2. `systemctl --user enable --now synergy-middle`
+1. 로그아웃하지 않고 한 번 띄웁니다: `~/.local/bin/synergy-middle &`
+2. 트레이 아이콘(또는 앱 메뉴)에서 설정을 열고 `upstream` 을 Synergy 서버
+   주소로 바꾼 뒤 저장합니다. 예: `192.0.2.10:24800`. 저장하면 바로 반영됩니다.
 3. Synergy 클라이언트의 서버 주소를 `127.0.0.1`(포트 24800)로 바꿉니다.
 
-되돌리려면 Synergy 클라이언트의 서버 주소를 원래 서버로 다시 바꾸고
-`systemctl --user disable --now synergy-middle` 을 실행합니다.
+트레이 아이콘은 StatusNotifierItem(KDE, XFCE, Cinnamon, MATE, LXQt, 그리고
+AppIndicator 확장이 켜진 GNOME. Ubuntu 는 기본으로 켜져 있음)으로 띄우고, X11 에서는
+XEmbed 트레이로도 띄웁니다. 확장이 없는 순정 GNOME 에는 트레이가 없으니 앱 메뉴
+항목을 씁니다.
+
+`./install.sh --systemd` 는 트레이 없이 systemd 사용자 서비스로 돌립니다
+(`systemctl --user enable --now synergy-middle`). `./install.sh --uninstall` 은
+설정 파일만 남기고 지웁니다. 되돌리려면 Synergy 클라이언트의 서버 주소를 원래
+서버로 다시 바꾸고 트레이에서 synergy-middle 을 끕니다.
+
+### Windows
+
+`synergy-middle-vX.Y.Z-x86_64-windows.zip` 을 내려받아 풀고 PowerShell 에서
+`install.ps1` 을 실행합니다(`powershell -ExecutionPolicy Bypass -File install.ps1`).
+프로그램을 `%LOCALAPPDATA%\Programs\synergy-middle` 에 복사하고,
+`%APPDATA%\synergy-middle\config.yaml` 을 fixed 모드로 만들고, 로그인할 때 자동으로
+띄우고, 시작 메뉴에 "synergy-middle settings" 를 넣습니다. `install.ps1 -Uninstall`
+로 지웁니다. Windows 는 fixed 모드만 됩니다. 맞춰 조절할 컴포지터 대기열이 없기
+때문입니다.
 
 ### 소스에서 빌드
 
@@ -98,8 +119,8 @@ cargo build --release
 ./install.sh
 ```
 
-`scripts/build-release.sh` 는 docker 로 정적 릴리즈 압축 파일을 `dist/` 에
-만듭니다.
+`scripts/build-release.sh` 는 docker 로 Linux 와 Windows 릴리즈 압축 파일을
+`dist/` 에 만듭니다.
 
 ## 설정
 

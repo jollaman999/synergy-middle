@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=synergy-middle
+Comment=Synergy relay that thins out cursor moves for the local client
+Exec=synergy-middle
+Icon=input-mouse
+Terminal=false
+X-GNOME-Autostart-enabled=true

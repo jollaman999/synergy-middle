@@ -1,11 +1,9 @@
 [Unit]
 Description=Synergy relay that thins out cursor moves for the local client
-After=network-online.target
-Wants=network-online.target
 
 [Service]
 # Settings: ~/.config/synergy-middle/config.yaml
-ExecStart=%h/.local/bin/synergy-middle
+ExecStart=%h/.local/bin/synergy-middle --no-tray
 Restart=always
 RestartSec=1
 

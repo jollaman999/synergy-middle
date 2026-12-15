@@ -74,9 +74,13 @@ the stream.
 
 ## Install
 
+### Linux
+
 Download `synergy-middle-vX.Y.Z-x86_64-linux.tar.gz` from
-[Releases](https://github.com/jollaman999/synergy-middle/releases). The
-binary is statically linked and runs on any x86_64 Linux.
+[Releases](https://github.com/jollaman999/synergy-middle/releases). It is
+built against glibc 2.31 and runs on x86_64 Linux desktops from about 2020 on
+(Ubuntu 20.04, Debian 11 and later). The settings window loads X11, Wayland
+and OpenGL from the system when it opens.
 
 ```sh
 tar xzf synergy-middle-v*-x86_64-linux.tar.gz
@@ -86,15 +90,37 @@ cd synergy-middle-v*-x86_64-linux
 
 `install.sh` copies the binary to `~/.local/bin`, creates
 `~/.config/synergy-middle/config.yaml` from the example if it does not exist
-yet, installs the systemd user unit and reloads systemd. Then:
+yet, starts synergy-middle at login through
+`~/.config/autostart/synergy-middle.desktop`, and adds a "synergy-middle
+settings" entry to the application menu. Then:
 
-1. Set `upstream` in `~/.config/synergy-middle/config.yaml` to your Synergy
-   server, for example `upstream: 192.168.0.10:24800`.
-2. `systemctl --user enable --now synergy-middle`
+1. Start it once without logging out: `~/.local/bin/synergy-middle &`
+2. Open the settings from the tray icon (or the application menu), set
+   `upstream` to your Synergy server, for example `192.0.2.10:24800`, and
+   save. Changes apply at once.
 3. In the Synergy client, set the server address to `127.0.0.1` (port 24800).
 
+The tray icon uses StatusNotifierItem (KDE, XFCE, Cinnamon, MATE, LXQt, and
+GNOME with the AppIndicator extension, which Ubuntu enables by default) and
+falls back to an XEmbed tray on X11. Plain GNOME without the extension has no
+tray; use the application menu entry there.
+
+`./install.sh --systemd` runs it as a systemd user service without a tray
+instead (`systemctl --user enable --now synergy-middle`).
+`./install.sh --uninstall` removes everything but the config file.
 To go back, set the server address in the Synergy client to the real server
-again and run `systemctl --user disable --now synergy-middle`.
+again and quit synergy-middle from the tray.
+
+### Windows
+
+Download `synergy-middle-vX.Y.Z-x86_64-windows.zip`, unpack it and run
+`install.ps1` in PowerShell
+(`powershell -ExecutionPolicy Bypass -File install.ps1`). It copies the
+program to `%LOCALAPPDATA%\Programs\synergy-middle`, creates
+`%APPDATA%\synergy-middle\config.yaml` in fixed mode, starts it at login and
+adds a "synergy-middle settings" Start menu entry. `install.ps1 -Uninstall`
+removes it. Windows has fixed mode only: there is no compositor queue to
+adapt to.
 
 ### From source
 
@@ -104,8 +130,8 @@ cargo build --release
 ./install.sh
 ```
 
-`scripts/build-release.sh` builds the static release archive in `dist/` with
-docker.
+`scripts/build-release.sh` builds the Linux and Windows release archives in
+`dist/` with docker.
 
 ## Configuration
 

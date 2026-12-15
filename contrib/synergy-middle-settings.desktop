@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=synergy-middle settings
+Comment=Set the Synergy server and polling rate for synergy-middle
+Exec=synergy-middle --settings
+Icon=input-mouse
+Terminal=false
+Categories=Settings;HardwareSettings;
