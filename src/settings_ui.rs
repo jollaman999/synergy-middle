@@ -39,6 +39,10 @@ pub fn adaptive_help() -> String {
 }
 pub const FIXED_HELP: &str = "Always uses polling_rate.";
 pub const RANGE_HELP: &str = "The range adaptive mode moves within.";
+pub const SMOOTHING_LABEL: &str = "Smooth out network jitter";
+pub const SMOOTHING_HELP: &str = "Spreads moves the network delivers bunched up evenly over the \
+     ticks instead of sending only the newest. The cursor keeps an even pace one tick later \
+     (1 ms at 1000 Hz).";
 pub const SAVED: &str = "Saved - applied by the running relay within a second";
 pub const UPSTREAM_REQUIRED: &str = "upstream is required: the Synergy server as HOST:PORT";
 pub const QUIT_RELAY_LABEL: &str = "Quit synergy-middle";
@@ -73,6 +77,7 @@ pub struct Form {
     pub polling_rate: u32,
     pub min_polling_rate: u32,
     pub max_polling_rate: u32,
+    pub smoothing: bool,
 }
 
 impl Default for Form {
@@ -84,6 +89,7 @@ impl Default for Form {
             polling_rate: config::DEFAULT_POLLING_RATE,
             min_polling_rate: config::DEFAULT_MIN_POLLING_RATE,
             max_polling_rate: config::DEFAULT_MAX_POLLING_RATE,
+            smoothing: config::DEFAULT_SMOOTHING,
         }
     }
 }
@@ -97,6 +103,7 @@ impl Form {
             polling_rate: s.polling_rate,
             min_polling_rate: s.min_polling_rate,
             max_polling_rate: s.max_polling_rate,
+            smoothing: s.smoothing,
         }
     }
 
@@ -116,6 +123,7 @@ impl Form {
             polling_rate: raw.polling_rate.unwrap_or(d.polling_rate),
             min_polling_rate: raw.min_polling_rate.unwrap_or(d.min_polling_rate),
             max_polling_rate: raw.max_polling_rate.unwrap_or(d.max_polling_rate),
+            smoothing: raw.smoothing.unwrap_or(d.smoothing),
         }
     }
 
@@ -130,6 +138,7 @@ impl Form {
             polling_rate: Some(self.polling_rate),
             min_polling_rate: adaptive.then_some(self.min_polling_rate),
             max_polling_rate: adaptive.then_some(self.max_polling_rate),
+            smoothing: Some(self.smoothing),
         }
     }
 
@@ -321,7 +330,11 @@ impl SettingsApp {
                 rate_combo(ui, "max_polling_rate", &mut form.max_polling_rate);
             });
             ui.weak(RANGE_HELP);
+            ui.add_space(6.0);
         }
+
+        ui.checkbox(&mut form.smoothing, SMOOTHING_LABEL);
+        ui.weak(SMOOTHING_HELP);
 
         status_ui(ui, &self.status);
         ui.separator();
@@ -456,6 +469,7 @@ mod tests {
             polling_rate: rate,
             min_polling_rate: min,
             max_polling_rate: max,
+            smoothing: true,
         }
     }
 
@@ -499,6 +513,10 @@ mod tests {
                 config::DEFAULT_MAX_POLLING_RATE
             )
         );
+        let mut f = f;
+        f.smoothing = false;
+        assert_eq!(f.to_raw().smoothing, Some(false));
+        assert!(!f.to_settings().unwrap().smoothing);
     }
 
     #[test]
@@ -595,6 +613,16 @@ mod tests {
         assert_eq!(f.upstream, "192.0.2.10:24800");
         assert_eq!(f.polling_rate, 4000);
         assert_eq!(f.min_polling_rate, config::DEFAULT_MIN_POLLING_RATE);
+        assert!(f.smoothing);
+
+        std::fs::write(
+            &path,
+            "upstream: 192.0.2.10:24800\npolling_rate: 4000\nsmoothing: false\n",
+        )
+        .unwrap();
+        let (f, e) = load_form(&path);
+        assert!(e.is_some());
+        assert!(!f.smoothing);
 
         std::fs::write(&path, "upstream: [1, 2]\npolling_rate: 500\n").unwrap();
         let (f, e) = load_form(&path);
@@ -622,8 +650,16 @@ mod tests {
         assert!(save_form(&path, &bad).is_err());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
 
-        let good = form(Mode::Adaptive, 500, 125, 4000);
+        let mut good = form(Mode::Adaptive, 500, 125, 4000);
         save_form(&path, &good).unwrap();
+        assert_eq!(load_form(&path), (good.clone(), None));
+        good.smoothing = false;
+        save_form(&path, &good).unwrap();
+        assert!(
+            std::fs::read_to_string(&path)
+                .unwrap()
+                .contains("\nsmoothing: false\n")
+        );
         assert_eq!(load_form(&path), (good, None));
         std::fs::remove_file(&path).unwrap();
         std::fs::remove_dir(&dir).unwrap();

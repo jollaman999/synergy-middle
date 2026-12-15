@@ -4,7 +4,7 @@ use std::ffi::c_int;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -70,7 +70,13 @@ fn relay_thread_runs_realtime_and_survives_moves() {
         tid_tx.send(unsafe { gettid() }).unwrap();
         let (c, _) = relay_l.accept().unwrap();
         let s = relay::connect(upstream).unwrap();
-        relay::serve(c, s, iv, Arc::new(AtomicU64::new(0)))
+        relay::serve(
+            c,
+            s,
+            iv,
+            Arc::new(AtomicU64::new(0)),
+            Arc::new(AtomicBool::new(true)),
+        )
     });
     let tid = tid_rx.recv().unwrap();
     let mut client = TcpStream::connect(relay_addr).unwrap();

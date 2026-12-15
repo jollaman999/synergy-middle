@@ -1,12 +1,12 @@
 //! One client connection: relays it to the upstream server.
 //!
-//! Server to client goes through the coalescer. Client to server is copied
-//! unchanged.
+//! Server to client goes through the coalescer, which smooths the moves
+//! while `smoothing` is set. Client to server is copied unchanged.
 
 use std::io::{self, Write};
 use std::net::{Shutdown, SocketAddr, TcpStream};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -32,6 +32,7 @@ pub fn serve(
     server: TcpStream,
     interval_us: Arc<AtomicU64>,
     moves_in: Arc<AtomicU64>,
+    smoothing: Arc<AtomicBool>,
 ) -> io::Result<Stats> {
     client.set_nodelay(true)?;
     server.set_nodelay(true)?;
@@ -48,7 +49,7 @@ pub fn serve(
     wait::precise_timers();
     let conn = TRACE.next_conn();
     TRACE.record(Instant::now(), Event::Open { conn });
-    let result = downward(conn, &server, &client, &interval_us, &moves_in);
+    let result = downward(conn, &server, &client, &interval_us, &moves_in, &smoothing);
     TRACE.record(Instant::now(), Event::Close { conn });
     let _ = server.shutdown(Shutdown::Both);
     let _ = client.shutdown(Shutdown::Both);
@@ -62,6 +63,7 @@ fn downward(
     mut client: &TcpStream,
     interval_us: &AtomicU64,
     moves_in: &AtomicU64,
+    smoothing: &AtomicBool,
 ) -> io::Result<Stats> {
     let mut frames = FrameBuf::new();
     let mut moves = Coalescer::new();
@@ -74,6 +76,7 @@ fn downward(
     loop {
         let us = interval_us.load(Ordering::Relaxed).max(1);
         let interval = Duration::from_micros(us);
+        moves.set_smoothing(smoothing.load(Ordering::Relaxed), Instant::now());
 
         match wait::read_until(server, &mut buf, moves.deadline(Instant::now())) {
             Ok(Some(0)) => break,
@@ -92,7 +95,7 @@ fn downward(
                     } else {
                         n_other += 1;
                         let tick = moves.tick_at();
-                        if let Some(m) = moves.flush() {
+                        if let Some(m) = moves.flush(now) {
                             out.extend_from_slice(&m);
                             if TRACE.on() {
                                 trace_send(conn, now, tick, SendKind::Flush, us);
@@ -168,7 +171,7 @@ fn downward(
         }
     }
 
-    if let Some(m) = moves.flush() {
+    if let Some(m) = moves.flush(Instant::now()) {
         let _ = client.write_all(&m);
     }
     Ok(Stats {

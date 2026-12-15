@@ -3,7 +3,8 @@
 //!
 //! The settings in use sit behind a mutex that is only taken to copy them or
 //! to swap in new ones. The relay loop itself reads nothing but the
-//! `interval_us` atomic, which the rate thread in `adapt` owns.
+//! `interval_us` atomic, which the rate thread in `adapt` owns, and the
+//! `smoothing` atomic, which `apply` sets.
 
 use std::io;
 use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
@@ -124,6 +125,7 @@ struct Shared {
     settings: Mutex<Settings>,
     interval_us: Arc<AtomicU64>,
     moves_in: Arc<AtomicU64>,
+    smoothing: Arc<AtomicBool>,
     /// Clients relayed to the server right now.
     sessions: AtomicUsize,
     /// The last attempt to reach the server failed.
@@ -177,6 +179,7 @@ fn serve_client(shared: &Shared, client: TcpStream, listen: SocketAddr) {
         server,
         Arc::clone(&shared.interval_us),
         Arc::clone(&shared.moves_in),
+        Arc::clone(&shared.smoothing),
     ) {
         Ok(s) => eprintln!(
             "client {peer} closed: moves received {} sent {}",
@@ -469,6 +472,11 @@ fn differences(old: &Settings, new: &Settings) -> Vec<String> {
             new.max_polling_rate.to_string(),
         );
     }
+    add(
+        "smoothing",
+        old.smoothing.to_string(),
+        new.smoothing.to_string(),
+    );
     out
 }
 
@@ -513,6 +521,7 @@ fn ignored_keys(cli: &RawConfig, old: &RawConfig, new: &RawConfig) -> Vec<&'stat
         .filter(|(_, pinned, a, b)| pinned.is_some() && rate(*a) != rate(*b))
         .map(|(key, ..)| key),
     )
+    .chain((cli.smoothing.is_some() && old.smoothing != new.smoothing).then_some("smoothing"))
     .collect()
 }
 
@@ -712,6 +721,9 @@ impl Relay {
         if new.upstream != old.upstream {
             self.shared.unreachable.store(false, Ordering::Relaxed);
         }
+        self.shared
+            .smoothing
+            .store(new.smoothing, Ordering::Relaxed);
         let diff = differences(&old, &new);
         *self
             .shared
@@ -942,11 +954,12 @@ pub fn run(opts: Options) -> ExitCode {
         source
     );
     eprintln!(
-        "listening on {} -> {} mode {} polling rate {}Hz",
+        "listening on {} -> {} mode {} polling rate {}Hz smoothing {}",
         cfg.listen,
         cfg.upstream,
         cfg.mode.as_str(),
-        cfg.polling_rate
+        cfg.polling_rate,
+        cfg.smoothing
     );
     if cfg.mode == Mode::Adaptive {
         eprintln!(
@@ -969,6 +982,7 @@ pub fn run(opts: Options) -> ExitCode {
 
     let interval_us = Arc::new(AtomicU64::new(config::interval_us(cfg.polling_rate)));
     let moves_in = Arc::new(AtomicU64::new(0));
+    let smoothing = Arc::new(AtomicBool::new(cfg.smoothing));
     let rates = adapt::spawn(
         Arc::clone(&interval_us),
         Arc::clone(&moves_in),
@@ -980,6 +994,7 @@ pub fn run(opts: Options) -> ExitCode {
         settings: Mutex::new(cfg),
         interval_us,
         moves_in,
+        smoothing,
         sessions: AtomicUsize::new(0),
         unreachable: AtomicBool::new(false),
         attempts: Mutex::new(Attempts::default()),
@@ -1071,6 +1086,7 @@ mod tests {
             polling_rate: rate,
             min_polling_rate: min,
             max_polling_rate: max,
+            smoothing: true,
         }
     }
 
@@ -1142,6 +1158,10 @@ mod tests {
                 "max_polling_rate 2000 -> 1000"
             ]
         );
+        let mut rough = fixed.clone();
+        rough.smoothing = false;
+        assert_eq!(differences(&fixed, &rough), ["smoothing true -> false"]);
+        assert!(!rate_changed(&fixed, &rough));
     }
 
     #[test]
@@ -1181,6 +1201,13 @@ mod tests {
         new.polling_rate = None;
         assert_eq!(ignored_keys(&cli, &old, &new), ["listen", "polling_rate"]);
         assert!(ignored_keys(&RawConfig::default(), &old, &new).is_empty());
+        let cli = RawConfig {
+            smoothing: Some(false),
+            ..Default::default()
+        };
+        new.smoothing = Some(true);
+        assert_eq!(ignored_keys(&cli, &old, &new), ["smoothing"]);
+        assert!(ignored_keys(&cli, &new, &new).is_empty());
     }
 
     #[test]

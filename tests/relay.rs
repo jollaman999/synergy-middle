@@ -8,8 +8,14 @@ use std::time::{Duration, Instant};
 use synergy_middle::frame::{FrameBuf, abs_move, encode, is_abs_move};
 use synergy_middle::{relay, wait};
 
-/// Starts a relay in front of a fake server and returns (client, server).
+/// Starts a relay without smoothing in front of a fake server and returns
+/// (client, server).
 fn setup(interval_us: u64) -> (TcpStream, TcpStream) {
+    setup_with(interval_us, Arc::new(AtomicBool::new(false)))
+}
+
+/// Same as `setup`, smoothing while `smoothing` is set.
+fn setup_with(interval_us: u64, smoothing: Arc<AtomicBool>) -> (TcpStream, TcpStream) {
     let server_l = TcpListener::bind("127.0.0.1:0").unwrap();
     let relay_l = TcpListener::bind("127.0.0.1:0").unwrap();
     let upstream = server_l.local_addr().unwrap();
@@ -22,6 +28,7 @@ fn setup(interval_us: u64) -> (TcpStream, TcpStream) {
             s,
             Arc::new(AtomicU64::new(interval_us)),
             Arc::new(AtomicU64::new(0)),
+            smoothing,
         );
     });
     let client = TcpStream::connect(relay_addr).unwrap();
@@ -373,6 +380,118 @@ fn moves_leave_on_a_fixed_clock() {
             off * 1000.0
         );
     }
+}
+
+/// Writes moves 1 a millisecond apart in position, `per_write` in one write
+/// every `per_write` ms, then `last`. Returns the server and how late each
+/// write went out, with the time it did.
+fn bunched(
+    mut server: TcpStream,
+    from: i16,
+    writes: u32,
+    per_write: u32,
+    last: Vec<u8>,
+) -> thread::JoinHandle<(TcpStream, Vec<(Duration, Instant)>)> {
+    thread::spawn(move || {
+        let t0 = Instant::now();
+        let mut written = Vec::new();
+        for w in 0..writes {
+            let due = t0 + Duration::from_millis(u64::from(per_write)) * w;
+            spin_until(due);
+            let mut out = Vec::new();
+            for i in 0..per_write {
+                out.extend(abs_move(from + (w * per_write + i) as i16, 0));
+            }
+            server.write_all(&out).unwrap();
+            let now = Instant::now();
+            written.push((now - due, now));
+        }
+        server.write_all(&last).unwrap();
+        (server, written)
+    })
+}
+
+#[test]
+fn smoothing_spreads_bunched_moves_over_the_ticks() {
+    // A mouse moving 1 a millisecond whose moves arrive 4 at a time every
+    // 4 ms, through a 2 ms interval. Without smoothing every other tick has
+    // nothing new and the next one jumps 4: one move per 4 ms. With
+    // smoothing each read is spread back over the 4 ms before it and read off
+    // one tick late, so a move goes out on every tick. That holds while the
+    // ticks fall soon after the reads, as they do when the first read starts
+    // the clock. A read that comes late moves the clock along with it, and a
+    // tick that falls just before the reads reads off the newest move of the
+    // last one at once, which leaves one move per read again. So the median
+    // gap between arrivals is checked to be one interval only up to the
+    // first write more than 0.25 ms late, and only when the wake-up delays
+    // on this machine stay under a quarter of the interval. Positions only
+    // go forward in any case. Turned off on the same connection, the relay is
+    // back to one move per write, 4 apart. The final move arrives exactly in
+    // both cases: `stamped_moves` waits for it.
+    let interval = Duration::from_millis(2);
+    let smoothing = Arc::new(AtomicBool::new(true));
+    let (mut client, server) = setup_with(interval.as_micros() as u64, Arc::clone(&smoothing));
+    let noise = WakeNoise::start();
+    let last = abs_move(i16::MAX, 0);
+    let feeder = bunched(server, 0, 150, 4, last.clone());
+    let got = stamped_moves(&mut client, &last);
+    let (server, written) = feeder.join().unwrap();
+    let noise = noise.finish();
+    assert_eq!(got.last().unwrap().0, last);
+
+    let late = written
+        .iter()
+        .find(|(late, _)| *late > Duration::from_micros(250))
+        .map(|(_, at)| *at);
+    let moves: Vec<(i16, Instant)> = got[..got.len() - 1]
+        .iter()
+        .map(|(f, t)| (i16::from_be_bytes([f[8], f[9]]), *t))
+        .collect();
+    let mut steps: Vec<i16> = moves.windows(2).map(|w| w[1].0 - w[0].0).collect();
+    let mut gaps: Vec<Duration> = moves
+        .windows(2)
+        .filter(|w| late.is_none_or(|l| w[1].1 < l))
+        .map(|w| w[1].1 - w[0].1)
+        .collect();
+    gaps.sort();
+    steps.sort();
+    let why = format!(
+        "{} moves, {} of {} gaps before the first late write, steps from {:?} to {:?}, \
+         wake-up delay p50 {:?} p90 {:?} max {:?}",
+        moves.len(),
+        gaps.len(),
+        steps.len(),
+        steps.first(),
+        steps.last(),
+        noise.p50,
+        noise.p90,
+        noise.max
+    );
+    assert!(steps[0] > 0, "positions must only go forward; {why}");
+    if gaps.len() * 3 < steps.len() {
+        eprintln!("smoothing median gap: skipped, a write came late early on; {why}");
+    } else if !skip("smoothing median gap", noise.max * 2, &noise, interval) {
+        let gap = gaps[gaps.len() / 2];
+        let slack = noise.p50 * 2;
+        assert!(
+            gap.abs_diff(interval) < Duration::from_micros(250) + slack,
+            "median gap {gap:?}; {why}"
+        );
+    }
+
+    smoothing.store(false, Ordering::Relaxed);
+    let last = abs_move(i16::MAX, 1);
+    let feeder = bunched(server, 1000, 50, 4, last.clone());
+    let got = stamped_moves(&mut client, &last);
+    let _server = feeder.join().unwrap();
+    let mut steps: Vec<i16> = got[..got.len() - 1]
+        .windows(2)
+        .map(|w| {
+            i16::from_be_bytes([w[1].0[8], w[1].0[9]]) - i16::from_be_bytes([w[0].0[8], w[0].0[9]])
+        })
+        .collect();
+    steps.sort();
+    assert_eq!(steps[steps.len() / 2], 4, "without smoothing: {steps:?}");
 }
 
 /// Holding moves needs the client's receive queue, which only Linux exposes.

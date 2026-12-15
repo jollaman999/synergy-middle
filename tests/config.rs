@@ -22,6 +22,7 @@ fn save_then_load_round_trips() {
         polling_rate: 8000,
         min_polling_rate: DEFAULT_MIN_POLLING_RATE,
         max_polling_rate: DEFAULT_MAX_POLLING_RATE,
+        smoothing: false,
     }];
     if cfg!(not(windows)) {
         cases.push(Settings {
@@ -31,6 +32,7 @@ fn save_then_load_round_trips() {
             polling_rate: 500,
             min_polling_rate: 250,
             max_polling_rate: 4000,
+            smoothing: true,
         });
     }
     for s in cases {
@@ -56,6 +58,7 @@ fn save_refuses_a_range_fixed_mode_would_drop() {
         polling_rate: 500,
         min_polling_rate: 125,
         max_polling_rate: 4000,
+        smoothing: true,
     };
     let e = save(&path, &s).unwrap_err();
     assert!(
@@ -85,6 +88,7 @@ fn save_refuses_invalid_settings() {
         polling_rate: 300,
         min_polling_rate: DEFAULT_MIN_POLLING_RATE,
         max_polling_rate: DEFAULT_MAX_POLLING_RATE,
+        smoothing: true,
     };
     let e = save(&path, &s).unwrap_err();
     assert!(e.contains("polling_rate must be one of"), "{e}");
@@ -96,7 +100,7 @@ fn save_refuses_invalid_settings() {
 #[test]
 #[cfg(not(windows))]
 fn example_file_matches_render() {
-    use synergy_middle::config::{DEFAULT_POLLING_RATE, render};
+    use synergy_middle::config::{DEFAULT_POLLING_RATE, DEFAULT_SMOOTHING, render};
     let s = Settings {
         listen: DEFAULT_LISTEN.parse().unwrap(),
         upstream: "SERVER_HOST:24800".into(),
@@ -104,6 +108,7 @@ fn example_file_matches_render() {
         polling_rate: DEFAULT_POLLING_RATE,
         min_polling_rate: DEFAULT_MIN_POLLING_RATE,
         max_polling_rate: DEFAULT_MAX_POLLING_RATE,
+        smoothing: DEFAULT_SMOOTHING,
     };
     let example = include_str!("../contrib/config.example.yaml");
     assert_eq!(render(&s), example);

@@ -22,14 +22,16 @@ pub const DEFAULT_LISTEN: &str = "127.0.0.1:24800";
 pub const DEFAULT_POLLING_RATE: u32 = 1000;
 pub const DEFAULT_MIN_POLLING_RATE: u32 = 250;
 pub const DEFAULT_MAX_POLLING_RATE: u32 = 2000;
+pub const DEFAULT_SMOOTHING: bool = true;
 
-pub const KEYS: [&str; 6] = [
+pub const KEYS: [&str; 7] = [
     "listen",
     "upstream",
     "mode",
     "polling_rate",
     "min_polling_rate",
     "max_polling_rate",
+    "smoothing",
 ];
 
 const ON_WINDOWS: bool = cfg!(windows);
@@ -69,6 +71,8 @@ pub struct Settings {
     pub min_polling_rate: u32,
     /// Hz. Same as `min_polling_rate`.
     pub max_polling_rate: u32,
+    /// Spread moves that came in bunched up over the ticks.
+    pub smoothing: bool,
 }
 
 /// Values as given in one place (file or command line), before merging.
@@ -81,6 +85,7 @@ pub struct RawConfig {
     pub polling_rate: Option<u32>,
     pub min_polling_rate: Option<u32>,
     pub max_polling_rate: Option<u32>,
+    pub smoothing: Option<bool>,
 }
 
 /// Microseconds between moves at `hz`.
@@ -103,6 +108,15 @@ pub fn parse_rate(name: &str, raw: &str) -> Result<u32, String> {
             "{name} must be one of {} (Hz), got {raw}",
             rates_list()
         )),
+    }
+}
+
+/// Parses `true` or `false`, written exactly so.
+pub fn parse_smoothing(name: &str, raw: &str) -> Result<bool, String> {
+    match raw {
+        "true" => Ok(true),
+        "false" => Ok(false),
+        _ => Err(format!("{name} must be true or false, got {raw}")),
     }
 }
 
@@ -258,6 +272,7 @@ pub fn parse(text: &str) -> Result<RawConfig, String> {
             "max_polling_rate" => {
                 cfg.max_polling_rate = Some(rate_value(&key, &value).map_err(at)?)
             }
+            "smoothing" => cfg.smoothing = Some(bool_value(&key, &value).map_err(at)?),
             _ => {
                 return Err(at(format!(
                     "unknown key \"{key}\" (known keys: {})",
@@ -285,6 +300,16 @@ fn rate_value(key: &str, value: &Scalar) -> Result<u32, String> {
         ));
     }
     parse_rate(key, &value.text)
+}
+
+fn bool_value(key: &str, value: &Scalar) -> Result<bool, String> {
+    if !value.plain {
+        return Err(format!(
+            "{key} must be true or false without quotes, got {:?}",
+            value.text
+        ));
+    }
+    parse_smoothing(key, &value.text)
 }
 
 /// Checks `HOST:PORT` without looking the host up. The host is a name of
@@ -394,6 +419,10 @@ fn resolve_on(cli: RawConfig, file: RawConfig, windows: bool) -> Result<Settings
         .polling_rate
         .or(file.polling_rate)
         .unwrap_or(DEFAULT_POLLING_RATE);
+    let smoothing = cli
+        .smoothing
+        .or(file.smoothing)
+        .unwrap_or(DEFAULT_SMOOTHING);
     let min = cli.min_polling_rate.or(file.min_polling_rate);
     let max = cli.max_polling_rate.or(file.max_polling_rate);
 
@@ -412,6 +441,7 @@ fn resolve_on(cli: RawConfig, file: RawConfig, windows: bool) -> Result<Settings
             polling_rate,
             min_polling_rate: DEFAULT_MIN_POLLING_RATE,
             max_polling_rate: DEFAULT_MAX_POLLING_RATE,
+            smoothing,
         });
     }
 
@@ -434,6 +464,7 @@ fn resolve_on(cli: RawConfig, file: RawConfig, windows: bool) -> Result<Settings
         polling_rate,
         min_polling_rate: min,
         max_polling_rate: max,
+        smoothing,
     })
 }
 
@@ -500,6 +531,12 @@ mode: {mode}
 # max_polling_rate must hold. Only allowed in adaptive mode.
 {range}min_polling_rate: {min}
 {range}max_polling_rate: {max}
+
+# smoothing: true or false. Moves the network delivers bunched up are spread
+# out again over the ticks they belong to, instead of only the newest one
+# going out, so the cursor keeps an even pace. It costs one tick of delay
+# (1 ms at 1000 Hz).
+smoothing: {smoothing}
 ",
         upstream = yaml_text(&s.upstream),
         listen = yaml_text(&s.listen.to_string()),
@@ -516,6 +553,7 @@ mode: {mode}
         mode = s.mode.as_str(),
         min = s.min_polling_rate,
         max = s.max_polling_rate,
+        smoothing = s.smoothing,
     )
 }
 
@@ -580,7 +618,8 @@ mod tests {
              mode: fixed\n\
              polling_rate: 500\n\
              min_polling_rate: 250\n\
-             max_polling_rate: 2000\n",
+             max_polling_rate: 2000\n\
+             smoothing: false\n",
         )
         .unwrap();
         assert_eq!(
@@ -592,6 +631,7 @@ mod tests {
                 polling_rate: Some(500),
                 min_polling_rate: Some(250),
                 max_polling_rate: Some(2000),
+                smoothing: Some(false),
             }
         );
     }
@@ -608,6 +648,7 @@ mod tests {
                 polling_rate: 1000,
                 min_polling_rate: 250,
                 max_polling_rate: 2000,
+                smoothing: true,
             }
         );
     }
@@ -673,6 +714,32 @@ mod tests {
         ] {
             assert!(parse_rate("--polling-rate", bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn smoothing_is_true_or_false() {
+        assert!(!with("smoothing: false\n").unwrap().smoothing);
+        assert!(with("smoothing: true\n").unwrap().smoothing);
+        assert!(with("smoothing:\n").unwrap().smoothing);
+        assert!(!with("mode: fixed\nsmoothing: false\n").unwrap().smoothing);
+        for bad in [
+            "yes", "no", "on", "off", "1", "0", "True", "FALSE", "\"true\"", "'false'", "[true]",
+        ] {
+            let e = with(&format!("smoothing: {bad}\n")).unwrap_err();
+            let named = e.contains("smoothing must be true or false");
+            assert!(named || e.contains("single value"), "{bad} -> {e}");
+        }
+        assert_eq!(parse_smoothing("--smoothing", "false"), Ok(false));
+        assert_eq!(
+            parse_smoothing("--smoothing", "on"),
+            Err("--smoothing must be true or false, got on".into())
+        );
+        let cli = RawConfig {
+            smoothing: Some(true),
+            ..Default::default()
+        };
+        let file = parse(&format!("{UP}smoothing: false\n")).unwrap();
+        assert!(resolve_on(cli, file, false).unwrap().smoothing);
     }
 
     #[test]
@@ -909,5 +976,12 @@ mod tests {
             "{text}"
         );
         assert!(text.contains("\nmode: fixed\n"), "{text}");
+        assert!(text.ends_with("\nsmoothing: true\n"), "{text}");
+        s.smoothing = false;
+        assert!(render(&s).ends_with("\nsmoothing: false\n"));
+        assert_eq!(
+            resolve_on(RawConfig::default(), parse(&render(&s)).unwrap(), false).unwrap(),
+            s
+        );
     }
 }

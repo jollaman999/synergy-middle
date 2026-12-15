@@ -48,6 +48,16 @@ Turning it off made the pointer speed the same at every polling rate.
   has. Any other message (clicks, keys, clipboard, screen enter and leave,
   keep-alive) first releases the waiting move, so clicks land where the
   cursor was shown.
+- Smoothing (on by default): the network sometimes holds moves back and
+  delivers several at once, so one tick gets nothing new and the next jumps
+  twice as far. With smoothing the moves of one read are spread evenly
+  between the previous read and this one (at most 1.5 ms per move), and each
+  tick sends the position one tick earlier on that timeline, on the straight
+  line between the moves around it. Nothing is guessed past the newest move:
+  when the moves stop, the last one goes out at most one tick later than
+  without smoothing. The cost is one tick of delay (1 ms at 1000 Hz). Other
+  messages still release the newest move itself first, not a position on the
+  way to it.
 - Client to server: copied unchanged.
 - A burst that arrives after a network stall collapses to its newest move, so
   the cursor jumps to where it should be instead of replaying the backlog.
@@ -151,6 +161,7 @@ polling_rate: 1000             # most cursor moves per second sent to the client
                                # the starting rate in adaptive mode
 min_polling_rate: 250          # range for adaptive mode (adaptive only)
 max_polling_rate: 2000
+smoothing: true                # true | false, spread bunched up moves evenly
 ```
 
 Rates are in Hz and must be one of 125, 250, 500, 1000, 2000, 4000, 8000.
@@ -158,6 +169,11 @@ Like a mouse polling rate, `polling_rate: 1000` passes at most 1000 cursor
 moves a second; of the moves that arrive in between only the newest is sent.
 In adaptive mode `min_polling_rate <= polling_rate <= max_polling_rate` must
 hold; in fixed mode the range keys are not allowed.
+
+`smoothing: true` (the default) spreads moves that the network delivers
+bunched up evenly over the ticks they belong to, so the cursor keeps an even
+pace. It costs one tick of delay (1 ms at 1000 Hz). `smoothing: false` sends
+only the newest move on each tick. Only `true` and `false` are accepted.
 
 Every key except `upstream` is optional. Changes are applied as soon as the
 file is saved. An unknown key or a value outside the allowed lists stops the
@@ -175,6 +191,7 @@ Command line options override the file:
                            the starting rate in adaptive mode (default 1000)
 --min-polling-rate HZ      lowest rate adaptive mode may pick (default 250)
 --max-polling-rate HZ      highest rate adaptive mode may pick (default 2000)
+--smoothing true|false     spread bunched up moves evenly, one tick later (default true)
 --trace FILE               record a timing trace to FILE (see Trace below)
 --version                  print the version
 ```

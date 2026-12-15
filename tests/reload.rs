@@ -218,6 +218,47 @@ fn polling_rate_change_applies_within_a_second() {
 }
 
 #[test]
+fn smoothing_change_applies_on_the_open_connection() {
+    let srv = server();
+    let port = free_port();
+    let relay = Relay::start("smoothing", &fixed(srv.addr, port, 500), &[]);
+    let c = client(([127, 0, 0, 1], port).into());
+    c.wait_for_moves();
+
+    let off = format!("{}smoothing: false\n", fixed(srv.addr, port, 500));
+    relay.write(&off);
+    let (line, _) = relay.wait_line("settings applied", SECOND * 2);
+    assert_eq!(line, "settings applied: smoothing true -> false");
+    assert_about(c.rate(SECOND), 500);
+    assert!(c.open.load(Ordering::Relaxed), "the connection stays open");
+    assert_eq!(srv.accepted.load(Ordering::Relaxed), 1);
+
+    relay.write(&fixed(srv.addr, port, 500));
+    let (line, _) = relay.wait_line("settings applied", SECOND * 2);
+    assert_eq!(line, "settings applied: smoothing false -> true");
+    assert_about(c.rate(SECOND), 500);
+}
+
+#[test]
+fn smoothing_from_the_command_line_wins_over_the_file() {
+    let srv = server();
+    let port = free_port();
+    let relay = Relay::start(
+        "smoothing-cli",
+        &fixed(srv.addr, port, 500),
+        &["--smoothing", "false"],
+    );
+    let on = format!("{}smoothing: true\n", fixed(srv.addr, port, 500));
+    relay.write(&on);
+    let (line, _) = relay.wait_line("ignored", SECOND * 2);
+    assert_eq!(
+        line,
+        "config: smoothing changed in the file but is ignored: set on the command line"
+    );
+    assert!(!relay.has_line("settings applied"));
+}
+
+#[test]
 fn listen_change_moves_new_clients_and_keeps_old_ones() {
     let srv = server();
     let (old, new) = (free_port(), free_port());
