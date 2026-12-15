@@ -21,17 +21,21 @@ const WAIT: Duration = Duration::from_secs(3);
 #[derive(Debug, PartialEq)]
 enum Call {
     Set(Vec<(String, Vec<u8>)>),
-    Read(String),
+    /// Id and MIME type.
+    Read(u64, String),
 }
 
-struct Fake(Sender<Call>);
+/// The calls, and the reads made so far.
+struct Fake(Sender<Call>, u64);
 
 impl Desktop for Fake {
     fn set_selection(&mut self, items: Vec<(String, Vec<u8>)>) {
         let _ = self.0.send(Call::Set(items));
     }
-    fn read(&mut self, mime: &str) {
-        let _ = self.0.send(Call::Read(mime.into()));
+    fn read(&mut self, mime: &str) -> u64 {
+        self.1 += 1;
+        let _ = self.0.send(Call::Read(self.1, mime.into()));
+        self.1
     }
     fn reopen(&mut self) {}
 }
@@ -51,7 +55,7 @@ impl Rig {
         let (sinks_tx, sinks) = mpsc::channel();
         let opener: Opener = Box::new(move |sink| {
             sinks_tx.send(sink).unwrap();
-            Ok(Box::new(Fake(calls_tx.clone())) as Box<dyn Desktop>)
+            Ok(Box::new(Fake(calls_tx.clone(), 0)) as Box<dyn Desktop>)
         });
         let hub = Arc::new(Hub::start(opener, enabled, Box::new(|| {})).unwrap());
         let sink = enabled.then(|| {
@@ -112,8 +116,12 @@ impl Rig {
         self.desktop(DesktopEvent::OwnerChanged {
             mime_types: vec![sc::MIME_TEXT_UTF8.into()],
         });
-        assert_eq!(self.call(), Call::Read(sc::MIME_TEXT_UTF8.into()));
+        let Call::Read(id, mime) = self.call() else {
+            panic!("no read");
+        };
+        assert_eq!(mime, sc::MIME_TEXT_UTF8);
         self.desktop(DesktopEvent::Read {
+            id,
             mime: sc::MIME_TEXT_UTF8.into(),
             data: Ok(text.to_vec()),
         });

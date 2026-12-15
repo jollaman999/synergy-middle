@@ -87,7 +87,7 @@ mod linux {
             let left = end.saturating_duration_since(Instant::now());
             let e = p.events().recv_timeout(left).ok()?;
             match &e {
-                Event::Read { mime, data } => println!(
+                Event::Read { mime, data, .. } => println!(
                     "event read {mime}: {}",
                     match data {
                         Ok(d) => format!("{} bytes", d.len()),

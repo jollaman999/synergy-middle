@@ -251,8 +251,9 @@ RemoteDesktop session's Clipboard, the way remote desktop tools do):
   computers and are offered as PNG on this desktop.
 - Only the clipboard pasted with Ctrl+V; the portal does not offer the primary
   selection pasted with the middle button.
-- The server's clipboard size limit applies (Synergy's default is 3 MB);
-  anything larger is not sent and the log says so.
+- The server's clipboard size limit applies (Synergy's default is 3 MB; a
+  limit above 64 MB is taken as 64 MB); anything larger is not sent and the
+  log says so.
 - The first time the relay starts, GNOME asks for permission to share the
   clipboard (a remote desktop dialog; allow it once). The permission is kept
   in `~/.local/state/synergy-middle/portal-token`, so later starts ask

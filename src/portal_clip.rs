@@ -29,6 +29,7 @@ use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -97,8 +98,9 @@ pub enum Event {
     /// Something other than this session took the clipboard and offers
     /// these types.
     OwnerChanged { mime_types: Vec<String> },
-    /// Answer to [`Portal::read`].
+    /// Answer to [`Portal::read`], with the id it returned.
     Read {
+        id: u64,
         mime: String,
         data: Result<Vec<u8>, String>,
     },
@@ -120,7 +122,7 @@ pub enum Event {
 
 enum Command {
     Set(Vec<(String, Arc<[u8]>)>),
-    Read(String),
+    Read(u64, String),
     Reopen,
     Shutdown,
 }
@@ -130,6 +132,7 @@ pub struct Portal {
     tx: Sender<Msg>,
     events: Receiver<Event>,
     worker: Option<JoinHandle<()>>,
+    next_read: AtomicU64,
 }
 
 impl Portal {
@@ -145,6 +148,7 @@ impl Portal {
             tx,
             events,
             worker: Some(worker),
+            next_read: AtomicU64::new(1),
         })
     }
 
@@ -154,9 +158,12 @@ impl Portal {
         let _ = self.tx.send(Msg::Cmd(Command::Set(items)));
     }
 
-    /// Reads the clipboard as `mime`; the answer comes as [`Event::Read`].
-    pub fn read(&self, mime: &str) {
-        let _ = self.tx.send(Msg::Cmd(Command::Read(mime.to_owned())));
+    /// Reads the clipboard as `mime`; the answer comes as [`Event::Read`]
+    /// with the id returned. Answers come in the order the reads finish.
+    pub fn read(&self, mime: &str) -> u64 {
+        let id = self.next_read.fetch_add(1, Ordering::Relaxed);
+        let _ = self.tx.send(Msg::Cmd(Command::Read(id, mime.to_owned())));
+        id
     }
 
     /// Opens a session again after one that is not retried by itself.
@@ -860,7 +867,8 @@ impl Worker {
             match msg {
                 Msg::Cmd(Command::Shutdown) => return Err(Failure::Shutdown),
                 Msg::Cmd(Command::Set(items)) => self.pending = Some(items),
-                Msg::Cmd(Command::Read(mime)) => self.emit(Event::Read {
+                Msg::Cmd(Command::Read(id, mime)) => self.emit(Event::Read {
+                    id,
                     mime,
                     data: Err("no clipboard session".into()),
                 }),
@@ -922,8 +930,8 @@ impl Worker {
                 }
                 true
             }
-            Msg::Cmd(Command::Read(mime)) => {
-                self.read(mime);
+            Msg::Cmd(Command::Read(id, mime)) => {
+                self.read(id, mime);
                 true
             }
             Msg::Cmd(Command::Reopen) => {
@@ -1029,9 +1037,10 @@ impl Worker {
             });
     }
 
-    fn read(&self, mime: String) {
+    fn read(&self, id: u64, mime: String) {
         let (Some(b), Some(s)) = (&self.bus, &self.session) else {
             self.emit(Event::Read {
+                id,
                 mime,
                 data: Err("no clipboard session".into()),
             });
@@ -1043,7 +1052,7 @@ impl Worker {
             .name("portal-read".into())
             .spawn(move || {
                 let data = read_selection(&conn, &session, &mime, limit);
-                let _ = events.send(Event::Read { mime, data });
+                let _ = events.send(Event::Read { id, mime, data });
             });
     }
 }

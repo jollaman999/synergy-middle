@@ -42,6 +42,9 @@ pub const MARK_END: u8 = 3;
 pub const CHUNK_SIZE: usize = 512 * 1024;
 /// Synergy's default limit for a marshalled clipboard (3 MiB).
 pub const DEFAULT_MAX_BYTES: usize = 3 * 1024 * 1024;
+/// Highest limit taken from a server (64 MiB, the most read from the
+/// desktop clipboard).
+pub const MAX_LIMIT: usize = 64 * 1024 * 1024;
 /// Largest image converted in either direction (an 8K screen).
 pub const MAX_IMAGE_PIXELS: u64 = 7680 * 4320;
 
@@ -391,10 +394,12 @@ impl Assembler {
             MARK_START => {
                 *slot = None;
                 let expected = parse_size(chunk.data)?;
-                let oversize = expected > self.max_bytes;
+                let mut data = Vec::new();
+                let oversize =
+                    expected > self.max_bytes || data.try_reserve_exact(expected).is_err();
                 *slot = Some(Transfer {
                     expected,
-                    data: Vec::with_capacity(if oversize { 0 } else { expected }),
+                    data,
                     oversize,
                 });
                 Ok(if oversize {
@@ -531,6 +536,19 @@ pub fn from_mime_data(
             Ok(normalize_text(utf8))
         }
         Format::Bitmap => png_to_dib(bytes, max_bytes),
+    }
+}
+
+/// The fewest bytes [`from_mime_data`] can make of `bytes`, found without
+/// converting them. Text loses trailing NULs and at most half the rest to
+/// CRLF; UTF-16 HTML loses its byte order mark and half again. A bitmap is
+/// held to the limit by [`png_to_dib`] before it is decoded.
+pub fn converted_size_floor(format: Format, bytes: &[u8]) -> usize {
+    let len = bytes.len() - bytes.iter().rev().take_while(|&&b| b == 0).count();
+    match format {
+        Format::Text => len / 2,
+        Format::Html => len.saturating_sub(2) / 4,
+        Format::Bitmap => 0,
     }
 }
 
@@ -917,6 +935,48 @@ mod tests {
             asm.push(&ok[0]),
             Ok(Progress::Oversize { size: 4, .. })
         ));
+    }
+
+    #[test]
+    fn the_size_floor_is_never_above_the_converted_size() {
+        let mut utf16 = vec![0xff, 0xfe];
+        for u in "\r\n<b>\u{e9}\u{1f600}</b>\r\n\0\0".encode_utf16() {
+            utf16.extend_from_slice(&u.to_le_bytes());
+        }
+        let cases: [(Format, &[u8]); 8] = [
+            (Format::Text, b""),
+            (Format::Text, b"\r\n\r\n\r"),
+            (Format::Text, b"abc\0\0\0"),
+            (Format::Text, &[b'a'; 1000]),
+            (Format::Html, b"<p>\r\n</p>"),
+            (Format::Html, &utf16),
+            (Format::Html, b"\xff\xfe\r\0\n\0"),
+            (Format::Html, b"\xff\xfe\r\0\n"),
+        ];
+        for (format, bytes) in cases {
+            let floor = converted_size_floor(format, bytes);
+            let got = from_mime_data(format, bytes, usize::MAX).unwrap().len();
+            assert!(floor <= got, "{format:?} {bytes:?}: {floor} > {got}");
+        }
+        assert_eq!(converted_size_floor(Format::Text, &[b'a'; 1000]), 500);
+        assert_eq!(converted_size_floor(Format::Html, &[b'a'; 1002]), 250);
+        assert_eq!(converted_size_floor(Format::Bitmap, &[1; 1000]), 0);
+    }
+
+    #[test]
+    fn a_size_that_cannot_be_held_is_not_taken() {
+        let mut asm = Assembler::new(usize::MAX);
+        let size = isize::MAX as usize + 1;
+        assert_eq!(
+            asm.push(&encode_dclp(0, 0, MARK_START, size.to_string().as_bytes())),
+            Ok(Progress::Oversize {
+                id: 0,
+                size,
+                done: false
+            })
+        );
+        let got = feed(&mut asm, &clipboard_frames(0, 1, &text_clip(b"x")));
+        assert!(matches!(got[2], Ok(Progress::Finished { seq: 1, .. })));
     }
 
     #[test]

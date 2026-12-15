@@ -135,7 +135,8 @@ fn copy(from: &mut TcpStream, to: &mut TcpStream) -> io::Result<()> {
 
 /// Client to server, frame by frame, with the hub's frames written in
 /// between. Reads block; a frame that goes on keeps the server end locked
-/// until its last byte is written.
+/// until its last byte is written. The hub lets this thread in between its
+/// frames (see `ClipLink::lock_uplink`).
 fn upward_frames(mut from: &TcpStream, to: &Mutex<TcpStream>, link: &ClipLink) {
     let mut filter = UpFilter::new();
     let mut buf = vec![0u8; 64 * 1024];
@@ -152,7 +153,7 @@ fn upward_frames(mut from: &TcpStream, to: &Mutex<TcpStream>, link: &ClipLink) {
         };
         let mid_frame = filter.feed(&buf[..n], link.active(), &mut out);
         if !out.is_empty() {
-            let server = held.get_or_insert_with(|| to.lock().unwrap_or_else(|e| e.into_inner()));
+            let server = held.get_or_insert_with(|| link.lock_uplink(to));
             if server.write_all(&out).is_err() {
                 break;
             }
