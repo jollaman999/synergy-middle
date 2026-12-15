@@ -2502,6 +2502,7 @@ dependencies = [
  "windows-sys 0.61.2",
  "x11rb",
  "yaml-rust2",
+ "zbus",
 ]
 
 [[package]]

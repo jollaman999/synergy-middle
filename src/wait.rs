@@ -79,10 +79,12 @@ pub fn read_until(
     }
 }
 
-/// Lets timers on this thread fire without the default 50 us slack.
+/// Lets timers on this thread fire without the default 50 us slack, and
+/// raises the thread's priority (see `rt`).
 pub fn precise_timers() {
     #[cfg(target_os = "linux")]
     linux::precise_timers();
+    crate::rt::raise_this_thread();
 }
 
 /// Unread bytes on the client's side of the connection.

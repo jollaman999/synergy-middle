@@ -68,6 +68,10 @@ Turning it off made the pointer speed the same at every polling rate.
   step higher, and after a change the rate holds for 30 s. Windows with little
   movement change nothing. Each change, and each change of the watched client
   or desktop, is logged.
+- The thread that sends to the client asks for a higher priority so ticks
+  stay on time while the CPU is busy: on Linux SCHED_RR through rtkit, or a
+  lower nice value if realtime is refused; on Windows the MMCSS "Games" task.
+  The result is logged as `thread priority: ...`.
 - Every minute it logs how many moves came in and went out and the current
   rate.
 
