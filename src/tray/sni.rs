@@ -6,7 +6,7 @@ use std::sync::mpsc::Sender;
 use ksni::blocking::TrayMethods;
 use ksni::menu::{CheckmarkItem, MenuItem, StandardItem};
 
-use super::{APP_NAME, State, TrayAction, TrayStatus, icon};
+use super::{APP_NAME, MenuEntry, State, TrayAction, TrayStatus, icon};
 use crate::i18n::Key;
 
 const ICON_SIZES: [u32; 3] = [22, 32, 48];
@@ -84,79 +84,43 @@ impl ksni::Tray for Item {
     }
 
     fn menu(&self) -> Vec<MenuItem<Self>> {
-        let mut items: Vec<MenuItem<Self>> = vec![
+        let action = |label: Key, action: TrayAction| -> MenuItem<Self> {
             StandardItem {
-                label: escape_label(&self.status.summary()),
-                enabled: false,
+                label: escape_label(self.status.text(label)),
+                activate: Box::new(move |this: &mut Self| {
+                    let _ = this.actions.send(action);
+                }),
                 ..Default::default()
             }
-            .into(),
-        ];
-        let lines = [
-            self.status.clipboard_line(),
-            self.status.trace_line(),
-            self.status.error_line(),
-        ];
-        for line in lines.into_iter().flatten() {
-            items.push(
-                StandardItem {
+            .into()
+        };
+        self.status
+            .menu()
+            .into_iter()
+            .map(|entry| match entry {
+                MenuEntry::Status(line) => StandardItem {
                     label: escape_label(&line),
                     enabled: false,
                     ..Default::default()
                 }
                 .into(),
-            );
-        }
-        items.push(MenuItem::Separator);
-        if self
-            .status
-            .clipboard
-            .as_ref()
-            .is_some_and(|c| c.can_reconnect())
-        {
-            items.push(
-                StandardItem {
-                    label: escape_label(self.status.text(Key::MenuReconnectClipboard)),
+                MenuEntry::Separator => MenuItem::Separator,
+                MenuEntry::Settings => action(Key::MenuSettings, TrayAction::OpenSettings),
+                MenuEntry::Trace { checked } => CheckmarkItem {
+                    label: escape_label(self.status.text(Key::MenuTrace)),
+                    checked,
                     activate: Box::new(|this: &mut Self| {
-                        let _ = this.actions.send(TrayAction::ReconnectClipboard);
+                        let _ = this.actions.send(TrayAction::ToggleTrace);
                     }),
                     ..Default::default()
                 }
                 .into(),
-            );
-        }
-        items.push(
-            StandardItem {
-                label: escape_label(self.status.text(Key::MenuSettings)),
-                activate: Box::new(|this: &mut Self| {
-                    let _ = this.actions.send(TrayAction::OpenSettings);
-                }),
-                ..Default::default()
-            }
-            .into(),
-        );
-        items.push(
-            CheckmarkItem {
-                label: escape_label(self.status.text(Key::MenuTrace)),
-                checked: self.status.trace.is_some(),
-                activate: Box::new(|this: &mut Self| {
-                    let _ = this.actions.send(TrayAction::ToggleTrace);
-                }),
-                ..Default::default()
-            }
-            .into(),
-        );
-        items.push(
-            StandardItem {
-                label: escape_label(self.status.text(Key::MenuQuit)),
-                activate: Box::new(|this: &mut Self| {
-                    let _ = this.actions.send(TrayAction::Quit);
-                }),
-                ..Default::default()
-            }
-            .into(),
-        );
-        items
+                MenuEntry::ReconnectClipboard => {
+                    action(Key::MenuReconnectClipboard, TrayAction::ReconnectClipboard)
+                }
+                MenuEntry::Quit => action(Key::MenuQuit, TrayAction::Quit),
+            })
+            .collect()
     }
 }
 

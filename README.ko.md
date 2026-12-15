@@ -111,6 +111,12 @@ TLS 없는 TCP 만 지원합니다. Synergy 에서 TLS 를 켜면 중계 프로�
 
 ## 설치
 
+synergy-middle 은 하나만 돕니다. 도는 중에 다시 띄우면(로그인 자동 시작과 손으로 띄운
+것이 겹칠 때 등) 새로 띄운 쪽이 `synergy-middle is already running` 을 로그에 남기고
+0 으로 끝납니다. 설정 창도 하나만 열립니다. 트레이 아이콘을 누르면 설정 창이
+열립니다. GNOME 에서는 한 번 누르면 메뉴가 나오므로 두 번 누릅니다. 다른 곳에서는
+메뉴가 오른쪽 버튼에 있습니다.
+
 ### Linux
 
 [Releases](https://github.com/jollaman999/synergy-middle/releases) 에서
@@ -249,7 +255,7 @@ Synergy 클라이언트도 마찬가지라 서버와 이 PC 사이의 복사·�
 내용이나 옛 내용밖에 못 싣는 클라이언트 자신의 클립보드 메시지는 버립니다.
 여기서 복사하면 Synergy 클라이언트처럼 바로 서버에 알리고 커서가 이 화면을 떠날 때
 내용을 보냅니다. 서버가 보낸 내용을 다른 프로그램(원격 데스크톱 도구 등)이 이
-데스크톱에서 다시 복사해도 서버로 되돌려 보내지 않습니다. 트레이 메뉴와 툴팁에
+데스크톱에서 다시 복사해도 서버로 되돌려 보내지 않습니다. 트레이 툴팁에
 `Clipboard: ready`, `waiting for permission`, `off`, 이유가 붙은 `stopped: ...`
 처럼 상태가 나옵니다. `clipboard: false` 이거나 데스크톱 클립보드가 준비되지
 않은 동안에는 지금처럼 모든 바이트를 그대로 넘깁니다.
@@ -309,7 +315,7 @@ Windows 에서는 `%LOCALAPPDATA%\synergy-middle\synergy-middle.log` 에 남고,
 트레이에서는 아이콘을 가운데 버튼으로 누릅니다). `--trace FILE` 로
 시작해도 됩니다. 트레이에서 켜면 파일은
 `$XDG_STATE_HOME/synergy-middle/trace-<UTC 시각>.tsv` (`XDG_STATE_HOME` 이 없으면
-`~/.local/state/...`, Windows 는 `%LOCALAPPDATA%\synergy-middle\`) 이고, 경로는 로그와 트레이 툴팁, 메뉴에 나옵니다. 파일이
+`~/.local/state/...`, Windows 는 `%LOCALAPPDATA%\synergy-middle\`) 이고, 경로는 로그와 트레이 툴팁에 나옵니다. 파일이
 50 MB 가 되면 스스로 멈춥니다. 초당 이동 3500개면 10분쯤입니다.
 
 기록에는 시각만 들어갑니다. 서버에서 한 번 읽을 때마다의 도착 시각과 그 안의

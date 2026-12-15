@@ -51,6 +51,17 @@ impl State {
         .text(lang)
     }
 
+    /// The label kept short for the status line of the menu.
+    pub fn short_label(self, lang: Lang) -> &'static str {
+        match self {
+            State::WaitingForClient => Key::StateShortWaiting,
+            State::Connected => Key::StateShortConnected,
+            State::UpstreamUnreachable => Key::StateShortUnreachable,
+            State::ConfigError => Key::StateShortConfigError,
+        }
+        .text(lang)
+    }
+
     pub fn color(self) -> icon::Rgb {
         match self {
             State::Connected => icon::GREEN,
@@ -104,7 +115,7 @@ impl TrayStatus {
         key.text(self.lang)
     }
 
-    /// "Connected - 1000 Hz adaptive": the disabled first line of the menu.
+    /// "Connected - 1000 Hz adaptive": the tooltip title after the name.
     pub fn summary(&self) -> String {
         format!(
             "{} - {} Hz {}",
@@ -112,6 +123,37 @@ impl TrayStatus {
             self.polling_rate_hz,
             self.mode.as_str()
         )
+    }
+
+    /// The disabled first line of the menu, kept short: "Connected · 1000 Hz",
+    /// or only the state when it is an error. The tooltip has the rest.
+    pub fn menu_line(&self) -> String {
+        let state = self.state.short_label(self.lang);
+        match self.state {
+            State::UpstreamUnreachable | State::ConfigError => state.to_string(),
+            State::WaitingForClient | State::Connected => {
+                format!("{state} · {} Hz", self.polling_rate_hz)
+            }
+        }
+    }
+
+    /// The menu from top to bottom. The status takes one line; the
+    /// details stay in the tooltip so the menu stays short.
+    pub fn menu(&self) -> Vec<MenuEntry> {
+        let mut entries = vec![
+            MenuEntry::Status(self.menu_line()),
+            MenuEntry::Separator,
+            MenuEntry::Settings,
+            MenuEntry::Trace {
+                checked: self.trace.is_some(),
+            },
+        ];
+        if self.clipboard.as_ref().is_some_and(|c| c.can_reconnect()) {
+            entries.push(MenuEntry::ReconnectClipboard);
+        }
+        entries.push(MenuEntry::Separator);
+        entries.push(MenuEntry::Quit);
+        entries
     }
 
     pub fn clipboard_line(&self) -> Option<String> {
@@ -153,6 +195,22 @@ impl TrayStatus {
         .flatten()
         .collect()
     }
+}
+
+/// One entry of the tray menu.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MenuEntry {
+    /// The disabled status line at the top.
+    Status(String),
+    Separator,
+    Settings,
+    /// "Record trace", checked while a trace is recorded.
+    Trace {
+        checked: bool,
+    },
+    /// Only while the clipboard has stopped or is reconnecting.
+    ReconnectClipboard,
+    Quit,
 }
 
 /// What the user asked for from the tray.
@@ -491,6 +549,129 @@ mod tests {
             ClipState::Ready.line(),
             "English matches the log line"
         );
+    }
+
+    #[test]
+    fn the_menu_has_one_status_line_and_the_actions() {
+        use MenuEntry::*;
+        assert_eq!(
+            status().menu(),
+            [
+                Status("Connected · 1000 Hz".into()),
+                Separator,
+                Settings,
+                Trace { checked: false },
+                Separator,
+                Quit
+            ]
+        );
+
+        let busy = TrayStatus {
+            adaptive_signal: Some("wayland backlog".into()),
+            clipboard: Some(ClipState::Ready),
+            trace: Some("/tmp/t.tsv".into()),
+            last_error: Some("polling_rate: 300 is not allowed".into()),
+            ..status()
+        };
+        assert_eq!(
+            busy.menu(),
+            [
+                Status("Connected · 1000 Hz".into()),
+                Separator,
+                Settings,
+                Trace { checked: true },
+                Separator,
+                Quit
+            ]
+        );
+        assert_eq!(
+            busy.details().len(),
+            4,
+            "what left the menu is in the tooltip"
+        );
+
+        for (state, line) in [
+            (State::ConfigError, "Config error"),
+            (State::UpstreamUnreachable, "No server"),
+            (State::WaitingForClient, "Waiting · 1000 Hz"),
+        ] {
+            let s = TrayStatus {
+                state,
+                ..busy.clone()
+            };
+            assert_eq!(s.menu()[0], Status(line.into()), "{state:?}");
+            assert_eq!(s.menu_line(), line);
+        }
+        let ko = TrayStatus {
+            state: State::ConfigError,
+            lang: Lang::Ko,
+            ..busy.clone()
+        };
+        assert_eq!(ko.menu_line(), "설정 오류");
+        let ko = TrayStatus {
+            state: State::WaitingForClient,
+            ..ko
+        };
+        assert_eq!(ko.menu_line(), "대기 중 · 1000 Hz");
+        assert_eq!(
+            ko.tooltip(),
+            "synergy-middle - 클라이언트 기다리는 중 - 1000 Hz adaptive",
+            "the tooltip keeps the long state and the mode"
+        );
+    }
+
+    #[test]
+    fn short_state_labels_are_no_longer_than_the_long_ones() {
+        for state in [
+            State::WaitingForClient,
+            State::Connected,
+            State::UpstreamUnreachable,
+            State::ConfigError,
+        ] {
+            for lang in Lang::ALL {
+                let short = state.short_label(lang);
+                let long = state.label(lang);
+                assert!(!short.trim().is_empty(), "{state:?} {lang:?}");
+                assert!(
+                    short.chars().count() <= long.chars().count(),
+                    "{state:?} {lang:?}: {short} is longer than {long}"
+                );
+            }
+        }
+        assert_eq!(
+            State::UpstreamUnreachable.short_label(Lang::Ja),
+            "サーバーなし"
+        );
+    }
+
+    #[test]
+    fn reconnect_is_offered_only_when_the_clipboard_stopped() {
+        use MenuEntry::*;
+        for (clip, offered) in [
+            (None, false),
+            (Some(ClipState::Off), false),
+            (Some(ClipState::Opening), false),
+            (Some(ClipState::WaitingForPermission), false),
+            (Some(ClipState::Ready), false),
+            (Some(ClipState::Reconnecting("x".into())), true),
+            (Some(ClipState::Stopped("x".into())), true),
+        ] {
+            let s = TrayStatus {
+                clipboard: clip.clone(),
+                ..status()
+            };
+            let mut want = vec![
+                Status("Connected · 1000 Hz".into()),
+                Separator,
+                Settings,
+                Trace { checked: false },
+            ];
+            if offered {
+                want.push(ReconnectClipboard);
+            }
+            want.extend([Separator, Quit]);
+            assert_eq!(s.menu(), want, "{clip:?}");
+        }
     }
 
     #[test]

@@ -124,6 +124,12 @@ the stream.
 
 ## Install
 
+One synergy-middle runs at a time: started again while it runs (at login and
+by hand, say), the new one logs `synergy-middle is already running` and exits
+with 0. The settings window, too, opens only once. Clicking the tray icon
+opens the settings window. On GNOME that takes a double-click, since a single
+click there opens the menu; elsewhere the menu is on the right button.
+
 ### Linux
 
 Download `synergy-middle-vX.Y.Z-x86_64-linux.tar.gz` from
@@ -274,8 +280,8 @@ and the client's own clipboard messages, which could only carry an empty or
 old clipboard on such a desktop, are dropped. A copy made here is announced to
 the server at once and sent when the cursor leaves this screen, as a Synergy
 client does. What the server sent is not sent back when another program (a
-remote desktop tool, for instance) copies it on this desktop. The tray menu
-and tooltip show the state: `Clipboard: ready`, `waiting for permission`,
+remote desktop tool, for instance) copies it on this desktop. The tray
+tooltip shows the state: `Clipboard: ready`, `waiting for permission`,
 `off`, or `stopped: ...` with the reason. With `clipboard: false`, or while
 the desktop clipboard is not ready, every byte passes unchanged as before.
 
@@ -341,8 +347,8 @@ middle-click the icon) and choose it again to stop, or start with
 `--trace FILE`. From the tray the file is
 `$XDG_STATE_HOME/synergy-middle/trace-<UTC time>.tsv` (`~/.local/state/...`
 when `XDG_STATE_HOME` is not set; on Windows
-`%LOCALAPPDATA%\synergy-middle\`); the path is shown in the log, the tray
-tooltip and the menu. A trace stops by itself at 50 MB, about 10 minutes at
+`%LOCALAPPDATA%\synergy-middle\`); the path is shown in the log and the tray
+tooltip. A trace stops by itself at 50 MB, about 10 minutes at
 3500 moves a second.
 
 A trace holds timing only: when each read from the server arrived and how
