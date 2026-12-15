@@ -6,9 +6,12 @@
 # linux and windows are other names for linux-x86_64 and windows-x86_64.
 # The Linux binaries are built on Debian bullseye (glibc 2.31) so they also run
 # on older distributions; the build fails if one needs a newer glibc.
-# linux-aarch64 is cross-built with Debian's gcc-aarch64-linux-gnu,
-# windows-x86_64 with mingw-w64, and windows-aarch64 with llvm-mingw
-# (aarch64-pc-windows-gnullvm) on bookworm, as llvm-mingw needs glibc 2.34.
+# linux-aarch64 is cross-built with Debian's gcc-aarch64-linux-gnu. The
+# Windows binaries are built on bookworm: windows-x86_64 with mingw-w64,
+# whose binutils 2.40 reads the -exclude-symbols directives LLVM writes
+# (bullseye's 2.35 warns "corrupt .drectve at end of def file"), and
+# windows-aarch64 with llvm-mingw (aarch64-pc-windows-gnullvm), which needs
+# glibc 2.34.
 # Every target has a C compiler and archiver set up for crates with C or
 # assembly in them.
 # --build-arg SYNERGY_MIDDLE_COMMIT=<commit> names the commit in the info
@@ -16,7 +19,7 @@
 # Needs BuildKit (the default builder since Docker 23) for the cache mounts.
 
 ARG RUST_IMAGE=rust:1.97.1-bullseye
-ARG LLVM_MINGW_RUST_IMAGE=rust:1.97.1-bookworm
+ARG WINDOWS_RUST_IMAGE=rust:1.97.1-bookworm
 # https://github.com/mstorsjo/llvm-mingw/releases, the ucrt ubuntu x86_64 tarball.
 ARG LLVM_MINGW_VERSION=20261202
 ARG LLVM_MINGW_SHA256=a6e2251b0e80035795726afe6b8f5be7c095826ff28434188ce18c4b82f0802b
@@ -89,7 +92,7 @@ RUN set -e; \
         exit 1; \
     fi
 
-FROM ${RUST_IMAGE} AS windows-x86_64-toolchain
+FROM ${WINDOWS_RUST_IMAGE} AS windows-x86_64-toolchain
 RUN apt-get update \
     && apt-get install -y --no-install-recommends gcc-mingw-w64-x86-64 zip \
     && rm -rf /var/lib/apt/lists/*
@@ -103,12 +106,12 @@ WORKDIR /src
 COPY . .
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/usr/local/cargo/git \
-    --mount=type=cache,id=synergy-middle-windows-target,sharing=locked,target=/src/target \
+    --mount=type=cache,id=synergy-middle-windows-x86_64-bookworm-target,sharing=locked,target=/src/target \
     cargo build --release --locked --target x86_64-pc-windows-gnu \
     && install -D -m 755 target/x86_64-pc-windows-gnu/release/synergy-middle.exe \
         /out/synergy-middle.exe
 
-FROM ${LLVM_MINGW_RUST_IMAGE} AS windows-aarch64-toolchain
+FROM ${WINDOWS_RUST_IMAGE} AS windows-aarch64-toolchain
 ARG LLVM_MINGW_VERSION
 ARG LLVM_MINGW_SHA256
 RUN apt-get update \
