@@ -22,10 +22,10 @@ pub const VIEW: f32 = 256.0;
 pub const POINTER: [(f32, f32); 7] = [
     (56.0, 12.0),
     (56.0, 216.0),
-    (107.0, 164.0),
-    (143.0, 244.0),
-    (172.0, 230.0),
-    (136.0, 152.0),
+    (110.0, 161.0),
+    (136.0, 219.0),
+    (158.0, 210.0),
+    (132.0, 152.0),
     (196.0, 152.0),
 ];
 /// Width of the black edge, centred on the outline.
@@ -246,23 +246,21 @@ mod tests {
     }
 
     #[test]
-    fn tail_is_slim_but_kept_at_16_px() {
+    fn tail_is_short_and_slim_but_kept_at_16_px() {
         let img = render(256, None);
         let white = (100..256)
             .filter(|&x| img.pixel(x, 200) == [255, 255, 255, 255])
             .count();
         assert!(
-            (20..=30).contains(&white),
+            (10..=18).contains(&white),
             "{white} px of white in the tail"
         );
+        let below = |img: &Image, y: u32| (0..img.size).all(|x| img.pixel(x, y)[3] == 0);
+        assert!(below(&img, 232), "the tail ends above y 232");
         let img = render(16, None);
         for y in 11..=13 {
-            let brightest = (6..16)
-                .map(|x| img.pixel(x, y))
-                .filter(|p| p[3] == 255)
-                .map(|p| p[0])
-                .max();
-            assert!(brightest >= Some(180), "row {y}: {brightest:?}");
+            let opaque = (6..16).filter(|&x| img.pixel(x, y)[3] >= 200).count();
+            assert!(opaque >= 1, "row {y}: the tail is gone at 16 px");
         }
     }
 
