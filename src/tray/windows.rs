@@ -18,7 +18,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     TranslateMessage, WM_APP, WM_USER,
 };
 
-use super::{APP_NAME, QUIT_LABEL, SETTINGS_LABEL, TRACE_LABEL, TrayAction, TrayStatus, icon};
+use super::{APP_NAME, TrayAction, TrayStatus, icon};
+use crate::i18n::Key;
 
 const WM_TRAY_UPDATE: u32 = WM_APP + 1;
 const WM_TRAY_QUIT: u32 = WM_APP + 2;
@@ -67,8 +68,13 @@ fn tooltip(status: &TrayStatus) -> String {
         text.push('\n');
         text.push_str(&line);
     }
-    let units: Vec<u16> = text.encode_utf16().take(TOOLTIP_MAX).collect();
-    String::from_utf16_lossy(&units)
+    let mut units = 0;
+    text.chars()
+        .take_while(|c| {
+            units += c.len_utf16();
+            units <= TOOLTIP_MAX
+        })
+        .collect()
 }
 
 fn make_icon(status: &TrayStatus) -> Result<Icon, String> {
@@ -86,27 +92,33 @@ fn build_menu(status: &TrayStatus) -> Result<Menu, String> {
     let e = |e: tray_icon::menu::Error| e.to_string();
     menu.append(&MenuItem::new(escape_label(&status.summary()), false, None))
         .map_err(e)?;
-    if let Some(error) = &status.last_error {
-        menu.append(&MenuItem::new(
-            escape_label(&format!("Error: {error}")),
-            false,
-            None,
-        ))
-        .map_err(e)?;
+    if let Some(error) = status.error_line() {
+        menu.append(&MenuItem::new(escape_label(&error), false, None))
+            .map_err(e)?;
     }
     menu.append(&PredefinedMenuItem::separator()).map_err(e)?;
-    menu.append(&MenuItem::with_id(SETTINGS_ID, SETTINGS_LABEL, true, None))
-        .map_err(e)?;
+    menu.append(&MenuItem::with_id(
+        SETTINGS_ID,
+        escape_label(status.text(Key::MenuSettings)),
+        true,
+        None,
+    ))
+    .map_err(e)?;
     menu.append(&CheckMenuItem::with_id(
         TRACE_ID,
-        TRACE_LABEL,
+        escape_label(status.text(Key::MenuTrace)),
         true,
         status.trace.is_some(),
         None,
     ))
     .map_err(e)?;
-    menu.append(&MenuItem::with_id(QUIT_ID, QUIT_LABEL, true, None))
-        .map_err(e)?;
+    menu.append(&MenuItem::with_id(
+        QUIT_ID,
+        escape_label(status.text(Key::MenuQuit)),
+        true,
+        None,
+    ))
+    .map_err(e)?;
     Ok(menu)
 }
 
@@ -240,6 +252,7 @@ pub fn spawn(initial: TrayStatus, actions: Sender<TrayAction>) -> Result<Handle,
 mod tests {
     use super::*;
     use crate::config::Mode;
+    use crate::i18n::Lang;
     use crate::tray::State;
 
     fn status() -> TrayStatus {
@@ -251,6 +264,7 @@ mod tests {
             last_error: None,
             trace: None,
             clipboard: None,
+            lang: Lang::En,
         }
     }
 
@@ -288,9 +302,21 @@ mod tests {
             last_error: Some("x".repeat(500)),
             trace: None,
             clipboard: None,
+            lang: Lang::En,
         };
         let text = tooltip(&status);
         assert_eq!(text.encode_utf16().count(), TOOLTIP_MAX);
         assert!(text.starts_with("synergy-middle - Config error - 1000 Hz fixed\nError: x"));
+        let ko = tooltip(&TrayStatus {
+            lang: Lang::Ko,
+            ..status.clone()
+        });
+        assert!(ko.starts_with("synergy-middle - 설정 오류 - 1000 Hz fixed\n오류: x"));
+        let wide = tooltip(&TrayStatus {
+            last_error: Some("\u{20000}".repeat(100)),
+            ..status
+        });
+        assert!(wide.encode_utf16().count() <= TOOLTIP_MAX);
+        assert!(!wide.contains('\u{fffd}'), "a character cut in half");
     }
 }

@@ -6,10 +6,8 @@ use std::sync::mpsc::Sender;
 use ksni::blocking::TrayMethods;
 use ksni::menu::{CheckmarkItem, MenuItem, StandardItem};
 
-use super::{
-    APP_NAME, QUIT_LABEL, RECONNECT_CLIPBOARD_LABEL, SETTINGS_LABEL, State, TRACE_LABEL,
-    TrayAction, TrayStatus, icon,
-};
+use super::{APP_NAME, State, TrayAction, TrayStatus, icon};
+use crate::i18n::Key;
 
 const ICON_SIZES: [u32; 3] = [22, 32, 48];
 
@@ -23,10 +21,18 @@ fn escape_label(s: &str) -> String {
     s.replace('_', "__")
 }
 
-fn escape_markup(s: &str) -> String {
-    s.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
+/// The tooltip text below the title. Hosts read it differently: xfce4-panel
+/// parses it as Pango markup, which has no `<br/>` (one makes the whole
+/// tooltip fail and show empty) and breaks lines at "\n"; Plasma shows it
+/// as plain text, where "\n" breaks lines too, unless it looks like rich
+/// text. So lines are joined with "\n" and only '&' and '<', which Pango
+/// cannot take bare, are escaped; '>' stays as it is for Plasma.
+fn description(lines: &[String]) -> String {
+    lines
+        .iter()
+        .map(|l| l.replace('&', "&amp;").replace('<', "&lt;"))
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 impl ksni::Tray for Item {
@@ -68,13 +74,7 @@ impl ksni::Tray for Item {
     fn tool_tip(&self) -> ksni::ToolTip {
         ksni::ToolTip {
             title: self.status.tooltip(),
-            description: self
-                .status
-                .details()
-                .iter()
-                .map(|l| escape_markup(l))
-                .collect::<Vec<_>>()
-                .join("<br/>"),
+            description: description(&self.status.details()),
             ..Default::default()
         }
     }
@@ -92,30 +92,15 @@ impl ksni::Tray for Item {
             }
             .into(),
         ];
-        if let Some(clip) = &self.status.clipboard {
+        let lines = [
+            self.status.clipboard_line(),
+            self.status.trace_line(),
+            self.status.error_line(),
+        ];
+        for line in lines.into_iter().flatten() {
             items.push(
                 StandardItem {
-                    label: escape_label(&clip.line()),
-                    enabled: false,
-                    ..Default::default()
-                }
-                .into(),
-            );
-        }
-        if let Some(trace) = &self.status.trace {
-            items.push(
-                StandardItem {
-                    label: escape_label(&format!("Trace: {trace}")),
-                    enabled: false,
-                    ..Default::default()
-                }
-                .into(),
-            );
-        }
-        if let Some(error) = &self.status.last_error {
-            items.push(
-                StandardItem {
-                    label: escape_label(&format!("Error: {error}")),
+                    label: escape_label(&line),
                     enabled: false,
                     ..Default::default()
                 }
@@ -131,7 +116,7 @@ impl ksni::Tray for Item {
         {
             items.push(
                 StandardItem {
-                    label: RECONNECT_CLIPBOARD_LABEL.into(),
+                    label: escape_label(self.status.text(Key::MenuReconnectClipboard)),
                     activate: Box::new(|this: &mut Self| {
                         let _ = this.actions.send(TrayAction::ReconnectClipboard);
                     }),
@@ -142,7 +127,7 @@ impl ksni::Tray for Item {
         }
         items.push(
             StandardItem {
-                label: SETTINGS_LABEL.into(),
+                label: escape_label(self.status.text(Key::MenuSettings)),
                 activate: Box::new(|this: &mut Self| {
                     let _ = this.actions.send(TrayAction::OpenSettings);
                 }),
@@ -152,7 +137,7 @@ impl ksni::Tray for Item {
         );
         items.push(
             CheckmarkItem {
-                label: TRACE_LABEL.into(),
+                label: escape_label(self.status.text(Key::MenuTrace)),
                 checked: self.status.trace.is_some(),
                 activate: Box::new(|this: &mut Self| {
                     let _ = this.actions.send(TrayAction::ToggleTrace);
@@ -163,7 +148,7 @@ impl ksni::Tray for Item {
         );
         items.push(
             StandardItem {
-                label: QUIT_LABEL.into(),
+                label: escape_label(self.status.text(Key::MenuQuit)),
                 activate: Box::new(|this: &mut Self| {
                     let _ = this.actions.send(TrayAction::Quit);
                 }),
@@ -203,8 +188,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn markup_is_escaped() {
-        assert_eq!(escape_markup("a<b> & c"), "a&lt;b&gt; &amp; c");
+    fn description_is_lines_pango_and_plasma_both_read() {
+        let lines = [
+            "Signal: fake-client[88] -> Xvfb[11] via X11, 1 socket".to_string(),
+            "Clipboard: off".to_string(),
+            "Error: a<b> & c".to_string(),
+            "클립보드: 멈춤: 接続 剪貼簿".to_string(),
+        ];
+        assert_eq!(
+            description(&lines),
+            "Signal: fake-client[88] -> Xvfb[11] via X11, 1 socket\nClipboard: off\n\
+             Error: a&lt;b> &amp; c\n클립보드: 멈춤: 接続 剪貼簿"
+        );
+        assert_eq!(description(&[]), "");
         assert_eq!(escape_label("min_polling_rate"), "min__polling__rate");
     }
 }

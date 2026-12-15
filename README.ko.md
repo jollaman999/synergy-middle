@@ -180,6 +180,7 @@ min_polling_rate: 250          # 자동 조절 범위 (adaptive 에서만)
 max_polling_rate: 8000
 smoothing: true                # true | false, 몰려 올 때 이동을 고르게 펴기
 clipboard: true                # true | false, 클립보드 공유 (Linux 만)
+language: auto                 # auto | en | ko | ja | zh-CN | zh-TW | de | fr | es
 ```
 
 레이트는 Hz 단위이고 125, 250, 500, 1000, 2000, 4000, 8000 중 하나여야 합니다.
@@ -196,6 +197,9 @@ clipboard: true                # true | false, 클립보드 공유 (Linux 만)
 `clipboard: true`(Linux 기본)는 클립보드를 공유합니다. 아래 클립보드 절을
 보세요. Windows 에서는 Synergy 클라이언트가 클립보드를 직접 공유하므로 이 키는
 `false` 만 받고 기본값도 `false` 입니다.
+
+`language: auto`(기본)는 트레이와 설정 창을 시스템 언어로 보여 줍니다. 아래 언어
+절을 보세요.
 
 `upstream` 말고는 모두 생략할 수 있습니다. 바꾼 설정은 파일을 저장하면 바로
 반영됩니다. 모르는 키나 허용 목록 밖의 값이 있으면 그 이름을 알려주고 시작하지
@@ -215,6 +219,7 @@ clipboard: true                # true | false, 클립보드 공유 (Linux 만)
 --smoothing true|false     몰려 올 때 이동을 고르게 펴기, 최대 두 박자 늦어짐 (기본 true)
 --clipboard true|false     데스크톱 포털로 클립보드 공유 (기본 true, Windows 는 false 만)
 --trace FILE               시각 기록을 FILE 에 남김 (아래 측정 기록 참고)
+--language LANG            트레이와 설정 창의 언어 (기본 auto)
 --version                  버전 출력
 ```
 
@@ -249,12 +254,37 @@ Synergy 클라이언트도 마찬가지라 서버와 이 PC 사이의 복사·�
 처럼 상태가 나옵니다. `clipboard: false` 이거나 데스크톱 클립보드가 준비되지
 않은 동안에는 지금처럼 모든 바이트를 그대로 넘깁니다.
 
+## 언어
+
+트레이 메뉴와 툴팁, 설정 창은 시스템 언어로 나옵니다. Linux 에서는 `LC_ALL`,
+`LC_MESSAGES`, `LANG` 순으로 보고 `C`·`POSIX` 가 아닌 값이 처음 잡힌 것을, Windows
+에서는 표시 언어를 따릅니다. 영어, 한국어, 일본어, 중국어 간체·번체, 독일어,
+프랑스어, 스페인어를 지원하고 그 밖의 언어는 영어로 나옵니다. 중국어는 대만·홍콩·마카오면
+번체, 나머지는 간체입니다.
+
+설정 창 맨 위 일반 묶음의 `language` 목록, 설정 파일의 `language: ko`,
+`--language ko` 중 하나로 시스템과 상관없이 언어를 고를 수 있습니다. `auto`(기본, 목록의 "시스템 언어")는
+시스템을 따릅니다. 값은 `auto`, `en`, `ko`, `ja`, `zh-CN`, `zh-TW`, `de`, `fr`,
+`es` 이고 그 밖의 값은 이 목록을 알려 주는 에러입니다. 창에서 고른 언어는 다른 편집이
+없으면 바로 저장되고(있으면 저장 버튼으로), 창과 트레이가 바로 바뀝니다. 로그와 설정
+파일, 그 키 이름과 설정 파일에서 나오는 오류 문장은 영어 그대로입니다.
+
+한국어·일본어·중국어는 설정 창이 글꼴을 따로 들고 있지 않아 시스템에 깔린 글꼴을
+씁니다. fontconfig 가 그 언어에 고르는 글꼴, 없으면 배포판이 두는 자리의 Noto Sans
+CJK, 나눔고딕, IPA 고딕, WenQuanYi, AR PL UMing, Droid Sans Fallback 을 찾고,
+Windows 에서는 맑은 고딕, Yu Gothic, Microsoft YaHei, Microsoft JhengHei 를 씁니다.
+하나도 없으면 설정 창은 영어로 나오고 로그에 그렇게 남습니다. Debian·Ubuntu 에서는
+`sudo apt install fonts-noto-cjk` 로 깔 수 있습니다. 트레이는 데스크톱이 그리므로
+따로 글꼴이 필요 없습니다.
+
 ## 로그
 
 설정 창 아래쪽에 Synergy 창처럼 로그의 마지막 500줄이 나옵니다. 맨 아래에 있으면
 새 줄을 따라 내려가고, 글을 골라 복사하거나 Copy 단추로 통째로 복사할 수 있습니다.
 로그 파일의 줄마다 `[2026-12-15T21:40:02.123] ` 처럼 쓴 때의 현지 시각이 앞에 붙고,
-stderr 와 저널에는 시각 없이 나갑니다.
+stderr 와 저널에는 시각 없이 나갑니다. 창에는 파일 경로가 나오지 않습니다. 중계기가
+시작할 때 설정 파일과 로그 파일 위치를 로그에 남기고(`settings from ...`,
+`log file: ...`), 설정 창은 편집하는 설정 파일을 남깁니다(`settings window: ...`).
 
 Linux 에서는 `$XDG_STATE_HOME/synergy-middle/synergy-middle.log` (`XDG_STATE_HOME` 이
 없으면 `~/.local/state/...`) 에 남고, 1MB 를 넘으면 `synergy-middle.log.1` 로

@@ -5,6 +5,7 @@ use std::process::ExitCode;
 
 use synergy_middle::app::{self, Options};
 use synergy_middle::config::{self, RawConfig};
+use synergy_middle::i18n;
 use synergy_middle::settings_ui;
 
 const USAGE: &str = "\
@@ -30,6 +31,9 @@ Rates are in Hz: 125, 250, 500, 1000, 2000, 4000 or 8000.
                              (default true; Windows has false only)
   --trace FILE               record cursor timing to FILE (no positions or
                              key data); the tray can also start and stop it
+  --language LANG            language of the tray and the settings window:
+                             auto (the system language), en, ko, ja, zh-CN,
+                             zh-TW, de, fr or es (default auto)
   --no-tray                  run without a tray icon
   --settings                 open the settings window
   --version                  print the version
@@ -85,6 +89,9 @@ fn parse_args(argv: impl IntoIterator<Item = String>) -> Result<Args, Exit> {
                     Some(config::parse_smoothing(&flag, &value()?).map_err(Exit::Usage)?)
             }
             "--trace" => out.trace = Some(PathBuf::from(value()?)),
+            "--language" => {
+                out.cli.language = Some(i18n::parse_choice(&flag, &value()?).map_err(Exit::Usage)?)
+            }
             "--no-tray" => out.no_tray = true,
             "--settings" => out.settings = true,
             "-V" | "--version" => return Err(Exit::Version),
@@ -133,6 +140,7 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use synergy_middle::i18n::Choice;
 
     fn parse(args: &[&str]) -> Result<Args, Exit> {
         parse_args(args.iter().map(|s| s.to_string()))
@@ -162,6 +170,8 @@ mod tests {
             "--no-tray",
             "--trace",
             "t.tsv",
+            "--language",
+            "zh-TW",
         ])
         .unwrap();
         assert_eq!(
@@ -176,6 +186,7 @@ mod tests {
                     max_polling_rate: Some(2000),
                     smoothing: Some(false),
                     clipboard: Some(false),
+                    language: Some(Choice::Lang(i18n::Lang::ZhTw)),
                 },
                 config: Some(PathBuf::from("c.yaml")),
                 settings: false,
@@ -196,6 +207,7 @@ mod tests {
             &["--trace", "a", "--trace", "b"],
             &["--smoothing", "true", "--smoothing", "true"],
             &["--clipboard", "false", "--clipboard", "false"],
+            &["--language", "ko", "--language", "ja"],
         ] {
             match parse(args) {
                 Err(Exit::Usage(e)) => assert!(e.contains("more than once"), "{e}"),
@@ -237,6 +249,18 @@ mod tests {
             parse(&["--clipboard", "true"]).unwrap().cli.clipboard,
             Some(true)
         );
+        match parse(&["--language", "kr"]) {
+            Err(Exit::Usage(e)) => assert_eq!(
+                e,
+                "--language must be one of auto, en, ko, ja, zh-CN, zh-TW, de, fr, es, got kr"
+            ),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(
+            parse(&["--language", "auto"]).unwrap().cli.language,
+            Some(Choice::Auto)
+        );
+        assert!(matches!(parse(&["--language"]), Err(Exit::Usage(_))));
         assert_eq!(parse(&["--help"]), Err(Exit::Help));
         assert_eq!(parse(&["-V"]), Err(Exit::Version));
     }

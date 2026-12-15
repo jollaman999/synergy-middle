@@ -198,6 +198,7 @@ min_polling_rate: 250          # range for adaptive mode (adaptive only)
 max_polling_rate: 8000
 smoothing: true                # true | false, spread moves evenly when they come bunched
 clipboard: true                # true | false, share the clipboard (Linux only)
+language: auto                 # auto | en | ko | ja | zh-CN | zh-TW | de | fr | es
 ```
 
 Rates are in Hz and must be one of 125, 250, 500, 1000, 2000, 4000, 8000.
@@ -218,6 +219,9 @@ two ticks (2 ms at 1000 Hz); while they come evenly there is no delay.
 below. On Windows the Synergy client shares the clipboard itself, so there
 the key may only be `false` and is `false` by default.
 
+`language: auto` (the default) shows the tray and the settings window in the
+system language; see Language below.
+
 Every key except `upstream` is optional. Changes are applied as soon as the
 file is saved. An unknown key or a value outside the allowed lists stops the
 start with a message naming it; while running, the previous settings stay in
@@ -237,6 +241,7 @@ Command line options override the file:
 --smoothing true|false     spread bunched up moves evenly, up to two ticks later (default true)
 --clipboard true|false     share the clipboard through the desktop portal (default true; Windows: false only)
 --trace FILE               record a timing trace to FILE (see Trace below)
+--language LANG            language of the tray and the settings window (default auto)
 --version                  print the version
 ```
 
@@ -274,13 +279,43 @@ and tooltip show the state: `Clipboard: ready`, `waiting for permission`,
 `off`, or `stopped: ...` with the reason. With `clipboard: false`, or while
 the desktop clipboard is not ready, every byte passes unchanged as before.
 
+## Language
+
+The tray menu, its tooltip and the settings window come up in the system
+language: on Linux the first of `LC_ALL`, `LC_MESSAGES` and `LANG` that is set
+to something other than `C` or `POSIX`, on Windows the display language.
+English, Korean, Japanese, Simplified and Traditional Chinese, German, French
+and Spanish are available; any other language gets English. Chinese for
+Taiwan, Hong Kong and Macau gets Traditional Chinese, the rest Simplified.
+
+The `language` list under General at the top of the settings window,
+`language: ko` in the config file, or `--language ko` picks a language
+whatever the system runs in; `auto` (the default, "System" in the list) follows the system. The values
+are `auto`, `en`, `ko`, `ja`, `zh-CN`, `zh-TW`, `de`, `fr` and `es`; anything
+else is an error that lists them. A language picked in the window is saved at
+once when nothing else is edited (else with Save), and the window and the tray
+change at once. The log, the config file, its keys and the errors from it stay
+in English.
+
+Korean, Japanese and Chinese need a font the settings window does not bring
+along. It uses one installed on the system: the one fontconfig picks for the
+language, or else Noto Sans CJK, Nanum Gothic, IPA Gothic, WenQuanYi, AR PL
+UMing or Droid Sans Fallback where distributions put them; on Windows Malgun
+Gothic, Yu Gothic, Microsoft YaHei or Microsoft JhengHei. Without one the
+window is shown in English and the log says so; on Debian and Ubuntu
+`sudo apt install fonts-noto-cjk` adds one. The tray needs no font of its own,
+the desktop draws it.
+
 ## Logs
 
 The settings window shows the last 500 lines of the log below the settings,
 as the Synergy window does. It follows new lines while scrolled to the bottom;
 select text or use Copy to copy it. Each line in the log file starts with the
 local time it was written, as `[2026-12-15T21:40:02.123] `; stderr and the
-journal get the lines without it.
+journal get the lines without it. The window shows no file paths: the relay
+logs where its config file and its log file are when it starts
+(`settings from ...`, `log file: ...`), and the settings window logs the
+config file it edits (`settings window: ...`).
 
 On Linux the log is written to `$XDG_STATE_HOME/synergy-middle/synergy-middle.log`
 (`~/.local/state/...` when `XDG_STATE_HOME` is not set); past 1 MB it moves to

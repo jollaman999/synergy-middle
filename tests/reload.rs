@@ -115,11 +115,17 @@ impl Drop for Relay {
 impl Relay {
     /// Starts the binary on `config.yaml` in a directory of its own.
     fn start(name: &str, config: &str, args: &[&str]) -> Relay {
+        Relay::start_env(name, config, args, &[])
+    }
+
+    /// `start` with environment variables set, or removed where `None`.
+    fn start_env(name: &str, config: &str, args: &[&str], env: &[(&str, Option<&str>)]) -> Relay {
         let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("reload-{name}"));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("config.yaml");
         std::fs::write(&path, config).unwrap();
-        let mut child = Command::new(env!("CARGO_BIN_EXE_synergy-middle"))
+        let mut command = Command::new(env!("CARGO_BIN_EXE_synergy-middle"));
+        command
             .arg("--no-tray")
             .arg("--config")
             .arg(&path)
@@ -127,10 +133,14 @@ impl Relay {
             .args(args)
             .env("XDG_CONFIG_HOME", &dir)
             .env("XDG_STATE_HOME", dir.join("state"))
-            .env("LOCALAPPDATA", dir.join("state"))
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
+            .env("LOCALAPPDATA", dir.join("state"));
+        for (var, value) in env {
+            match value {
+                Some(v) => command.env(var, v),
+                None => command.env_remove(var),
+            };
+        }
+        let mut child = command.stderr(Stdio::piped()).spawn().unwrap();
         let lines = Arc::new(Mutex::new(Vec::new()));
         let out = Arc::clone(&lines);
         let stderr = child.stderr.take().unwrap();
@@ -415,4 +425,72 @@ fn a_taken_listen_port_is_tried_again_until_it_is_free() {
     c.wait_for_moves();
     let refused = TcpStream::connect(("127.0.0.1", port)).map(|_| ());
     assert_eq!(refused.unwrap_err().kind(), ErrorKind::ConnectionRefused);
+}
+
+/// A locale that says German, whatever the machine runs in.
+#[cfg(not(windows))]
+const GERMAN: &[(&str, Option<&str>)] = &[
+    ("LC_ALL", None),
+    ("LC_MESSAGES", None),
+    ("LANG", Some("de_DE.UTF-8")),
+];
+
+#[cfg(not(windows))]
+#[test]
+fn language_follows_the_system_then_the_file() {
+    let srv = server();
+    let port = free_port();
+    let base = fixed(srv.addr, port, 500);
+    let relay = Relay::start_env("language", &base, &[], GERMAN);
+    let (line, _) = relay.wait_line("tray language", SECOND);
+    assert_eq!(line, "tray language: de (the system language)");
+
+    relay.write(&format!("{base}language: ko\n"));
+    let (line, _) = relay.wait_line("settings applied", SECOND * 2);
+    assert_eq!(line, "settings applied: language auto -> ko");
+    let (line, _) = relay.wait_line("tray language", SECOND);
+    assert_eq!(line, "tray language: ko (set)");
+
+    relay.write(&format!("{base}language: kr\n"));
+    let (line, _) = relay.wait_line("config error", SECOND * 2);
+    assert!(
+        line.contains("language must be one of auto, en, ko, ja, zh-CN, zh-TW, de, fr, es, got kr"),
+        "{line}"
+    );
+
+    relay.write(&base);
+    let (line, _) = relay.wait_line("settings applied", SECOND * 2);
+    assert_eq!(line, "settings applied: language ko -> auto");
+    let (line, _) = relay.wait_line("tray language", SECOND);
+    assert_eq!(line, "tray language: de (the system language)");
+}
+
+#[test]
+fn language_from_the_command_line_wins_over_the_file() {
+    let srv = server();
+    let port = free_port();
+    let base = fixed(srv.addr, port, 500);
+    let relay = Relay::start("language-cli", &base, &["--language", "ja"]);
+    let (line, _) = relay.wait_line("tray language", SECOND);
+    assert_eq!(line, "tray language: ja (set)");
+
+    relay.write(&format!("{base}language: fr\n"));
+    let (line, _) = relay.wait_line("ignored", SECOND * 2);
+    assert_eq!(
+        line,
+        "config: language changed in the file but is ignored: set on the command line"
+    );
+    assert!(!relay.has_line("settings applied"));
+    assert!(!relay.has_line("tray language"));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn the_log_file_path_is_logged_at_start() {
+    let srv = server();
+    let port = free_port();
+    let relay = Relay::start("log-path", &fixed(srv.addr, port, 500), &[]);
+    let (line, _) = relay.wait_line("log file: ", SECOND);
+    let want = relay.dir.join("state/synergy-middle/synergy-middle.log");
+    assert_eq!(line, format!("log file: {}", want.display()));
 }

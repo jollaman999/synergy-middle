@@ -10,6 +10,7 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use synergy_middle::config::Mode;
+use synergy_middle::i18n::Lang;
 use synergy_middle::tray::{State, TrayAction, TrayStatus, xembed};
 use x11rb::connection::Connection;
 use x11rb::properties::WmSizeHints;
@@ -80,6 +81,7 @@ fn status(state: State) -> TrayStatus {
         last_error: None,
         trace: None,
         clipboard: None,
+        lang: Lang::En,
     }
 }
 
@@ -289,6 +291,65 @@ fn docks_draws_updates_and_reports_clicks() {
         assert!(Instant::now() < deadline, "icon window not destroyed");
         std::thread::sleep(Duration::from_millis(20));
     }
+}
+
+/// The icon window's `prop` and its type, once its text contains `want`.
+fn wait_name(t: &Tray, icon: Window, prop: u32, want: &str) -> (String, u32) {
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        let reply = t
+            .conn
+            .get_property(false, icon, prop, AtomEnum::ANY, 0, 1024)
+            .unwrap()
+            .reply()
+            .unwrap();
+        let text = String::from_utf8_lossy(&reply.value).into_owned();
+        if text.contains(want) || Instant::now() > deadline {
+            return (text, reply.type_);
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn the_name_follows_the_language() {
+    let Some(x) = xvfb() else { return };
+    let t = tray(&x.display, None);
+    let (tx, _rx) = mpsc::channel();
+    let handle = xembed::spawn(Some(&x.display), status(State::Connected), tx).unwrap();
+    let icon = t.dock_request();
+    t.embed(icon);
+    let net_wm_name = atom(&t.conn, "_NET_WM_NAME");
+    let utf8 = atom(&t.conn, "UTF8_STRING");
+    let wm_name: u32 = AtomEnum::WM_NAME.into();
+
+    let english = "synergy-middle - Connected - 1000 Hz adaptive";
+    assert_eq!(
+        wait_name(&t, icon, wm_name, english),
+        (english.to_string(), AtomEnum::STRING.into())
+    );
+
+    handle.update(TrayStatus {
+        lang: Lang::Ko,
+        ..status(State::Connected)
+    });
+    let korean = "synergy-middle - 연결됨 - 1000 Hz adaptive";
+    assert_eq!(
+        wait_name(&t, icon, net_wm_name, korean),
+        (korean.to_string(), utf8)
+    );
+    assert_eq!(
+        wait_name(&t, icon, wm_name, korean),
+        (korean.to_string(), utf8),
+        "WM_NAME of type STRING is Latin-1"
+    );
+
+    handle.update(TrayStatus {
+        lang: Lang::De,
+        ..status(State::WaitingForClient)
+    });
+    let german = "synergy-middle - Warte auf Client - 1000 Hz adaptive";
+    assert_eq!(wait_name(&t, icon, net_wm_name, german).0, german);
 }
 
 #[test]

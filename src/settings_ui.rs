@@ -2,6 +2,11 @@
 //!
 //! The form state and its conversion to `Settings` do not need a window, so
 //! they are kept apart from the drawing code and tested on their own.
+//!
+//! Every text is drawn in the window's own language (`SettingsApp::lang`),
+//! not through the process wide `i18n::tr`, so tests drawing several
+//! windows at once do not get in each other's way. Config keys and errors,
+//! which come from `config` and go to the log too, stay in English.
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -12,67 +17,38 @@ use std::time::{Duration, Instant};
 use eframe::egui;
 
 use crate::config::{self, Mode, RATES_HZ, RawConfig, Settings};
+use crate::i18n::{self, Choice, Key, Lang, fill};
+use crate::i18n_font;
 use crate::log_view;
 use crate::tray::icon;
 
+/// The application name eframe runs the window under. The title bar shows
+/// `Key::WindowTitle` in the window's language.
 pub const TITLE: &str = "synergy-middle settings";
 
-pub const UPSTREAM_HELP: &str =
-    "Your Synergy server (the computer the mouse is plugged into), as HOST:PORT.";
-pub const LISTEN_HELP: &str =
-    "Where the local Synergy client connects, as IP:PORT. Point the client's server address here.";
-pub const POLLING_RATE_HELP: &str = "Most cursor moves per second passed to the client. \
-     Of the moves in between only the newest is sent.";
-/// Describes adaptive mode with the numbers `adapt` actually uses.
-pub fn adaptive_help() -> String {
+/// Describes adaptive mode in `lang` with the numbers `adapt` actually uses.
+pub fn adaptive_help(lang: Lang) -> String {
     use crate::adapt::{MAX_DROP, MIN_DROP, RAISE, TICK, VERDICT_EVERY};
-    format!(
-        "Finds the Synergy client and the desktop it feeds by itself (Linux). Measures the \
-         backlog every {} ms and decides after every {} s of cursor motion: a backlog lowers the \
-         rate by {}-{}%, none raises it by {}%. Any whole Hz between min and max can be used.",
-        TICK.as_millis(),
-        VERDICT_EVERY.as_secs_f64(),
-        (MIN_DROP * 100.0).round(),
-        (MAX_DROP * 100.0).round(),
-        (RAISE * 100.0).round()
+    fill(
+        Key::AdaptiveHelp.text(lang),
+        &[
+            ("tick_ms", &TICK.as_millis()),
+            ("verdict_s", &VERDICT_EVERY.as_secs_f64()),
+            ("min_drop", &(MIN_DROP * 100.0).round()),
+            ("max_drop", &(MAX_DROP * 100.0).round()),
+            ("raise", &(RAISE * 100.0).round()),
+        ],
     )
 }
-pub const FIXED_HELP: &str = "Always uses polling_rate.";
-pub const RANGE_HELP: &str = "The range adaptive mode moves within, in whole Hz.";
-pub const SMOOTHING_LABEL: &str = "Smooth out network jitter";
-pub const SMOOTHING_HELP: &str = "Spreads moves the network delivers bunched up evenly over the \
-     ticks instead of sending only the newest. Only while moves come bunched is the cursor held \
-     back, by up to two ticks (2 ms at 1000 Hz); while they come evenly there is no delay.";
-pub const CLIPBOARD_LABEL: &str = "Share the clipboard";
-pub const CLIPBOARD_HELP: &str = "Text, HTML and images, both ways, through the desktop portal; \
-     the server's size limit applies. The desktop asks once for permission. Files are not shared.";
-pub const UPSTREAM_SUMMARY: &str = "The Synergy server, as HOST:PORT.";
-pub const LISTEN_SUMMARY: &str = "Point the Synergy client here.";
-pub const ADAPTIVE_SUMMARY: &str = "Follows the client's backlog.";
-pub const FIXED_SUMMARY: &str = "Always the same rate.";
-pub const POLLING_RATE_SUMMARY: &str = "Most cursor moves sent per second.";
-pub const MIN_SUMMARY: &str = "The lowest rate adaptive mode picks.";
-pub const MAX_SUMMARY: &str = "The highest rate adaptive mode picks.";
-pub const SMOOTHING_SUMMARY: &str = "Evens out bursts, up to two ticks late.";
-pub const CLIPBOARD_SUMMARY: &str = "Text, HTML and images, via the portal.";
-pub const CONNECTION_SECTION: &str = "Connection";
-pub const CURSOR_SECTION: &str = "Cursor";
-pub const CLIPBOARD_SECTION: &str = "Clipboard";
-pub const SAVE_LABEL: &str = "Save";
-pub const CLOSE_LABEL: &str = "Close";
-pub const SAVED: &str = "Saved - applied by the running relay within a second";
-pub const CHANGED_ON_DISK: &str = "The config file changed on disk while you were editing. \
-     Reload takes its values and drops your edits; Overwrite saves yours over it.";
-pub const RELOAD_LABEL: &str = "Reload";
-pub const OVERWRITE_LABEL: &str = "Overwrite";
 /// How often the config file is looked at for changes made elsewhere.
 pub const DISK_CHECK_EVERY: Duration = Duration::from_millis(500);
+/// Stays in English like the errors from `config` it stands beside; its
+/// first word puts it at the upstream row.
 pub const UPSTREAM_REQUIRED: &str = "upstream is required: the Synergy server as HOST:PORT";
-pub const QUIT_RELAY_LABEL: &str = "Quit synergy-middle";
 /// Set by the relay on the settings window it starts; the window then
-/// offers `QUIT_RELAY_LABEL`.
+/// offers `Key::QuitRelay`.
 pub const FROM_RELAY_ENV: &str = "SYNERGY_MIDDLE_FROM_RELAY";
-/// The settings window exits with this when `QUIT_RELAY_LABEL` was used,
+/// The settings window exits with this when `Key::QuitRelay` was used,
 /// and the relay that started it stops.
 pub const QUIT_RELAY_EXIT: u8 = 3;
 
@@ -102,6 +78,7 @@ pub struct Form {
     pub max_polling_rate: u32,
     pub smoothing: bool,
     pub clipboard: bool,
+    pub language: Choice,
 }
 
 impl Default for Form {
@@ -115,6 +92,7 @@ impl Default for Form {
             max_polling_rate: config::DEFAULT_MAX_POLLING_RATE,
             smoothing: config::DEFAULT_SMOOTHING,
             clipboard: config::DEFAULT_CLIPBOARD,
+            language: Choice::Auto,
         }
     }
 }
@@ -130,6 +108,7 @@ impl Form {
             max_polling_rate: s.max_polling_rate,
             smoothing: s.smoothing,
             clipboard: s.clipboard,
+            language: s.language,
         }
     }
 
@@ -151,6 +130,7 @@ impl Form {
             max_polling_rate: raw.max_polling_rate.unwrap_or(d.max_polling_rate),
             smoothing: raw.smoothing.unwrap_or(d.smoothing),
             clipboard: raw.clipboard.unwrap_or(d.clipboard),
+            language: raw.language.unwrap_or(d.language),
         }
     }
 
@@ -167,6 +147,7 @@ impl Form {
             max_polling_rate: adaptive.then_some(self.max_polling_rate),
             smoothing: Some(self.smoothing),
             clipboard: Some(self.clipboard),
+            language: Some(self.language),
         }
     }
 
@@ -284,16 +265,16 @@ pub struct Status {
     pub current_rate: Option<u32>,
 }
 
-fn status_ui(ui: &mut egui::Ui, status: &Status) {
+fn status_ui(ui: &mut egui::Ui, status: &Status, lang: Lang) {
     if *status == Status::default() {
         return;
     }
     ui.separator();
     if let Some(c) = &status.connection {
-        ui.label(format!("Connection: {c}"));
+        ui.label(fill(Key::Connection.text(lang), &[("state", c)]));
     }
     if let Some(hz) = status.current_rate {
-        ui.label(format!("Current polling rate: {hz} Hz"));
+        ui.label(fill(Key::CurrentRate.text(lang), &[("hz", &hz)]));
     }
 }
 
@@ -324,6 +305,17 @@ pub struct SettingsApp {
     /// Height the form left free in its view in the last frame; below 0
     /// it scrolls.
     form_spare: f32,
+    /// Height of the buttons and notices below the form in the last frame.
+    actions_height: f32,
+    /// The language `Choice::Auto` stands for.
+    system: Lang,
+    /// The language the window is drawn in: the one the form picks, or
+    /// English when no font for it was found.
+    lang: Lang,
+    /// The language the fonts were last set up for.
+    fonts_for: Option<Lang>,
+    /// Languages whose names the fonts can draw.
+    drawable: Vec<Lang>,
 }
 
 impl SettingsApp {
@@ -347,10 +339,87 @@ impl SettingsApp {
             typing: false,
             esc_taken: false,
             form_spare: 0.0,
+            actions_height: 0.0,
+            system: i18n::detect(),
+            lang: Lang::En,
+            fonts_for: None,
+            drawable: Vec::new(),
         }
     }
 
-    /// Adds `QUIT_RELAY_LABEL`, for a window started by the relay.
+    /// Takes `lang` for `Choice::Auto` instead of the system language.
+    pub fn with_system_language(mut self, lang: Lang) -> Self {
+        self.system = lang;
+        self
+    }
+
+    /// The language the window is drawn in.
+    pub fn lang(&self) -> Lang {
+        self.lang
+    }
+
+    /// The language the form picks.
+    fn wanted_lang(&self) -> Lang {
+        match self.form.language {
+            Choice::Auto => self.system,
+            Choice::Lang(l) => l,
+        }
+    }
+
+    /// Gives the window the fonts of the language the form picks, when
+    /// that changed, and draws it in that language from then on.
+    fn follow_language(&mut self, ctx: &egui::Context) {
+        let wanted = self.wanted_lang();
+        if self.fonts_for == Some(wanted) {
+            return;
+        }
+        let got = i18n_font::install_fonts(ctx, wanted);
+        self.fonts_for = Some(wanted);
+        self.lang = got.shown;
+        self.drawable = got.drawable;
+        i18n::set(self.lang);
+        ctx.send_viewport_cmd(egui::ViewportCommand::Title(
+            Key::WindowTitle.text(self.lang).to_string(),
+        ));
+        ctx.request_repaint();
+    }
+
+    /// A language picked while nothing else is edited is saved at once, so
+    /// the tray follows too. With other edits it waits for Save.
+    fn save_language_alone(&mut self) {
+        if self.form.language == self.loaded.language
+            || self.conflict.is_some()
+            || self.error.is_some()
+        {
+            return;
+        }
+        let mut rest = self.form.clone();
+        rest.language = self.loaded.language;
+        if same_values(&rest, &self.loaded) {
+            self.save();
+        }
+    }
+
+    /// What the language list shows for `choice`: a language's own name, or
+    /// its code where no font draws the name.
+    fn choice_label(&self, choice: Choice) -> String {
+        let name = |l: Lang| {
+            if self.drawable.contains(&l) {
+                l.native_name()
+            } else {
+                l.code()
+            }
+        };
+        match choice {
+            Choice::Auto => fill(
+                Key::LanguageSystem.text(self.lang),
+                &[("name", &name(self.system))],
+            ),
+            Choice::Lang(l) => name(l).to_string(),
+        }
+    }
+
+    /// Adds `Key::QuitRelay`, for a window started by the relay.
     pub fn with_quit_button(mut self) -> Self {
         self.quit_button = true;
         self
@@ -511,6 +580,8 @@ impl SettingsApp {
 
     /// The buttons and what saving did, kept in view below the form.
     pub fn draw_actions(&mut self, ui: &mut egui::Ui) {
+        let lang = self.lang;
+        let t = |k: Key| k.text(lang);
         ui.add_space(8.0);
         if self.conflict.is_some() {
             let warn = ui.visuals().warn_fg_color;
@@ -520,12 +591,12 @@ impl SettingsApp {
                 .inner_margin(egui::Margin::same(8))
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
-                    ui.colored_label(warn, CHANGED_ON_DISK);
+                    ui.colored_label(warn, t(Key::ChangedOnDisk));
                     ui.horizontal(|ui| {
-                        if ui.button(RELOAD_LABEL).clicked() {
+                        if ui.button(t(Key::Reload)).clicked() {
                             self.reload();
                         }
-                        if ui.button(OVERWRITE_LABEL).clicked() {
+                        if ui.button(t(Key::Overwrite)).clicked() {
                             self.overwrite();
                         }
                     });
@@ -538,7 +609,7 @@ impl SettingsApp {
         }
         ui.horizontal(|ui| {
             let can_save = self.can_save();
-            let mut save = egui::Button::new(SAVE_LABEL);
+            let mut save = egui::Button::new(t(Key::Save));
             if can_save {
                 save = save.fill(ui.visuals().selection.bg_fill);
             }
@@ -549,15 +620,15 @@ impl SettingsApp {
             {
                 self.save();
             }
-            if ui.button(CLOSE_LABEL).on_hover_text("Esc").clicked() {
+            if ui.button(t(Key::Close)).on_hover_text("Esc").clicked() {
                 ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
             }
             if self.is_saved() {
-                ui.colored_label(ok_color(ui.visuals()), SAVED);
+                ui.colored_label(ok_color(ui.visuals()), t(Key::Saved));
             }
             if self.quit_button {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.button(QUIT_RELAY_LABEL).clicked() {
+                    if ui.button(t(Key::QuitRelay)).clicked() {
                         self.quit_relay();
                         ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
                     }
@@ -569,11 +640,12 @@ impl SettingsApp {
 
     /// The config file, the settings in their sections and the relay status.
     pub fn draw_form(&mut self, ui: &mut egui::Ui) {
-        let path = self.path.display().to_string();
-        ui.horizontal(|ui| {
-            ui.label(egui::RichText::new("Config file").small().weak());
-            log_view::elided_label(ui, &path, egui::TextStyle::Small);
-        });
+        let lang = self.lang;
+        let t = |k: Key| k.text(lang);
+        let labels: Vec<(Choice, String)> = std::iter::once(Choice::Auto)
+            .chain(Lang::ALL.into_iter().map(Choice::Lang))
+            .map(|c| (c, self.choice_label(c)))
+            .collect();
 
         let error = self.error.clone();
         let at = error
@@ -584,14 +656,21 @@ impl SettingsApp {
         let form = &mut self.form;
         let mut typing = false;
 
-        section(ui, CONNECTION_SECTION, |ui, w| {
+        section(ui, t(Key::SectionGeneral), |ui, w| {
+            let (help, summary) = (t(Key::LanguageHelp), t(Key::LanguageSummary));
+            row(ui, w, "language", help, summary, None, |ui| {
+                language_combo(ui, &labels, &mut form.language).on_hover_text(help);
+            });
+        });
+
+        section(ui, t(Key::SectionConnection), |ui, w| {
             let e = error_of(Field::Upstream);
             row(
                 ui,
                 w,
                 "upstream",
-                UPSTREAM_HELP,
-                UPSTREAM_SUMMARY,
+                t(Key::UpstreamHelp),
+                t(Key::UpstreamSummary),
                 e,
                 |ui| {
                     let edit = egui::TextEdit::singleline(&mut form.upstream)
@@ -601,7 +680,8 @@ impl SettingsApp {
                 },
             );
             let e = error_of(Field::Listen);
-            row(ui, w, "listen", LISTEN_HELP, LISTEN_SUMMARY, e, |ui| {
+            let (help, summary) = (t(Key::ListenHelp), t(Key::ListenSummary));
+            row(ui, w, "listen", help, summary, e, |ui| {
                 let edit = egui::TextEdit::singleline(&mut form.listen)
                     .hint_text("IP:PORT")
                     .desired_width(INPUT_WIDTH);
@@ -609,10 +689,10 @@ impl SettingsApp {
             });
         });
 
-        section(ui, CURSOR_SECTION, |ui, w| {
+        section(ui, t(Key::SectionCursor), |ui, w| {
             let (summary, help) = match form.mode {
-                Mode::Adaptive => (ADAPTIVE_SUMMARY, adaptive_help()),
-                Mode::Fixed => (FIXED_SUMMARY, FIXED_HELP.to_string()),
+                Mode::Adaptive => (t(Key::AdaptiveSummary), adaptive_help(lang)),
+                Mode::Fixed => (t(Key::FixedSummary), t(Key::FixedHelp).to_string()),
             };
             let e = error_of(Field::Mode);
             row(ui, w, "mode", &help, summary, e, |ui| {
@@ -625,7 +705,7 @@ impl SettingsApp {
                         }
                     });
             });
-            let (help, summary) = (POLLING_RATE_HELP, POLLING_RATE_SUMMARY);
+            let (help, summary) = (t(Key::PollingRateHelp), t(Key::PollingRateSummary));
             let e = error_of(Field::PollingRate);
             row(ui, w, "polling_rate", help, summary, e, |ui| {
                 rate_combo(ui, "polling_rate", &mut form.polling_rate);
@@ -635,8 +715,8 @@ impl SettingsApp {
                     ui,
                     w,
                     "min_polling_rate",
-                    RANGE_HELP,
-                    MIN_SUMMARY,
+                    t(Key::RangeHelp),
+                    t(Key::MinSummary),
                     None,
                     |ui| {
                         rate_combo(ui, "min_polling_rate", &mut form.min_polling_rate);
@@ -647,35 +727,35 @@ impl SettingsApp {
                     ui,
                     w,
                     "max_polling_rate",
-                    RANGE_HELP,
-                    MAX_SUMMARY,
+                    t(Key::RangeHelp),
+                    t(Key::MaxSummary),
                     e,
                     |ui| {
                         rate_combo(ui, "max_polling_rate", &mut form.max_polling_rate);
                     },
                 );
             }
-            let (help, summary) = (SMOOTHING_HELP, SMOOTHING_SUMMARY);
+            let (help, summary) = (t(Key::SmoothingHelp), t(Key::SmoothingSummary));
             let e = error_of(Field::Smoothing);
             row(ui, w, "smoothing", help, summary, e, |ui| {
-                ui.checkbox(&mut form.smoothing, SMOOTHING_LABEL)
+                ui.checkbox(&mut form.smoothing, t(Key::SmoothingLabel))
                     .on_hover_text(help);
             });
         });
 
         if cfg!(target_os = "linux") {
-            section(ui, CLIPBOARD_SECTION, |ui, w| {
-                let (help, summary) = (CLIPBOARD_HELP, CLIPBOARD_SUMMARY);
+            section(ui, t(Key::SectionClipboard), |ui, w| {
+                let (help, summary) = (t(Key::ClipboardHelp), t(Key::ClipboardSummary));
                 let e = error_of(Field::Clipboard);
                 row(ui, w, "clipboard", help, summary, e, |ui| {
-                    ui.checkbox(&mut form.clipboard, CLIPBOARD_LABEL)
+                    ui.checkbox(&mut form.clipboard, t(Key::ClipboardLabel))
                         .on_hover_text(help);
                 });
             });
         }
 
         self.typing = typing;
-        status_ui(ui, &self.status);
+        status_ui(ui, &self.status, lang);
     }
 }
 
@@ -731,6 +811,28 @@ fn row(
     ui.end_row();
 }
 
+/// The list of languages: `labels` holds what each choice shows.
+fn language_combo(
+    ui: &mut egui::Ui,
+    labels: &[(Choice, String)],
+    value: &mut Choice,
+) -> egui::Response {
+    let shown = labels
+        .iter()
+        .find(|(c, _)| c == value)
+        .map(|(_, l)| l.clone())
+        .unwrap_or_default();
+    egui::ComboBox::from_id_salt("language")
+        .width(INPUT_WIDTH)
+        .selected_text(shown)
+        .show_ui(ui, |ui| {
+            for (c, label) in labels {
+                ui.selectable_value(value, *c, label);
+            }
+        })
+        .response
+}
+
 fn rate_combo(ui: &mut egui::Ui, id: &str, value: &mut u32) {
     egui::ComboBox::from_id_salt(id)
         .width(INPUT_WIDTH)
@@ -763,26 +865,40 @@ fn style(ctx: &egui::Context) {
     });
 }
 
-/// Lays out the whole window in `ui`: the relay log along the bottom, the
-/// buttons above it, both always in view, and the form on top, scrolling
-/// only if it does not fit.
+/// Lowest height the form's view keeps, however small the window gets.
+const MIN_FORM_VIEW: f32 = 80.0;
+
+/// Lays out the whole window in `ui`: the form on top, as tall as it is,
+/// the buttons right below it, and the relay log in all the height left.
+/// When the window is too small for the form, only the form scrolls and
+/// the log keeps `log_view::MIN_HEIGHT`.
 pub fn layout(app: &mut SettingsApp, ui: &mut egui::Ui) {
     if !app.styled {
         style(ui.ctx());
         app.styled = true;
         ui.ctx().request_repaint();
     }
+    app.save_language_alone();
+    app.follow_language(ui.ctx());
     app.keys(ui.ctx());
-    egui::Panel::bottom("log")
-        .resizable(true)
-        .min_size(log_view::MIN_HEIGHT)
-        .default_size(LOG_HEIGHT)
-        .show(ui, log_view::show);
-    egui::Panel::bottom("actions").show(ui, |ui| app.draw_actions(ui));
+    let lang = app.lang;
     egui::CentralPanel::default().show(ui, |ui| {
-        let room = ui.available_height();
-        let out = egui::ScrollArea::vertical().show(ui, |ui| app.draw_form(ui));
-        app.form_spare = room - out.content_size.y;
+        let room = ui.available_height() - app.actions_height - log_view::MIN_HEIGHT;
+        let view = room.max(MIN_FORM_VIEW);
+        let out = egui::ScrollArea::vertical()
+            .max_height(view)
+            .auto_shrink([false, true])
+            .show(ui, |ui| app.draw_form(ui));
+        app.form_spare = view - out.content_size.y;
+        let top = ui.cursor().top();
+        app.draw_actions(ui);
+        ui.separator();
+        let height = ui.cursor().top() - top;
+        if height != app.actions_height {
+            app.actions_height = height;
+            ui.ctx().request_repaint();
+        }
+        log_view::show(ui, lang);
     });
     app.esc_taken = app.typing || egui::Popup::is_any_open(ui.ctx());
 }
@@ -882,11 +998,12 @@ pub fn theme_of_color_scheme(n: u32) -> Option<egui::Theme> {
     }
 }
 
-/// Height the log panel starts with; the user may drag it.
+/// Height the window starts with for the log, below the longest form.
 pub const LOG_HEIGHT: f32 = 240.0;
 
 /// The window's inner size: room for the adaptive form, the longest one,
-/// without scrolling, and for the log below it.
+/// without scrolling, and for the log below it. A shorter form leaves the
+/// log more.
 pub const WINDOW_SIZE: [f32; 2] = [720.0, 560.0 + LOG_HEIGHT];
 
 const WINDOW_ICON_SIZE: u32 = 64;
@@ -921,6 +1038,7 @@ pub fn exit_status(quit_relay: bool) -> u8 {
 /// With `quit_button` the window also offers to stop the relay that
 /// started it, and exits with `QUIT_RELAY_EXIT` when that is used.
 pub fn run(config_path: &Path, quit_button: bool) -> ExitCode {
+    eprintln!("settings window: {}", config_path.display());
     // GNOME draws no frame around Wayland windows and this window draws none
     // itself, so there it would open without a title bar. Open it through
     // Xwayland instead, where GNOME frames it like any other window. Only
@@ -975,6 +1093,12 @@ fn prefer_x11(desktop: Option<&str>, x11: bool) -> bool {
 mod tests {
     use super::*;
 
+    /// A window whose system language is English, whatever this machine
+    /// runs in.
+    fn new_app(path: &Path) -> SettingsApp {
+        SettingsApp::new(path).with_system_language(Lang::En)
+    }
+
     fn form(mode: Mode, rate: u32, min: u32, max: u32) -> Form {
         Form {
             upstream: "192.0.2.10:24800".into(),
@@ -985,6 +1109,7 @@ mod tests {
             max_polling_rate: max,
             smoothing: true,
             clipboard: config::DEFAULT_CLIPBOARD,
+            language: Choice::Auto,
         }
     }
 
@@ -1253,7 +1378,7 @@ mod tests {
 
     #[test]
     fn quit_relay_gives_its_own_exit_status() {
-        let mut app = SettingsApp::new(Path::new("/nonexistent/config.yaml"));
+        let mut app = new_app(Path::new("/nonexistent/config.yaml"));
         assert!(!app.quits_relay());
         assert_eq!(exit_status(app.quits_relay()), 0);
         app.quit_relay();
@@ -1267,7 +1392,7 @@ mod tests {
     fn app_save_reports_and_clears_errors() {
         let dir = temp_dir("app");
         let path = dir.join("config.yaml");
-        let mut app = SettingsApp::new(&path);
+        let mut app = new_app(&path);
         assert!(!app.save());
         assert_eq!(app.error(), Some(UPSTREAM_REQUIRED));
         assert!(!path.exists());
@@ -1292,7 +1417,7 @@ mod tests {
         let dir = temp_dir("reload");
         let path = dir.join("config.yaml");
         write_rate(&path, 250);
-        let mut app = SettingsApp::new(&path);
+        let mut app = new_app(&path);
         assert_eq!(app.form().polling_rate, 250);
         assert!(!app.is_edited());
 
@@ -1328,7 +1453,7 @@ mod tests {
         let dir = temp_dir("conflict");
         let path = dir.join("config.yaml");
         write_rate(&path, 250);
-        let mut app = SettingsApp::new(&path);
+        let mut app = new_app(&path);
         app.form_mut().polling_rate = 1000;
         assert!(app.is_edited());
 
@@ -1378,7 +1503,7 @@ mod tests {
         let dir = temp_dir("hidden");
         let path = dir.join("config.yaml");
         write_rate(&path, 250);
-        let mut app = SettingsApp::new(&path);
+        let mut app = new_app(&path);
         app.form_mut().min_polling_rate = 125;
         assert!(!app.is_edited());
         write_rate(&path, 500);
@@ -1398,9 +1523,17 @@ mod tests {
 
     impl Window {
         fn new() -> Self {
+            Window::sized(WINDOW_SIZE[1])
+        }
+
+        /// A window of the usual width and `height`.
+        fn sized(height: f32) -> Self {
             Window {
                 ctx: egui::Context::default(),
-                screen: egui::Rect::from_min_size(egui::Pos2::ZERO, WINDOW_SIZE.into()),
+                screen: egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(WINDOW_SIZE[0], height),
+                ),
             }
         }
 
@@ -1478,61 +1611,241 @@ mod tests {
         );
     }
 
-    /// The labels of the longest form this build shows.
-    fn form_labels() -> Vec<&'static str> {
+    /// The labels of the longest form this build shows, in `lang`.
+    fn form_labels(lang: Lang) -> Vec<&'static str> {
+        let t = |k: Key| k.text(lang);
         let mut want = vec![
-            CONNECTION_SECTION,
+            t(Key::SectionGeneral),
+            "language",
+            t(Key::LanguageSummary),
+            t(Key::SectionConnection),
             "upstream",
-            UPSTREAM_SUMMARY,
+            t(Key::UpstreamSummary),
             "listen",
-            CURSOR_SECTION,
+            t(Key::SectionCursor),
             "mode",
             "polling_rate",
-            SMOOTHING_LABEL,
-            SMOOTHING_SUMMARY,
+            t(Key::SmoothingLabel),
+            t(Key::SmoothingSummary),
+            t(Key::LogTitle),
+            t(Key::Copy),
         ];
         if modes()[0] == Mode::Adaptive {
-            want.extend(["min_polling_rate", "max_polling_rate", MAX_SUMMARY]);
+            want.extend(["min_polling_rate", "max_polling_rate", t(Key::MaxSummary)]);
         }
         if cfg!(target_os = "linux") {
-            want.extend([CLIPBOARD_SECTION, CLIPBOARD_LABEL, CLIPBOARD_SUMMARY]);
+            want.extend([
+                t(Key::SectionClipboard),
+                t(Key::ClipboardLabel),
+                t(Key::ClipboardSummary),
+            ]);
         }
         want
     }
 
+    /// A form of the longest kind, with `lang` picked.
+    fn form_in(lang: Lang, rate: u32) -> Form {
+        Form {
+            language: Choice::Lang(lang),
+            ..form(modes()[0], rate, 250, 2000)
+        }
+    }
+
+    /// The window is drawn in `lang` where this machine has a font for it.
+    fn assert_drawn_in(app: &SettingsApp, lang: Lang) {
+        if !lang.needs_cjk_font() || i18n_font::find(lang).is_some() {
+            assert_eq!(app.lang(), lang);
+        } else {
+            assert_eq!(app.lang(), Lang::En, "no font for {lang:?}");
+        }
+    }
+
     #[test]
     fn the_change_on_disk_notice_fits_the_window() {
-        let dir = temp_dir("notice");
-        let path = dir.join("config.yaml");
-        save_form(&path, &form(modes()[0], 1000, 250, 2000)).unwrap();
-        let mut app = SettingsApp::new(&path);
-        app.form_mut().polling_rate = 500;
-        save_form(&path, &form(modes()[0], 2000, 250, 2000)).unwrap();
-        app.check_disk();
-        assert!(app.has_conflict());
-        let shown = texts(&mut app);
-        let mut want = form_labels();
-        want.extend([CHANGED_ON_DISK, RELOAD_LABEL, OVERWRITE_LABEL, SAVE_LABEL]);
-        assert_all_in_view(&app, &shown, &want);
+        for lang in Lang::ALL {
+            let dir = temp_dir(&format!("notice-{}", lang.code()));
+            let path = dir.join("config.yaml");
+            save_form(&path, &form_in(lang, 1000)).unwrap();
+            let mut app = new_app(&path);
+            app.form_mut().polling_rate = 500;
+            save_form(&path, &form_in(lang, 2000)).unwrap();
+            app.check_disk();
+            assert!(app.has_conflict());
+            let shown = texts(&mut app);
+            assert_drawn_in(&app, lang);
+            let lang = app.lang();
+            let t = |k: Key| k.text(lang);
+            let mut want = form_labels(lang);
+            want.extend([
+                t(Key::ChangedOnDisk),
+                t(Key::Reload),
+                t(Key::Overwrite),
+                t(Key::Save),
+            ]);
+            assert_all_in_view(&app, &shown, &want);
+        }
     }
 
     #[test]
     fn the_whole_form_and_the_saved_line_fit_the_window() {
-        let dir = temp_dir("fit");
-        let mut app = SettingsApp::new(&dir.join("config.yaml"));
-        *app.form_mut() = form(modes()[0], 1000, 250, 2000);
-        assert!(app.save(), "{:?}", app.error());
-        let shown = texts(&mut app);
-        let mut want = form_labels();
-        want.extend([SAVE_LABEL, CLOSE_LABEL, SAVED]);
-        assert_all_in_view(&app, &shown, &want);
+        for lang in Lang::ALL {
+            let dir = temp_dir(&format!("fit-{}", lang.code()));
+            let mut app = new_app(&dir.join("config.yaml")).with_quit_button();
+            *app.form_mut() = form_in(lang, 1000);
+            assert!(app.save(), "{:?}", app.error());
+            let shown = texts(&mut app);
+            assert_drawn_in(&app, lang);
+            let lang = app.lang();
+            let t = |k: Key| k.text(lang);
+            let mut want = form_labels(lang);
+            want.extend([
+                t(Key::Save),
+                t(Key::Close),
+                t(Key::Saved),
+                t(Key::QuitRelay),
+            ]);
+            assert_all_in_view(&app, &shown, &want);
+            let left = |k: Key| {
+                let text = k.text(lang);
+                let found = shown.iter().find(|(t, ..)| one_line(t) == one_line(text));
+                found.map(|(_, r, _)| r.left()).unwrap()
+            };
+            assert!(
+                !shown
+                    .iter()
+                    .any(|(t, ..)| t.contains("config.yaml") || t.contains(".log")),
+                "a file path is shown"
+            );
+            let top = shown
+                .iter()
+                .min_by(|a, b| a.1.top().total_cmp(&b.1.top()))
+                .unwrap();
+            assert_eq!(top.0, t(Key::SectionGeneral), "General comes first");
+            let column = left(Key::UpstreamSummary);
+            let mut rows = vec![Key::LanguageSummary, Key::SmoothingSummary];
+            if modes()[0] == Mode::Adaptive {
+                rows.push(Key::MaxSummary);
+            }
+            if cfg!(target_os = "linux") {
+                rows.push(Key::ClipboardSummary);
+            }
+            for k in rows {
+                assert_eq!(
+                    left(k),
+                    column,
+                    "{lang:?}: the widget of {k:?} is wider than its column"
+                );
+            }
+        }
+    }
+
+    /// Where the text `want` was drawn.
+    fn rect_of(shown: &Drawn, want: &str) -> egui::Rect {
+        let found = shown.iter().find(|(t, ..)| t == want);
+        found.unwrap_or_else(|| panic!("{want:?} not drawn")).1
+    }
+
+    #[test]
+    fn the_buttons_follow_the_form_and_the_log_takes_the_rest() {
+        let dir = temp_dir("gap");
+        let path = dir.join("config.yaml");
+        save_form(&path, &form(Mode::Fixed, 1000, 250, 2000)).unwrap();
+        let last_row = if cfg!(target_os = "linux") {
+            Key::ClipboardSummary
+        } else {
+            Key::SmoothingSummary
+        };
+        let last_row = last_row.text(Lang::En);
+        let mut saves = Vec::new();
+        for height in [WINDOW_SIZE[1], WINDOW_SIZE[1] + 300.0] {
+            let mut app = new_app(&path);
+            let shown = Window::sized(height).settle(&mut app);
+            let (row, save, log) = (
+                rect_of(&shown, last_row),
+                rect_of(&shown, "Save"),
+                rect_of(&shown, "Log"),
+            );
+            let gap = save.top() - row.bottom();
+            assert!(gap < 40.0, "{gap} px between the form and Save");
+            let gap = log.top() - save.bottom();
+            assert!(gap < 40.0, "{gap} px between Save and the log");
+            assert!(app.form_spare >= 0.0, "the form scrolls");
+            saves.push(save.top());
+        }
+        assert_eq!(
+            saves[0], saves[1],
+            "a taller window only gives the log more"
+        );
+
+        let mut app = new_app(&path);
+        let small = 420.0;
+        let shown = Window::sized(small).settle(&mut app);
+        assert!(
+            app.form_spare < 0.0,
+            "the form does not scroll in a small window"
+        );
+        let log = rect_of(&shown, "Log");
+        assert!(
+            small - log.top() >= log_view::MIN_HEIGHT - 10.0,
+            "the log has {} px",
+            small - log.top()
+        );
+        rect_of(&shown, "Save");
+    }
+
+    #[test]
+    fn a_language_picked_alone_is_saved_and_redraws_the_window() {
+        let dir = temp_dir("pick");
+        let path = dir.join("config.yaml");
+        save_form(&path, &form(Mode::Fixed, 1000, 250, 2000)).unwrap();
+        let mut app = new_app(&path);
+        let w = Window::new();
+        let shown = w.settle(&mut app);
+        assert!(shown.iter().any(|(t, ..)| t == "Save"));
+        assert!(shown.iter().any(|(t, ..)| t == "System (English)"));
+
+        app.form_mut().language = Choice::Lang(Lang::De);
+        let shown = w.settle(&mut app);
+        assert_eq!(app.lang(), Lang::De);
+        assert!(!app.is_edited(), "saved at once");
+        assert_eq!(load_form(&path).0.language, Choice::Lang(Lang::De));
+        assert!(
+            std::fs::read_to_string(&path)
+                .unwrap()
+                .ends_with("\nlanguage: de\n")
+        );
+        for want in ["Speichern", "Verbindung", "Deutsch", "Protokoll"] {
+            assert!(shown.iter().any(|(t, ..)| t == want), "{want:?} not drawn");
+        }
+
+        app.form_mut().polling_rate = 500;
+        app.form_mut().language = Choice::Auto;
+        let shown = w.settle(&mut app);
+        assert_eq!(app.lang(), Lang::En, "the window follows at once");
+        assert!(app.is_edited(), "with other edits it waits for Save");
+        assert_eq!(load_form(&path).0.language, Choice::Lang(Lang::De));
+        assert!(shown.iter().any(|(t, ..)| t == "System (English)"));
+        assert!(app.save());
+        assert_eq!(load_form(&path).0.language, Choice::Auto);
+    }
+
+    #[test]
+    fn languages_without_a_font_are_listed_by_code() {
+        let mut app = new_app(Path::new("/nonexistent/config.yaml")).with_system_language(Lang::Ko);
+        app.drawable = vec![Lang::En, Lang::De, Lang::Fr, Lang::Es];
+        assert_eq!(app.choice_label(Choice::Auto), "System (ko)");
+        assert_eq!(app.choice_label(Choice::Lang(Lang::Ja)), "ja");
+        assert_eq!(app.choice_label(Choice::Lang(Lang::Fr)), "Français");
+        app.drawable = Lang::ALL.to_vec();
+        app.lang = Lang::Ko;
+        assert_eq!(app.choice_label(Choice::Auto), "시스템 언어 (한국어)");
     }
 
     #[test]
     fn an_error_is_shown_beside_its_row() {
         let dir = temp_dir("beside");
         let path = dir.join("config.yaml");
-        let mut app = SettingsApp::new(&path);
+        let mut app = new_app(&path);
         *app.form_mut() = form(Mode::Fixed, 1000, 250, 2000);
         app.form_mut().upstream = "192.0.2.10".into();
         assert!(!app.save());
@@ -1551,7 +1864,9 @@ mod tests {
         );
         assert!(error.left() > key.right());
         assert!(
-            !shown.iter().any(|(t, ..)| t == UPSTREAM_SUMMARY),
+            !shown
+                .iter()
+                .any(|(t, ..)| t == Key::UpstreamSummary.text(Lang::En)),
             "the error takes the place of the summary"
         );
     }
@@ -1587,7 +1902,7 @@ mod tests {
         assert!(Field::Upstream.is_shown(&fixed));
         assert_eq!(Field::Clipboard.is_shown(&fixed), cfg!(target_os = "linux"));
 
-        let mut app = SettingsApp::new(Path::new("/nonexistent/config.yaml"));
+        let mut app = new_app(Path::new("/nonexistent/config.yaml"));
         app.error = Some("min_polling_rate 1000 is larger than max_polling_rate 250".into());
         *app.form_mut() = adaptive;
         assert!(app.error_at(Some(Field::Range)).is_some());
@@ -1602,7 +1917,7 @@ mod tests {
         let dir = temp_dir("offer");
         let path = dir.join("config.yaml");
         write_rate(&path, 250);
-        let mut app = SettingsApp::new(&path);
+        let mut app = new_app(&path);
         assert!(!app.can_save());
         app.form_mut().polling_rate = 500;
         assert!(app.can_save());
@@ -1640,7 +1955,7 @@ mod tests {
         let path = dir.join("config.yaml");
         write_rate(&path, 250);
         let before = std::fs::read(&path).unwrap();
-        let mut app = SettingsApp::new(&path);
+        let mut app = new_app(&path);
         let w = Window::new();
         w.settle(&mut app);
         let ctrl_s = || vec![key(egui::Key::S, egui::Modifiers::COMMAND)];
@@ -1665,7 +1980,7 @@ mod tests {
         let dir = temp_dir("esc");
         let path = dir.join("config.yaml");
         write_rate(&path, 250);
-        let mut app = SettingsApp::new(&path);
+        let mut app = new_app(&path);
         let w = Window::new();
         let shown = w.settle(&mut app);
         let field = shown

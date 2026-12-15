@@ -14,6 +14,7 @@ use yaml_rust2::scanner::{Marker, TScalarStyle};
 use yaml_rust2::{Event, Yaml};
 
 use crate::adapt;
+use crate::i18n::{self, Choice, Lang};
 
 /// Polling rates that may be configured, in Hz.
 pub const RATES_HZ: [u32; 7] = [125, 250, 500, 1000, 2000, 4000, 8000];
@@ -27,7 +28,7 @@ pub const DEFAULT_SMOOTHING: bool = true;
 /// client shares the clipboard itself and the relay has none.
 pub const DEFAULT_CLIPBOARD: bool = !ON_WINDOWS;
 
-pub const KEYS: [&str; 8] = [
+pub const KEYS: [&str; 9] = [
     "listen",
     "upstream",
     "mode",
@@ -36,6 +37,7 @@ pub const KEYS: [&str; 8] = [
     "max_polling_rate",
     "smoothing",
     "clipboard",
+    "language",
 ];
 
 const ON_WINDOWS: bool = cfg!(windows);
@@ -79,6 +81,8 @@ pub struct Settings {
     pub smoothing: bool,
     /// Share the clipboard through the desktop portal (Linux).
     pub clipboard: bool,
+    /// The language of the tray and the settings window.
+    pub language: Choice,
 }
 
 /// Values as given in one place (file or command line), before merging.
@@ -93,6 +97,7 @@ pub struct RawConfig {
     pub max_polling_rate: Option<u32>,
     pub smoothing: Option<bool>,
     pub clipboard: Option<bool>,
+    pub language: Option<Choice>,
 }
 
 /// Microseconds between moves at `hz`.
@@ -281,6 +286,10 @@ pub fn parse(text: &str) -> Result<RawConfig, String> {
             }
             "smoothing" => cfg.smoothing = Some(bool_value(&key, &value).map_err(at)?),
             "clipboard" => cfg.clipboard = Some(bool_value(&key, &value).map_err(at)?),
+            "language" => {
+                let text = text_value(&key, &value).map_err(at)?;
+                cfg.language = Some(i18n::parse_choice(&key, &text).map_err(at)?);
+            }
             _ => {
                 return Err(at(format!(
                     "unknown key \"{key}\" (known keys: {})",
@@ -439,6 +448,7 @@ fn resolve_on(cli: RawConfig, file: RawConfig, windows: bool) -> Result<Settings
                 .into(),
         );
     }
+    let language = cli.language.or(file.language).unwrap_or_default();
     let min = cli.min_polling_rate.or(file.min_polling_rate);
     let max = cli.max_polling_rate.or(file.max_polling_rate);
 
@@ -459,6 +469,7 @@ fn resolve_on(cli: RawConfig, file: RawConfig, windows: bool) -> Result<Settings
             max_polling_rate: DEFAULT_MAX_POLLING_RATE,
             smoothing,
             clipboard,
+            language,
         });
     }
 
@@ -483,6 +494,7 @@ fn resolve_on(cli: RawConfig, file: RawConfig, windows: bool) -> Result<Settings
         max_polling_rate: max,
         smoothing,
         clipboard,
+        language,
     })
 }
 
@@ -565,6 +577,13 @@ smoothing: {smoothing}
 # clipboard size limit applies. The desktop asks once for permission when the
 # relay starts. Files are not shared. Off, clipboard messages pass unchanged.
 clipboard: {clipboard}
+
+# language: the language of the tray menu and the settings window: auto (the
+# system language) or one of {langs}. Korean,
+# Japanese and Chinese need a font for them installed on the system; without
+# one the settings window stays in English. The log and this file stay in
+# English.
+language: {language}
 ",
         upstream = yaml_text(&s.upstream),
         listen = yaml_text(&s.listen.to_string()),
@@ -586,6 +605,8 @@ clipboard: {clipboard}
         max = s.max_polling_rate,
         smoothing = s.smoothing,
         clipboard = s.clipboard,
+        langs = Lang::ALL.map(Lang::code).join(", "),
+        language = yaml_text(s.language.as_str()),
     )
 }
 
@@ -652,7 +673,8 @@ mod tests {
              min_polling_rate: 250\n\
              max_polling_rate: 2000\n\
              smoothing: false\n\
-             clipboard: false\n",
+             clipboard: false\n\
+             language: ko\n",
         )
         .unwrap();
         assert_eq!(
@@ -666,6 +688,7 @@ mod tests {
                 max_polling_rate: Some(2000),
                 smoothing: Some(false),
                 clipboard: Some(false),
+                language: Some(Choice::Lang(Lang::Ko)),
             }
         );
     }
@@ -684,8 +707,63 @@ mod tests {
                 max_polling_rate: 8000,
                 smoothing: true,
                 clipboard: true,
+                language: Choice::Auto,
             }
         );
+    }
+
+    #[test]
+    fn language_is_auto_or_a_known_code() {
+        let lang = |text: &str| parse(&format!("{UP}{text}")).map(|f| f.language);
+        assert_eq!(lang(""), Ok(None));
+        assert_eq!(lang("language:\n"), Ok(None));
+        assert_eq!(lang("language: auto\n"), Ok(Some(Choice::Auto)));
+        assert_eq!(lang("language: ko\n"), Ok(Some(Choice::Lang(Lang::Ko))));
+        assert_eq!(
+            lang("language: zh-TW\n"),
+            Ok(Some(Choice::Lang(Lang::ZhTw)))
+        );
+        assert_eq!(
+            lang("language: \"zh-CN\"\n"),
+            Ok(Some(Choice::Lang(Lang::ZhCn)))
+        );
+        for bad in ["kr", "KO", "zh", "zh_CN", "pt", "Auto"] {
+            let e = lang(&format!("language: {bad}\n")).unwrap_err();
+            assert_eq!(
+                e,
+                format!(
+                    "line 2: language must be one of auto, en, ko, ja, zh-CN, zh-TW, de, fr, es, \
+                     got {bad}"
+                )
+            );
+        }
+        let e = lang("language: 3\n").unwrap_err();
+        assert!(e.contains("\"language\" must be text"), "{e}");
+        assert!(
+            lang("language: ko\nlanguage: ja\n")
+                .unwrap_err()
+                .contains("appears twice")
+        );
+
+        let s = with("language: ja\n").unwrap();
+        assert_eq!(s.language, Choice::Lang(Lang::Ja));
+        let cli = RawConfig {
+            language: Some(Choice::Lang(Lang::De)),
+            ..Default::default()
+        };
+        let file = parse(&format!("{UP}language: ja\n")).unwrap();
+        let s = resolve_on(cli, file, false).unwrap();
+        assert_eq!(s.language, Choice::Lang(Lang::De), "the command line wins");
+        let s = load_str(UP).unwrap();
+        assert_eq!(s.language, Choice::Auto);
+        assert!(render(&s).ends_with("\nlanguage: auto\n"));
+        let s = Settings {
+            language: Choice::Lang(Lang::ZhCn),
+            ..s
+        };
+        let back = parse(&render(&s)).unwrap();
+        assert_eq!(back.language, Some(Choice::Lang(Lang::ZhCn)));
+        assert!(render(&s).ends_with("\nlanguage: zh-CN\n"));
     }
 
     #[test]
@@ -1043,11 +1121,11 @@ mod tests {
         );
         assert!(text.contains("\nmode: fixed\n"), "{text}");
         assert!(text.contains("\nsmoothing: true\n"), "{text}");
-        assert!(text.ends_with("\nclipboard: true\n"), "{text}");
+        assert!(text.contains("\nclipboard: true\n"), "{text}");
         s.smoothing = false;
         s.clipboard = false;
         assert!(render(&s).contains("\nsmoothing: false\n"));
-        assert!(render(&s).ends_with("\nclipboard: false\n"));
+        assert!(render(&s).contains("\nclipboard: false\n"));
         assert_eq!(
             resolve_on(RawConfig::default(), parse(&render(&s)).unwrap(), false).unwrap(),
             s

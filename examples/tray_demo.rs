@@ -5,7 +5,8 @@
 //!
 //! Commands, one per line: `waiting`, `connected`, `unreachable`,
 //! `config-error`, `rate <hz>`, `fixed`, `adaptive`, `signal <text>`,
-//! `error <text>`, `trace <path>`, `clear`. Actions chosen in the tray are
+//! `error <text>`, `trace <path>`, `lang <code>` (auto, en, ko, ja, zh-CN,
+//! zh-TW, de, fr, es), `clear`. Actions chosen in the tray are
 //! printed as `action: <name>`. Quit from the tray or end of input exits.
 
 use std::io::BufRead;
@@ -13,6 +14,7 @@ use std::sync::mpsc;
 use std::time::Duration;
 
 use synergy_middle::config::Mode;
+use synergy_middle::i18n;
 use synergy_middle::tray::{self, State, TrayAction, TrayStatus};
 
 fn apply(status: &mut TrayStatus, line: &str) -> Result<(), String> {
@@ -28,6 +30,7 @@ fn apply(status: &mut TrayStatus, line: &str) -> Result<(), String> {
         "signal" => status.adaptive_signal = Some(arg.to_string()),
         "error" => status.last_error = Some(arg.to_string()),
         "trace" => status.trace = Some(arg.to_string()),
+        "lang" => status.lang = i18n::parse_choice("lang", arg)?.resolve(),
         "clear" => {
             status.adaptive_signal = None;
             status.last_error = None;
@@ -47,6 +50,7 @@ fn main() {
         last_error: None,
         trace: None,
         clipboard: None,
+        lang: i18n::detect(),
     };
     let (tx, rx) = mpsc::channel();
     let Some(handle) = tray::spawn(status.clone(), tx) else {

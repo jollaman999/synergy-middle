@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 
 use eframe::egui;
 
+use crate::i18n::{Key, Lang};
 use crate::log_file;
 
 /// Lines kept and shown.
@@ -232,53 +233,12 @@ pub fn log_job(
     job
 }
 
-/// `text` cut to its first and last `keep` characters in all, with `…`
-/// between them; `text` itself when it is no longer than that.
-pub fn elide_middle(text: &str, keep: usize) -> String {
-    let n = text.chars().count();
-    if n <= keep {
-        return text.to_string();
-    }
-    let head: String = text.chars().take(keep.div_ceil(2)).collect();
-    let tail: String = text.chars().skip(n - keep / 2).collect();
-    format!("{head}…{tail}")
-}
-
-/// Shows `text` weak in `style` on one line, cut in the middle to the
-/// width left in `ui`, the whole of it on hover when cut.
-pub fn elided_label(ui: &mut egui::Ui, text: &str, style: egui::TextStyle) -> egui::Response {
-    let font = style.resolve(ui.style());
-    let color = ui.visuals().weak_text_color();
-    let max = ui.available_width();
-    let width = |t: &str| {
-        ui.fonts_mut(|f| f.layout_no_wrap(t.to_string(), font.clone(), color))
-            .size()
-            .x
-    };
-    let mut shown = text.to_string();
-    if width(text) > max {
-        let (mut lo, mut hi) = (0, text.chars().count());
-        while lo < hi {
-            let mid = (lo + hi).div_ceil(2);
-            if width(&elide_middle(text, mid)) <= max {
-                lo = mid;
-            } else {
-                hi = mid - 1;
-            }
-        }
-        shown = elide_middle(text, lo);
-    }
-    let cut = shown != text;
-    let r = ui.add(egui::Label::new(egui::RichText::new(shown).font(font).color(color)).extend());
-    if cut { r.on_hover_text(text) } else { r }
-}
-
-/// Draws the log panel into `ui`, filling it: a title row with the file
-/// and a Copy button, and below it the last `MAX_LINES` lines in a
+/// Draws the log panel into `ui`, filling it: a title row with a Copy
+/// button, and below it the last `MAX_LINES` lines in a
 /// monospace font, each time stamp dimmed. The view follows new lines
 /// while it is scrolled to the bottom and stays put while the user reads
-/// further up.
-pub fn show(ui: &mut egui::Ui) {
+/// further up. Its texts are in `lang`; the log itself stays English.
+pub fn show(ui: &mut egui::Ui, lang: Lang) {
     let id = egui::Id::unique("synergy-middle-log-view");
     let view = ui.data_mut(|d| {
         d.get_temp_mut_or_insert_with(id, || Arc::new(Mutex::new(View::new(log_file::path()))))
@@ -293,17 +253,14 @@ pub fn show(ui: &mut egui::Ui) {
     } = &mut *view;
     ui.add_space(2.0);
     ui.horizontal(|ui| {
-        ui.strong("Log");
+        ui.strong(Key::LogTitle.text(lang));
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if ui
-                .add_enabled(!text.is_empty(), egui::Button::new("Copy"))
-                .on_hover_text("Copy the whole log")
+                .add_enabled(!text.is_empty(), egui::Button::new(Key::Copy.text(lang)))
+                .on_hover_text(Key::CopyHelp.text(lang))
                 .clicked()
             {
                 ui.ctx().copy_text(text.clone());
-            }
-            if let Some(t) = tail {
-                elided_label(ui, &t.path().display().to_string(), egui::TextStyle::Small);
             }
         });
     });
@@ -311,11 +268,8 @@ pub fn show(ui: &mut egui::Ui) {
         ui.colored_label(ui.visuals().error_fg_color, e.as_str());
     }
     let missing = match tail {
-        None => Some("No log file: HOME is not set.".to_string()),
-        Some(t) if !t.found() => Some(format!(
-            "No log yet. The relay writes it to {} once it runs.",
-            t.path().display()
-        )),
+        None => Some(Key::NoLogFile.text(lang).to_string()),
+        Some(t) if !t.found() => Some(Key::NoLogYet.text(lang).to_string()),
         Some(_) => None,
     };
     if let Some(m) = missing {
@@ -517,16 +471,5 @@ mod tests {
         );
         assert!(job.sections.iter().all(|s| s.format.font_id == font));
         assert!(log_job("", font, normal, weak).sections.is_empty());
-    }
-
-    #[test]
-    fn a_long_text_loses_its_middle() {
-        assert_eq!(elide_middle("abcdefghij", 4), "ab…ij");
-        assert_eq!(elide_middle("abcdefghij", 5), "abc…ij");
-        assert_eq!(elide_middle("abcdefghij", 9), "abcde…ghij");
-        assert_eq!(elide_middle("abcdefghij", 10), "abcdefghij");
-        assert_eq!(elide_middle("abcdefghij", 99), "abcdefghij");
-        assert_eq!(elide_middle("abcdefghij", 0), "…");
-        assert_eq!(elide_middle("가나다라마바", 2), "가…바");
     }
 }

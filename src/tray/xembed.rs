@@ -221,12 +221,19 @@ fn watch_manager(conn: &RustConnection, manager: Window) {
     let _ = conn.change_window_attributes(manager, &aux);
 }
 
+/// Sets the name trays show as the tooltip. WM_NAME of type STRING is
+/// Latin-1, so a name in another script goes there as UTF8_STRING.
 fn set_name(conn: &RustConnection, atoms: &Atoms, window: Window, name: &str) {
+    let kind = if name.is_ascii() {
+        AtomEnum::STRING.into()
+    } else {
+        atoms.utf8_string
+    };
     let _ = conn.change_property8(
         PropMode::REPLACE,
         window,
         AtomEnum::WM_NAME,
-        AtomEnum::STRING,
+        kind,
         name.as_bytes(),
     );
     let _ = conn.change_property8(

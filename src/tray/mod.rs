@@ -6,12 +6,16 @@
 //! system tray when `DISPLAY` is set. Windows uses the notification area.
 //! When no tray can be shown, `spawn` says why on stderr and returns `None`;
 //! the relay keeps running without one.
+//!
+//! Every text comes from `i18n` in the language the status carries, so a
+//! new language reaches the tray like any other change of the status.
 
 use std::sync::mpsc::Sender;
 use std::time::{Duration, Instant};
 
 use crate::clipboard::ClipState;
 use crate::config::Mode;
+use crate::i18n::{Key, Lang, fill};
 
 pub mod icon;
 #[cfg(target_os = "linux")]
@@ -22,10 +26,6 @@ mod windows;
 pub mod xembed;
 
 pub const APP_NAME: &str = "synergy-middle";
-pub const SETTINGS_LABEL: &str = "Settings...";
-pub const TRACE_LABEL: &str = "Record trace";
-pub const RECONNECT_CLIPBOARD_LABEL: &str = "Reconnect clipboard";
-pub const QUIT_LABEL: &str = "Quit";
 
 /// Where the relay stands, as far as the tray shows it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -41,13 +41,14 @@ pub enum State {
 }
 
 impl State {
-    pub fn label(self) -> &'static str {
+    pub fn label(self, lang: Lang) -> &'static str {
         match self {
-            State::WaitingForClient => "Waiting for client",
-            State::Connected => "Connected",
-            State::UpstreamUnreachable => "Upstream unreachable",
-            State::ConfigError => "Config error",
+            State::WaitingForClient => Key::StateWaiting,
+            State::Connected => Key::StateConnected,
+            State::UpstreamUnreachable => Key::StateUnreachable,
+            State::ConfigError => Key::StateConfigError,
         }
+        .text(lang)
     }
 
     pub fn color(self) -> icon::Rgb {
@@ -73,6 +74,24 @@ pub struct TrayStatus {
     pub trace: Option<String>,
     /// The desktop clipboard; `None` where the relay has none (Windows).
     pub clipboard: Option<ClipState>,
+    /// The language of every text the tray shows.
+    pub lang: Lang,
+}
+
+/// "Clipboard: ready" and so on in `lang`. Reasons stay in English.
+pub fn clipboard_line(lang: Lang, clip: &ClipState) -> String {
+    let (key, why) = match clip {
+        ClipState::Off => (Key::ClipOff, None),
+        ClipState::Opening => (Key::ClipOpening, None),
+        ClipState::WaitingForPermission => (Key::ClipWaiting, None),
+        ClipState::Ready => (Key::ClipReady, None),
+        ClipState::Reconnecting(why) => (Key::ClipReconnecting, Some(why)),
+        ClipState::Stopped(why) => (Key::ClipStopped, Some(why)),
+    };
+    match why {
+        Some(why) => fill(key.text(lang), &[("why", why)]),
+        None => key.text(lang).to_string(),
+    }
 }
 
 impl TrayStatus {
@@ -80,14 +99,37 @@ impl TrayStatus {
         self.state == State::Connected
     }
 
+    /// A text of the tray in the status's language.
+    pub fn text(&self, key: Key) -> &'static str {
+        key.text(self.lang)
+    }
+
     /// "Connected - 1000 Hz adaptive": the disabled first line of the menu.
     pub fn summary(&self) -> String {
         format!(
             "{} - {} Hz {}",
-            self.state.label(),
+            self.state.label(self.lang),
             self.polling_rate_hz,
             self.mode.as_str()
         )
+    }
+
+    pub fn clipboard_line(&self) -> Option<String> {
+        self.clipboard
+            .as_ref()
+            .map(|c| clipboard_line(self.lang, c))
+    }
+
+    pub fn trace_line(&self) -> Option<String> {
+        self.trace
+            .as_ref()
+            .map(|t| fill(self.text(Key::LineTrace), &[("file", t)]))
+    }
+
+    pub fn error_line(&self) -> Option<String> {
+        self.last_error
+            .as_ref()
+            .map(|e| fill(self.text(Key::LineError), &[("error", e)]))
     }
 
     /// "synergy-middle - Connected - 1000 Hz adaptive"
@@ -97,20 +139,19 @@ impl TrayStatus {
 
     /// Extra lines below the tooltip title.
     pub fn details(&self) -> Vec<String> {
-        let mut lines = Vec::new();
-        if let Some(signal) = &self.adaptive_signal {
-            lines.push(format!("Signal: {signal}"));
-        }
-        if let Some(clip) = &self.clipboard {
-            lines.push(clip.line());
-        }
-        if let Some(trace) = &self.trace {
-            lines.push(format!("Trace: {trace}"));
-        }
-        if let Some(error) = &self.last_error {
-            lines.push(format!("Error: {error}"));
-        }
-        lines
+        let signal = self
+            .adaptive_signal
+            .as_ref()
+            .map(|s| fill(self.text(Key::LineSignal), &[("signal", s)]));
+        [
+            signal,
+            self.clipboard_line(),
+            self.trace_line(),
+            self.error_line(),
+        ]
+        .into_iter()
+        .flatten()
+        .collect()
     }
 }
 
@@ -339,6 +380,7 @@ mod tests {
             last_error: None,
             trace: None,
             clipboard: None,
+            lang: Lang::En,
         }
     }
 
@@ -393,6 +435,61 @@ mod tests {
                 "Clipboard: waiting for permission",
                 "Error: x"
             ]
+        );
+    }
+
+    #[test]
+    fn every_text_follows_the_language() {
+        let s = TrayStatus {
+            adaptive_signal: Some("app[1] -> kwin_wayland[2] via Wayland".into()),
+            clipboard: Some(ClipState::Stopped("portal closed".into())),
+            trace: Some("/tmp/t.tsv".into()),
+            last_error: Some("x".into()),
+            lang: Lang::Ko,
+            ..status()
+        };
+        assert_eq!(s.tooltip(), "synergy-middle - 연결됨 - 1000 Hz adaptive");
+        assert_eq!(
+            s.details(),
+            [
+                "측정 대상: app[1] -> kwin_wayland[2] via Wayland",
+                "클립보드: 멈춤: portal closed",
+                "트레이스: /tmp/t.tsv",
+                "오류: x"
+            ]
+        );
+        assert_eq!(s.text(Key::MenuQuit), "종료");
+        let ja = TrayStatus {
+            state: State::ConfigError,
+            lang: Lang::Ja,
+            ..s.clone()
+        };
+        assert_eq!(ja.summary(), "設定エラー - 1000 Hz adaptive");
+        let en = TrayStatus {
+            lang: Lang::En,
+            ..s.clone()
+        };
+        assert_ne!(s, en, "a new language is a change the tray is sent");
+        assert_eq!(
+            en.clipboard_line().unwrap(),
+            "Clipboard: stopped: portal closed"
+        );
+        for (clip, want) in [
+            (ClipState::Off, "剪贴板：关闭"),
+            (ClipState::Opening, "剪贴板：正在打开"),
+            (ClipState::WaitingForPermission, "剪贴板：等待授权"),
+            (ClipState::Ready, "剪贴板：就绪"),
+            (
+                ClipState::Reconnecting("y".into()),
+                "剪贴板：正在重新连接：y",
+            ),
+        ] {
+            assert_eq!(clipboard_line(Lang::ZhCn, &clip), want);
+        }
+        assert_eq!(
+            clipboard_line(Lang::En, &ClipState::Ready),
+            ClipState::Ready.line(),
+            "English matches the log line"
         );
     }
 

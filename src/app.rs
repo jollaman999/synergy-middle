@@ -19,6 +19,7 @@ use std::time::{Duration, Instant, SystemTime};
 use crate::adapt::{self, Controller, Rates};
 use crate::clipboard::Hub;
 use crate::config::{self, Mode, RawConfig, Settings};
+use crate::i18n::{self, Choice, Lang};
 use crate::relay;
 use crate::settings_ui;
 use crate::trace::{self, TRACE};
@@ -329,7 +330,7 @@ pub mod console {
     /// file with the time in front. Rust looks the handle up on every
     /// write, so threads already running follow it too.
     pub struct Log {
-        path: PathBuf,
+        pub(super) path: PathBuf,
         pipe: Option<PipeWriter>,
         done: mpsc::Receiver<()>,
     }
@@ -476,7 +477,20 @@ fn differences(old: &Settings, new: &Settings) -> Vec<String> {
         old.clipboard.to_string(),
         new.clipboard.to_string(),
     );
+    add(
+        "language",
+        old.language.as_str().into(),
+        new.language.as_str().into(),
+    );
     out
+}
+
+/// The language the tray shows for `choice`, and where it came from.
+fn shown_language(choice: Choice) -> (Lang, &'static str) {
+    match choice {
+        Choice::Auto => (choice.resolve(), "the system language"),
+        Choice::Lang(l) => (l, "set"),
+    }
 }
 
 /// Keys the command line sets whose value in the file changed.
@@ -522,6 +536,7 @@ fn ignored_keys(cli: &RawConfig, old: &RawConfig, new: &RawConfig) -> Vec<&'stat
     )
     .chain((cli.smoothing.is_some() && old.smoothing != new.smoothing).then_some("smoothing"))
     .chain((cli.clipboard.is_some() && old.clipboard != new.clipboard).then_some("clipboard"))
+    .chain((cli.language.is_some() && old.language != new.language).then_some("language"))
     .collect()
 }
 
@@ -620,6 +635,8 @@ impl Watch {
 /// The running relay apart from its threads.
 struct Relay {
     cli: RawConfig,
+    /// The language the tray shows.
+    lang: Lang,
     shared: Arc<Shared>,
     rates: Rates,
     listening: Option<Listening>,
@@ -729,6 +746,7 @@ impl Relay {
         {
             h.set_enabled(new.clipboard);
         }
+        let language = (new.language != old.language).then_some(new.language);
         let diff = differences(&old, &new);
         *self
             .shared
@@ -739,6 +757,9 @@ impl Relay {
             eprintln!("settings applied: {}", diff.join(", "));
         } else if was_error.is_some() && self.error.is_none() {
             eprintln!("config error fixed, nothing else changed");
+        }
+        if let Some(choice) = language {
+            self.set_language(choice);
         }
         if let Some(e) = &self.error {
             eprintln!("config error, keeping the previous settings: {e}");
@@ -805,7 +826,18 @@ impl Relay {
             last_error: self.error.clone(),
             trace: TRACE.path().map(|p| p.display().to_string()),
             clipboard: self.shared.clip.as_ref().map(Hub::state),
+            lang: self.lang,
         }
+    }
+
+    /// Shows the tray in the language `choice` stands for from now on.
+    fn set_language(&mut self, choice: Choice) {
+        let (lang, from) = shown_language(choice);
+        if lang != self.lang {
+            eprintln!("tray language: {} ({from})", lang.code());
+        }
+        self.lang = lang;
+        i18n::set(lang);
     }
 }
 
@@ -943,7 +975,7 @@ pub fn run(opts: Options) -> ExitCode {
     #[cfg(windows)]
     let log = console::Log::early();
     #[cfg(target_os = "linux")]
-    let _log = crate::log_file::Tee::stderr();
+    let tee = crate::log_file::Tee::stderr();
     let watch_path = opts.config.clone().or_else(config::default_path);
     let mut watch = watch_path.map(|p| Watch::new(p, opts.config.is_some()));
 
@@ -977,12 +1009,21 @@ pub fn run(opts: Options) -> ExitCode {
         }
     };
     #[cfg(windows)]
-    let _log = console::Log::started(log);
+    let log = console::Log::started(log);
     eprintln!(
         "synergy-middle {} settings from {}",
         env!("CARGO_PKG_VERSION"),
         source
     );
+    #[cfg(target_os = "linux")]
+    let log_path = tee.as_ref().map(|t| t.path().to_path_buf());
+    #[cfg(windows)]
+    let log_path = log.as_ref().map(|l| l.path.clone());
+    #[cfg(not(any(target_os = "linux", windows)))]
+    let log_path: Option<PathBuf> = None;
+    if let Some(p) = log_path {
+        eprintln!("log file: {}", p.display());
+    }
     eprintln!(
         "listening on {} -> {} mode {} polling rate {}Hz smoothing {} clipboard {}",
         cfg.listen,
@@ -998,6 +1039,9 @@ pub fn run(opts: Options) -> ExitCode {
             cfg.min_polling_rate, cfg.max_polling_rate
         );
     }
+    let (lang, from) = shown_language(cfg.language);
+    i18n::set(lang);
+    eprintln!("tray language: {} ({from})", lang.code());
     if let Some(w) = &watch {
         eprintln!(
             "watching {} for changes every {} ms",
@@ -1047,6 +1091,7 @@ pub fn run(opts: Options) -> ExitCode {
     };
     let mut relay = Relay {
         cli: opts.cli,
+        lang,
         shared,
         rates,
         listening: Some(listening),
@@ -1123,6 +1168,7 @@ mod tests {
             max_polling_rate: max,
             smoothing: true,
             clipboard: true,
+            language: Choice::Auto,
         }
     }
 
@@ -1200,6 +1246,10 @@ mod tests {
         let mut bare = fixed.clone();
         bare.clipboard = false;
         assert_eq!(differences(&fixed, &bare), ["clipboard true -> false"]);
+        let mut korean = fixed.clone();
+        korean.language = Choice::Lang(Lang::ZhCn);
+        assert_eq!(differences(&fixed, &korean), ["language auto -> zh-CN"]);
+        assert!(!rate_changed(&fixed, &korean));
         assert!(!rate_changed(&fixed, &rough));
     }
 
@@ -1253,6 +1303,12 @@ mod tests {
         };
         new.clipboard = Some(true);
         assert_eq!(ignored_keys(&cli, &old, &new), ["clipboard"]);
+        let cli = RawConfig {
+            language: Some(Choice::Auto),
+            ..Default::default()
+        };
+        new.language = Some(Choice::Lang(Lang::Fr));
+        assert_eq!(ignored_keys(&cli, &old, &new), ["language"]);
     }
 
     #[test]
@@ -1313,6 +1369,11 @@ mod tests {
         let mut d = Watch::new(path.clone(), false);
         std::fs::write(&path, "mode: fixed\n").unwrap();
         assert_eq!(d.poll().unwrap().unwrap().mode.as_deref(), Some("fixed"));
+        std::fs::write(&path, "language: ko\n").unwrap();
+        assert_eq!(
+            d.poll().unwrap().unwrap().language,
+            Some(Choice::Lang(Lang::Ko))
+        );
         std::fs::remove_file(&path).unwrap();
         assert_eq!(d.poll().unwrap().unwrap(), RawConfig::default());
         std::fs::remove_dir(&dir).unwrap();

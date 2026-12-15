@@ -1,0 +1,1027 @@
+//! Languages of the tray and the settings window.
+//!
+//! Every text is a `Key` with one translation per `Lang`; a key missing a
+//! translation does not compile. Log lines, config keys and errors that go
+//! to the log stay in English.
+//!
+//! The language in use is a process wide value: `set` it once it is known
+//! (the relay does on start and when the config file changes it) and read
+//! texts with `tr`. Code that already holds a `Lang`, like the tray, uses
+//! `Key::text` and does not depend on the global.
+
+use std::sync::atomic::{AtomicU8, Ordering};
+
+/// A language the texts are translated to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum Lang {
+    En,
+    Ko,
+    Ja,
+    ZhCn,
+    ZhTw,
+    De,
+    Fr,
+    Es,
+}
+
+impl Lang {
+    pub const ALL: [Lang; 8] = [
+        Lang::En,
+        Lang::Ko,
+        Lang::Ja,
+        Lang::ZhCn,
+        Lang::ZhTw,
+        Lang::De,
+        Lang::Fr,
+        Lang::Es,
+    ];
+
+    /// The value of the `language` key: "en", "zh-CN" and so on.
+    pub fn code(self) -> &'static str {
+        match self {
+            Lang::En => "en",
+            Lang::Ko => "ko",
+            Lang::Ja => "ja",
+            Lang::ZhCn => "zh-CN",
+            Lang::ZhTw => "zh-TW",
+            Lang::De => "de",
+            Lang::Fr => "fr",
+            Lang::Es => "es",
+        }
+    }
+
+    /// The name of the language in itself, for the language list.
+    pub fn native_name(self) -> &'static str {
+        match self {
+            Lang::En => "English",
+            Lang::Ko => "한국어",
+            Lang::Ja => "日本語",
+            Lang::ZhCn => "简体中文",
+            Lang::ZhTw => "繁體中文",
+            Lang::De => "Deutsch",
+            Lang::Fr => "Français",
+            Lang::Es => "Español",
+        }
+    }
+
+    /// True for languages egui's built-in fonts cannot draw.
+    pub fn needs_cjk_font(self) -> bool {
+        matches!(self, Lang::Ko | Lang::Ja | Lang::ZhCn | Lang::ZhTw)
+    }
+
+    fn index(self) -> usize {
+        self as usize
+    }
+
+    fn from_index(i: u8) -> Lang {
+        Lang::ALL.get(usize::from(i)).copied().unwrap_or(Lang::En)
+    }
+}
+
+/// The `language` setting: the system language or a fixed one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Choice {
+    #[default]
+    Auto,
+    Lang(Lang),
+}
+
+impl Choice {
+    /// "auto", "en", "zh-CN" and so on, as the config file holds it.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Choice::Auto => "auto",
+            Choice::Lang(l) => l.code(),
+        }
+    }
+
+    /// The language to show: for `Auto` the system language.
+    pub fn resolve(self) -> Lang {
+        match self {
+            Choice::Auto => detect(),
+            Choice::Lang(l) => l,
+        }
+    }
+}
+
+/// "auto, en, ko, ja, zh-CN, zh-TW, de, fr, es".
+pub fn choices_list() -> String {
+    std::iter::once("auto")
+        .chain(Lang::ALL.iter().map(|l| l.code()))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// Parses the value of `language`, written exactly as `choices_list` does.
+pub fn parse_choice(name: &str, raw: &str) -> Result<Choice, String> {
+    if raw == "auto" {
+        return Ok(Choice::Auto);
+    }
+    Lang::ALL
+        .into_iter()
+        .find(|l| l.code() == raw)
+        .map(Choice::Lang)
+        .ok_or_else(|| format!("{name} must be one of {}, got {raw}", choices_list()))
+}
+
+/// The language of a locale name such as "ko_KR.UTF-8", "zh_TW", "de-AT" or
+/// "fr_FR@euro". Chinese goes by region: Taiwan, Hong Kong and Macau get
+/// traditional, everything else simplified. Languages without a
+/// translation get English.
+pub fn from_locale(locale: &str) -> Lang {
+    let name = locale.split(['.', '@']).next().unwrap_or("");
+    let mut parts = name.split(['_', '-']);
+    let lang = parts.next().unwrap_or("").to_ascii_lowercase();
+    let rest: Vec<String> = parts.map(|p| p.to_ascii_lowercase()).collect();
+    match lang.as_str() {
+        "ko" => Lang::Ko,
+        "ja" => Lang::Ja,
+        "de" => Lang::De,
+        "fr" => Lang::Fr,
+        "es" => Lang::Es,
+        "zh" => {
+            let traditional = rest
+                .iter()
+                .any(|p| matches!(p.as_str(), "tw" | "hk" | "mo" | "hant"));
+            if traditional { Lang::ZhTw } else { Lang::ZhCn }
+        }
+        _ => Lang::En,
+    }
+}
+
+/// The system language from POSIX locale variables: the first of
+/// `LC_ALL`, `LC_MESSAGES` and `LANG` that is set to something other than
+/// an empty value, "C" or "POSIX" decides. None set gives English.
+pub fn from_env(get: impl Fn(&str) -> Option<String>) -> Lang {
+    for var in ["LC_ALL", "LC_MESSAGES", "LANG"] {
+        let Some(value) = get(var) else { continue };
+        let base = value.split(['.', '@']).next().unwrap_or("");
+        if base.is_empty() || base == "C" || base == "POSIX" {
+            continue;
+        }
+        return from_locale(&value);
+    }
+    Lang::En
+}
+
+/// The language of a Windows LANGID, as `GetUserDefaultUILanguage`
+/// returns it: the primary language in the low 10 bits, the region above.
+pub fn from_langid(langid: u16) -> Lang {
+    const LANG_CHINESE: u16 = 0x04;
+    const LANG_GERMAN: u16 = 0x07;
+    const LANG_SPANISH: u16 = 0x0a;
+    const LANG_FRENCH: u16 = 0x0c;
+    const LANG_JAPANESE: u16 = 0x11;
+    const LANG_KOREAN: u16 = 0x12;
+    const SUBLANG_CHINESE_TRADITIONAL: u16 = 0x01;
+    const SUBLANG_CHINESE_HONGKONG: u16 = 0x03;
+    const SUBLANG_CHINESE_MACAU: u16 = 0x05;
+    let primary = langid & 0x3ff;
+    let sub = langid >> 10;
+    match primary {
+        LANG_KOREAN => Lang::Ko,
+        LANG_JAPANESE => Lang::Ja,
+        LANG_GERMAN => Lang::De,
+        LANG_FRENCH => Lang::Fr,
+        LANG_SPANISH => Lang::Es,
+        LANG_CHINESE => match sub {
+            SUBLANG_CHINESE_TRADITIONAL | SUBLANG_CHINESE_HONGKONG | SUBLANG_CHINESE_MACAU => {
+                Lang::ZhTw
+            }
+            _ => Lang::ZhCn,
+        },
+        _ => Lang::En,
+    }
+}
+
+/// The language the user runs the desktop in.
+#[cfg(windows)]
+pub fn detect() -> Lang {
+    use windows_sys::Win32::Globalization::GetUserDefaultUILanguage;
+    // SAFETY: plain call without arguments.
+    from_langid(unsafe { GetUserDefaultUILanguage() })
+}
+
+/// The language the user runs the desktop in.
+#[cfg(not(windows))]
+pub fn detect() -> Lang {
+    from_env(|var| std::env::var(var).ok())
+}
+
+static CURRENT: AtomicU8 = AtomicU8::new(0);
+
+/// Makes `lang` the language `tr` answers in.
+pub fn set(lang: Lang) {
+    CURRENT.store(lang as u8, Ordering::Relaxed);
+}
+
+/// The language set last; English before any `set`.
+pub fn current() -> Lang {
+    Lang::from_index(CURRENT.load(Ordering::Relaxed))
+}
+
+/// The text of `key` in the current language.
+pub fn tr(key: Key) -> &'static str {
+    key.text(current())
+}
+
+/// Puts values into the `{name}` places of a text.
+pub fn fill(text: &str, values: &[(&str, &dyn std::fmt::Display)]) -> String {
+    let mut out = text.to_string();
+    for (name, value) in values {
+        out = out.replace(&format!("{{{name}}}"), &value.to_string());
+    }
+    out
+}
+
+macro_rules! texts {
+    ($(
+        $(#[$doc:meta])*
+        $key:ident => [$en:expr, $ko:expr, $ja:expr, $zh_cn:expr, $zh_tw:expr, $de:expr, $fr:expr, $es:expr $(,)?],
+    )*) => {
+        /// A text of the tray or the settings window. Values go into
+        /// `{name}` places with `fill`.
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+        pub enum Key {
+            $($(#[$doc])* $key,)*
+        }
+
+        impl Key {
+            pub const ALL: &[Key] = &[$(Key::$key,)*];
+
+            /// The text in `lang`.
+            pub fn text(self, lang: Lang) -> &'static str {
+                let all: [&'static str; 8] = match self {
+                    $(Key::$key => [$en, $ko, $ja, $zh_cn, $zh_tw, $de, $fr, $es],)*
+                };
+                all[lang.index()]
+            }
+        }
+    };
+}
+
+texts! {
+    // The tray: states, menu and the lines below the tooltip title.
+
+    StateWaiting => [
+        "Waiting for client",
+        "클라이언트 기다리는 중",
+        "クライアント待機中",
+        "等待客户端",
+        "等待用戶端",
+        "Warte auf Client",
+        "En attente du client",
+        "Esperando al cliente",
+    ],
+    StateConnected => [
+        "Connected",
+        "연결됨",
+        "接続済み",
+        "已连接",
+        "已連線",
+        "Verbunden",
+        "Connecté",
+        "Conectado",
+    ],
+    StateUnreachable => [
+        "Upstream unreachable",
+        "서버에 연결할 수 없음",
+        "サーバーに接続できません",
+        "无法连接服务器",
+        "無法連線伺服器",
+        "Server nicht erreichbar",
+        "Serveur injoignable",
+        "Servidor inaccesible",
+    ],
+    StateConfigError => [
+        "Config error",
+        "설정 오류",
+        "設定エラー",
+        "配置错误",
+        "設定錯誤",
+        "Konfigurationsfehler",
+        "Erreur de configuration",
+        "Error de configuración",
+    ],
+    MenuSettings => [
+        "Settings...",
+        "설정...",
+        "設定...",
+        "设置...",
+        "設定...",
+        "Einstellungen...",
+        "Paramètres...",
+        "Configuración...",
+    ],
+    MenuTrace => [
+        "Record trace",
+        "트레이스 기록",
+        "トレースを記録",
+        "记录跟踪",
+        "記錄追蹤",
+        "Trace aufzeichnen",
+        "Enregistrer une trace",
+        "Grabar traza",
+    ],
+    MenuReconnectClipboard => [
+        "Reconnect clipboard",
+        "클립보드 다시 연결",
+        "クリップボードを再接続",
+        "重新连接剪贴板",
+        "重新連線剪貼簿",
+        "Zwischenablage neu verbinden",
+        "Reconnecter le presse-papiers",
+        "Reconectar el portapapeles",
+    ],
+    MenuQuit => [
+        "Quit",
+        "종료",
+        "終了",
+        "退出",
+        "結束",
+        "Beenden",
+        "Quitter",
+        "Salir",
+    ],
+    /// `{signal}`: what adaptive mode measures.
+    LineSignal => [
+        "Signal: {signal}",
+        "측정 대상: {signal}",
+        "計測対象: {signal}",
+        "监测对象：{signal}",
+        "監測對象：{signal}",
+        "Signal: {signal}",
+        "Signal : {signal}",
+        "Señal: {signal}",
+    ],
+    /// `{file}`: the trace being recorded.
+    LineTrace => [
+        "Trace: {file}",
+        "트레이스: {file}",
+        "トレース: {file}",
+        "跟踪：{file}",
+        "追蹤：{file}",
+        "Trace: {file}",
+        "Trace : {file}",
+        "Traza: {file}",
+    ],
+    /// `{error}`: the error itself stays in English.
+    LineError => [
+        "Error: {error}",
+        "오류: {error}",
+        "エラー: {error}",
+        "错误：{error}",
+        "錯誤：{error}",
+        "Fehler: {error}",
+        "Erreur : {error}",
+        "Error: {error}",
+    ],
+    ClipOff => [
+        "Clipboard: off",
+        "클립보드: 꺼짐",
+        "クリップボード: オフ",
+        "剪贴板：关闭",
+        "剪貼簿：關閉",
+        "Zwischenablage: aus",
+        "Presse-papiers : désactivé",
+        "Portapapeles: desactivado",
+    ],
+    ClipOpening => [
+        "Clipboard: opening",
+        "클립보드: 여는 중",
+        "クリップボード: 接続中",
+        "剪贴板：正在打开",
+        "剪貼簿：正在開啟",
+        "Zwischenablage: wird geöffnet",
+        "Presse-papiers : ouverture",
+        "Portapapeles: abriendo",
+    ],
+    ClipWaiting => [
+        "Clipboard: waiting for permission",
+        "클립보드: 허용 기다리는 중",
+        "クリップボード: 許可待ち",
+        "剪贴板：等待授权",
+        "剪貼簿：等待授權",
+        "Zwischenablage: wartet auf Erlaubnis",
+        "Presse-papiers : en attente d'autorisation",
+        "Portapapeles: esperando permiso",
+    ],
+    ClipReady => [
+        "Clipboard: ready",
+        "클립보드: 사용 가능",
+        "クリップボード: 準備完了",
+        "剪贴板：就绪",
+        "剪貼簿：就緒",
+        "Zwischenablage: bereit",
+        "Presse-papiers : prêt",
+        "Portapapeles: listo",
+    ],
+    /// `{why}` stays in English.
+    ClipReconnecting => [
+        "Clipboard: reconnecting: {why}",
+        "클립보드: 다시 연결하는 중: {why}",
+        "クリップボード: 再接続中: {why}",
+        "剪贴板：正在重新连接：{why}",
+        "剪貼簿：正在重新連線：{why}",
+        "Zwischenablage: verbindet neu: {why}",
+        "Presse-papiers : reconnexion : {why}",
+        "Portapapeles: reconectando: {why}",
+    ],
+    /// `{why}` stays in English.
+    ClipStopped => [
+        "Clipboard: stopped: {why}",
+        "클립보드: 멈춤: {why}",
+        "クリップボード: 停止: {why}",
+        "剪贴板：已停止：{why}",
+        "剪貼簿：已停止：{why}",
+        "Zwischenablage: angehalten: {why}",
+        "Presse-papiers : arrêté : {why}",
+        "Portapapeles: detenido: {why}",
+    ],
+
+    // The settings window.
+
+    WindowTitle => [
+        "synergy-middle settings",
+        "synergy-middle 설정",
+        "synergy-middle の設定",
+        "synergy-middle 设置",
+        "synergy-middle 設定",
+        "synergy-middle-Einstellungen",
+        "Paramètres de synergy-middle",
+        "Configuración de synergy-middle",
+    ],
+    SectionGeneral => [
+        "General",
+        "일반",
+        "全般",
+        "常规",
+        "一般",
+        "Allgemein",
+        "Général",
+        "General",
+    ],
+    LanguageSummary => [
+        "Language of the settings window and the tray.",
+        "설정 창과 트레이의 언어.",
+        "設定ウィンドウとトレイの言語。",
+        "设置窗口和托盘的语言。",
+        "設定視窗和系統匣的語言。",
+        "Sprache des Einstellungsfensters und der Leiste.",
+        "Langue de cette fenêtre et de la barre.",
+        "Idioma de esta ventana y de la bandeja.",
+    ],
+    SectionConnection => [
+        "Connection",
+        "연결",
+        "接続",
+        "连接",
+        "連線",
+        "Verbindung",
+        "Connexion",
+        "Conexión",
+    ],
+    SectionCursor => [
+        "Cursor",
+        "커서",
+        "カーソル",
+        "光标",
+        "游標",
+        "Cursor",
+        "Curseur",
+        "Cursor",
+    ],
+    SectionClipboard => [
+        "Clipboard",
+        "클립보드",
+        "クリップボード",
+        "剪贴板",
+        "剪貼簿",
+        "Zwischenablage",
+        "Presse-papiers",
+        "Portapapeles",
+    ],
+    UpstreamSummary => [
+        "The Synergy server, as HOST:PORT.",
+        "Synergy 서버, HOST:PORT 형식.",
+        "Synergy サーバー (HOST:PORT)。",
+        "Synergy 服务器，格式为 HOST:PORT。",
+        "Synergy 伺服器，格式為 HOST:PORT。",
+        "Der Synergy-Server, als HOST:PORT.",
+        "Le serveur Synergy, au format HOST:PORT.",
+        "El servidor Synergy, como HOST:PORT.",
+    ],
+    ListenSummary => [
+        "Point the Synergy client here.",
+        "Synergy 클라이언트가 여기로 접속하게 하세요.",
+        "Synergy クライアントの接続先にします。",
+        "让 Synergy 客户端连接到这里。",
+        "讓 Synergy 用戶端連線到這裡。",
+        "Den Synergy-Client hierhin verbinden.",
+        "Faites pointer le client Synergy ici.",
+        "Apunte el cliente Synergy aquí.",
+    ],
+    AdaptiveSummary => [
+        "Follows the client's backlog.",
+        "클라이언트의 밀린 입력에 맞춥니다.",
+        "クライアントの滞留に合わせます。",
+        "根据客户端的积压调整。",
+        "依用戶端的積壓調整。",
+        "Folgt dem Rückstau des Clients.",
+        "Suit le retard du client.",
+        "Sigue la acumulación del cliente.",
+    ],
+    FixedSummary => [
+        "Always the same rate.",
+        "항상 같은 레이트.",
+        "常に同じレート。",
+        "始终使用同一回报率。",
+        "始終使用同一回報率。",
+        "Immer dieselbe Rate.",
+        "Toujours le même taux.",
+        "Siempre la misma tasa.",
+    ],
+    PollingRateSummary => [
+        "Most cursor moves sent per second.",
+        "초당 보내는 최대 커서 이동 수.",
+        "毎秒送るカーソル移動の上限。",
+        "每秒最多发送的光标移动次数。",
+        "每秒最多送出的游標移動次數。",
+        "Höchstzahl Cursorbewegungen pro Sekunde.",
+        "Déplacements du curseur par seconde, au plus.",
+        "Máximo de movimientos del cursor por segundo.",
+    ],
+    MinSummary => [
+        "The lowest rate adaptive mode picks.",
+        "adaptive 모드가 고르는 가장 낮은 레이트.",
+        "adaptive モードが選ぶ最低レート。",
+        "adaptive 模式选用的最低回报率。",
+        "adaptive 模式選用的最低回報率。",
+        "Die niedrigste Rate, die adaptive wählt.",
+        "Le taux le plus bas que choisit adaptive.",
+        "La tasa más baja que elige adaptive.",
+    ],
+    MaxSummary => [
+        "The highest rate adaptive mode picks.",
+        "adaptive 모드가 고르는 가장 높은 레이트.",
+        "adaptive モードが選ぶ最高レート。",
+        "adaptive 模式选用的最高回报率。",
+        "adaptive 模式選用的最高回報率。",
+        "Die höchste Rate, die adaptive wählt.",
+        "Le taux le plus haut que choisit adaptive.",
+        "La tasa más alta que elige adaptive.",
+    ],
+    SmoothingSummary => [
+        "Evens out bursts, up to two ticks late.",
+        "몰린 이동을 고르게, 최대 두 틱 늦게.",
+        "まとまった移動を均等に、最大 2 ティック遅れ。",
+        "均匀分摊成批的移动，最多延后两个周期。",
+        "平均分攤成批的移動，最多延後兩個週期。",
+        "Glättet Schübe, bis zu zwei Takte später.",
+        "Lisse les rafales, deux cycles de retard au plus.",
+        "Suaviza las ráfagas, hasta dos ciclos tarde.",
+    ],
+    ClipboardSummary => [
+        "Text, HTML and images, via the portal.",
+        "텍스트, HTML, 이미지를 포털로.",
+        "テキスト、HTML、画像をポータル経由で。",
+        "通过门户共享文本、HTML 和图片。",
+        "透過入口共用文字、HTML 和圖片。",
+        "Text, HTML und Bilder über das Portal.",
+        "Texte, HTML et images, via le portail.",
+        "Texto, HTML e imágenes, por el portal.",
+    ],
+    LanguageHelp => [
+        "The language of the tray menu and this window: the system language, or the one picked here. The log and the config file stay in English. Korean, Japanese and Chinese use a font installed on the system.",
+        "트레이 메뉴와 이 창의 언어입니다. 시스템 언어를 따르거나 여기서 고른 언어를 씁니다. 로그와 설정 파일은 영어 그대로입니다. 한국어·일본어·중국어는 시스템에 깔린 글꼴을 씁니다.",
+        "トレイメニューとこのウィンドウの言語です。システムの言語か、ここで選んだ言語を使います。ログと設定ファイルは英語のままです。日本語・韓国語・中国語はシステムにあるフォントを使います。",
+        "托盘菜单和本窗口的语言：跟随系统，或使用此处所选的语言。日志和配置文件保持英文。中文、日文和韩文使用系统中已安装的字体。",
+        "系統匣選單和本視窗的語言：跟隨系統，或使用此處所選的語言。記錄檔和設定檔維持英文。中文、日文和韓文使用系統中已安裝的字型。",
+        "Die Sprache des Tray-Menüs und dieses Fensters: die Systemsprache oder die hier gewählte. Protokoll und Konfigurationsdatei bleiben englisch. Koreanisch, Japanisch und Chinesisch nutzen eine auf dem System installierte Schrift.",
+        "La langue du menu de la barre et de cette fenêtre : celle du système, ou celle choisie ici. Le journal et le fichier de configuration restent en anglais. Le coréen, le japonais et le chinois utilisent une police installée sur le système.",
+        "El idioma del menú de la bandeja y de esta ventana: el del sistema o el elegido aquí. El registro y el archivo de configuración quedan en inglés. El coreano, el japonés y el chino usan una fuente instalada en el sistema.",
+    ],
+    CopyHelp => [
+        "Copy the whole log",
+        "로그 전체 복사",
+        "ログ全体をコピー",
+        "复制全部日志",
+        "複製全部記錄",
+        "Das ganze Protokoll kopieren",
+        "Copier tout le journal",
+        "Copiar todo el registro",
+    ],
+    UpstreamHelp => [
+        "Your Synergy server (the computer the mouse is plugged into), as HOST:PORT.",
+        "Synergy 서버(마우스가 꽂힌 컴퓨터)를 HOST:PORT 형식으로 적습니다.",
+        "Synergy サーバー(マウスがつながっているコンピューター)を HOST:PORT 形式で指定します。",
+        "Synergy 服务器（连接鼠标的那台电脑），格式为 HOST:PORT。",
+        "Synergy 伺服器（接著滑鼠的那台電腦），格式為 HOST:PORT。",
+        "Ihr Synergy-Server (der Computer, an dem die Maus hängt), als HOST:PORT.",
+        "Votre serveur Synergy (l'ordinateur auquel la souris est branchée), au format HOST:PORT.",
+        "Su servidor Synergy (el equipo al que está conectado el ratón), como HOST:PORT.",
+    ],
+    ListenHelp => [
+        "Where the local Synergy client connects, as IP:PORT. Point the client's server address here.",
+        "이 컴퓨터의 Synergy 클라이언트가 접속할 주소(IP:PORT)입니다. 클라이언트의 서버 주소를 여기로 지정하세요.",
+        "このコンピューターの Synergy クライアントが接続するアドレス(IP:PORT)です。クライアントのサーバーアドレスをここに設定してください。",
+        "本机 Synergy 客户端要连接的地址，格式为 IP:PORT。请把客户端的服务器地址设为这里。",
+        "本機 Synergy 用戶端要連線的位址，格式為 IP:PORT。請將用戶端的伺服器位址設為這裡。",
+        "Wohin sich der lokale Synergy-Client verbindet, als IP:PORT. Tragen Sie diese Adresse im Client als Serveradresse ein.",
+        "L'adresse à laquelle le client Synergy local se connecte, au format IP:PORT. Indiquez-la comme adresse du serveur dans le client.",
+        "Dónde se conecta el cliente Synergy local, como IP:PORT. Use esta dirección como dirección del servidor en el cliente.",
+    ],
+    PollingRateHelp => [
+        "Most cursor moves per second passed to the client. Of the moves in between only the newest is sent.",
+        "클라이언트로 보내는 초당 최대 커서 이동 수입니다. 그사이에 들어온 이동은 가장 최근 것만 보냅니다.",
+        "クライアントへ送るカーソル移動の毎秒の上限です。その間に届いた移動は最新のものだけを送ります。",
+        "每秒最多向客户端传递的光标移动次数。其间到达的移动只发送最新的一次。",
+        "每秒最多傳給用戶端的游標移動次數。其間到達的移動只送出最新的一次。",
+        "Höchstzahl der Cursorbewegungen pro Sekunde, die an den Client gehen. Von den Bewegungen dazwischen wird nur die neueste gesendet.",
+        "Nombre maximal de déplacements du curseur transmis au client par seconde. Parmi les déplacements intermédiaires, seul le plus récent est envoyé.",
+        "Máximo de movimientos del cursor por segundo que se pasan al cliente. De los movimientos intermedios solo se envía el más reciente.",
+    ],
+    /// `{tick_ms}`, `{verdict_s}`, `{min_drop}`, `{max_drop}`, `{raise}`:
+    /// the numbers `adapt` uses.
+    AdaptiveHelp => [
+        "Finds the Synergy client and the desktop it feeds by itself (Linux). Measures the backlog every {tick_ms} ms and decides after every {verdict_s} s of cursor motion: a backlog lowers the rate by {min_drop}-{max_drop}%, none raises it by {raise}%. Any whole Hz between min and max can be used.",
+        "Synergy 클라이언트와 그 클라이언트가 입력을 넘기는 데스크톱을 스스로 찾습니다(Linux). {tick_ms} ms마다 밀린 입력을 재고, 커서가 {verdict_s}초 움직일 때마다 판단합니다. 밀림이 있으면 레이트를 {min_drop}-{max_drop}% 낮추고, 없으면 {raise}% 올립니다. 최소와 최대 사이의 정수 Hz는 모두 쓸 수 있습니다.",
+        "Synergy クライアントと、その入力を受け取るデスクトップを自動で見つけます(Linux)。{tick_ms} ms ごとに入力の滞留を測り、カーソルが {verdict_s} 秒動くたびに判定します。滞留があればレートを {min_drop}-{max_drop}% 下げ、なければ {raise}% 上げます。最小と最大の間の整数 Hz はどれでも使えます。",
+        "自动找到 Synergy 客户端及其所驱动的桌面（Linux）。每 {tick_ms} ms 测量一次积压，光标每移动 {verdict_s} 秒判定一次：有积压则把回报率降低 {min_drop}-{max_drop}%，没有则提高 {raise}%。最低与最高之间的任意整数 Hz 都可使用。",
+        "自動找到 Synergy 用戶端及其驅動的桌面（Linux）。每 {tick_ms} ms 測量一次積壓，游標每移動 {verdict_s} 秒判定一次：有積壓就把回報率降低 {min_drop}-{max_drop}%，沒有則提高 {raise}%。最低與最高之間的任何整數 Hz 都可使用。",
+        "Findet den Synergy-Client und den Desktop, den er beliefert, selbst (Linux). Misst den Rückstau alle {tick_ms} ms und entscheidet nach jeweils {verdict_s} s Cursorbewegung: Ein Rückstau senkt die Rate um {min_drop}-{max_drop} %, keiner hebt sie um {raise} %. Jeder ganze Hz-Wert zwischen Minimum und Maximum ist möglich.",
+        "Trouve seul le client Synergy et le bureau qu'il alimente (Linux). Mesure le retard toutes les {tick_ms} ms et décide après chaque {verdict_s} s de mouvement du curseur : un retard baisse le taux de {min_drop}-{max_drop} %, aucun le relève de {raise} %. Toute valeur entière en Hz entre le minimum et le maximum est possible.",
+        "Encuentra por sí mismo el cliente Synergy y el escritorio al que alimenta (Linux). Mide la acumulación cada {tick_ms} ms y decide tras cada {verdict_s} s de movimiento del cursor: una acumulación baja la tasa un {min_drop}-{max_drop} %, ninguna la sube un {raise} %. Se puede usar cualquier valor entero de Hz entre el mínimo y el máximo.",
+    ],
+    FixedHelp => [
+        "Always uses polling_rate.",
+        "항상 폴링 레이트 값을 그대로 씁니다.",
+        "常にポーリングレートの値をそのまま使います。",
+        "始终使用设定的回报率。",
+        "始終使用設定的回報率。",
+        "Verwendet immer die eingestellte Abfragerate.",
+        "Utilise toujours le taux d'interrogation choisi.",
+        "Usa siempre la tasa de sondeo elegida.",
+    ],
+    RangeHelp => [
+        "The range adaptive mode moves within, in whole Hz.",
+        "adaptive 모드가 레이트를 고르는 범위입니다(정수 Hz).",
+        "adaptive モードがレートを選ぶ範囲です(整数 Hz)。",
+        "adaptive 模式调整回报率的范围，以整数 Hz 计。",
+        "adaptive 模式調整回報率的範圍，以整數 Hz 計。",
+        "Der Bereich, in dem der Modus adaptive die Rate wählt, in ganzen Hz.",
+        "La plage dans laquelle le mode adaptive choisit le taux, en Hz entiers.",
+        "El rango en el que el modo adaptive elige la tasa, en Hz enteros.",
+    ],
+    SmoothingLabel => [
+        "Smooth out network jitter",
+        "네트워크 지터 완화",
+        "ジッターを平滑化",
+        "平滑网络抖动",
+        "平滑網路抖動",
+        "Netzwerk-Jitter glätten",
+        "Lisser la gigue réseau",
+        "Suavizar el jitter de red",
+    ],
+    SmoothingHelp => [
+        "Spreads moves the network delivers bunched up evenly over the ticks instead of sending only the newest. Only while moves come bunched is the cursor held back, by up to two ticks (2 ms at 1000 Hz); while they come evenly there is no delay.",
+        "네트워크가 몰아서 전달한 이동을 가장 최근 것만 보내지 않고 틱마다 고르게 나눠 보냅니다. 이동이 몰려 올 때만 커서가 최대 두 틱(1000 Hz에서 2 ms) 늦어지고, 고르게 올 때는 지연이 없습니다.",
+        "ネットワークがまとめて届けた移動を、最新のものだけ送るのではなくティックごとに均等に分けて送ります。移動がまとまって届くときだけカーソルが最大 2 ティック(1000 Hz で 2 ms)遅れ、均等に届くときは遅延はありません。",
+        "把网络成批送达的移动均匀分摊到各个周期发送，而不是只发送最新的一次。只有移动成批到达时光标才会最多延后两个周期（1000 Hz 时为 2 ms）；均匀到达时没有延迟。",
+        "把網路成批送達的移動平均分攤到各個週期送出，而不是只送最新的一次。只有移動成批到達時游標才會最多延後兩個週期（1000 Hz 時為 2 ms）；平均到達時沒有延遲。",
+        "Verteilt Bewegungen, die das Netzwerk gebündelt liefert, gleichmäßig auf die Takte, statt nur die neueste zu senden. Nur solange Bewegungen gebündelt ankommen, wird der Cursor um bis zu zwei Takte (2 ms bei 1000 Hz) verzögert; kommen sie gleichmäßig, gibt es keine Verzögerung.",
+        "Répartit régulièrement sur les cycles les déplacements que le réseau livre par paquets, au lieu de n'envoyer que le plus récent. Le curseur n'est retardé que lorsque les déplacements arrivent groupés, de deux cycles au plus (2 ms à 1000 Hz) ; quand ils arrivent régulièrement, il n'y a aucun retard.",
+        "Reparte de forma uniforme entre los ciclos los movimientos que la red entrega agrupados, en lugar de enviar solo el más reciente. Solo mientras los movimientos llegan agrupados se retrasa el cursor, hasta dos ciclos (2 ms a 1000 Hz); cuando llegan de forma uniforme no hay retraso.",
+    ],
+    ClipboardLabel => [
+        "Share the clipboard",
+        "클립보드 공유",
+        "クリップボードを共有",
+        "共享剪贴板",
+        "共用剪貼簿",
+        "Zwischenablage teilen",
+        "Partager le presse-papiers",
+        "Compartir el portapapeles",
+    ],
+    ClipboardHelp => [
+        "Text, HTML and images, both ways, through the desktop portal; the server's size limit applies. The desktop asks once for permission. Files are not shared.",
+        "텍스트, HTML, 이미지를 데스크톱 포털로 양방향 공유합니다. 서버의 크기 제한이 적용됩니다. 데스크톱이 처음 한 번 허용을 묻습니다. 파일은 공유하지 않습니다.",
+        "テキスト、HTML、画像をデスクトップポータル経由で双方向に共有します。サーバーのサイズ上限が適用されます。デスクトップが一度だけ許可を求めます。ファイルは共有しません。",
+        "通过桌面门户双向共享文本、HTML 和图片，受服务器的大小限制。桌面会询问一次授权。不共享文件。",
+        "透過桌面入口雙向共用文字、HTML 和圖片，受伺服器的大小限制。桌面會詢問一次授權。不共用檔案。",
+        "Text, HTML und Bilder in beide Richtungen über das Desktop-Portal; es gilt die Größengrenze des Servers. Der Desktop fragt einmal nach der Erlaubnis. Dateien werden nicht geteilt.",
+        "Texte, HTML et images, dans les deux sens, via le portail du bureau ; la taille maximale du serveur s'applique. Le bureau demande une seule fois l'autorisation. Les fichiers ne sont pas partagés.",
+        "Texto, HTML e imágenes, en ambos sentidos, a través del portal del escritorio; se aplica el límite de tamaño del servidor. El escritorio pide permiso una vez. Los archivos no se comparten.",
+    ],
+    Saved => [
+        "Saved - applied by the running relay within a second",
+        "저장됨 - 실행 중인 중계기가 1초 안에 반영합니다",
+        "保存しました - 実行中のリレーが 1 秒以内に反映します",
+        "已保存 - 运行中的中继会在一秒内生效",
+        "已儲存 - 執行中的中繼會在一秒內套用",
+        "Gespeichert - das laufende Relay übernimmt es innerhalb einer Sekunde",
+        "Enregistré - le relais en cours l'applique en moins d'une seconde",
+        "Guardado - el retransmisor en ejecución lo aplica en menos de un segundo",
+    ],
+    /// Names the `Reload` and `Overwrite` buttons.
+    ChangedOnDisk => [
+        "The config file changed on disk while you were editing. Reload takes its values and drops your edits; Overwrite saves yours over it.",
+        "편집하는 동안 설정 파일이 바뀌었습니다. '다시 읽기'는 파일의 값을 가져오고 편집한 내용을 버립니다. '덮어쓰기'는 편집한 내용을 파일에 저장합니다.",
+        "編集中に設定ファイルが変更されました。「再読み込み」はファイルの値を読み込み、編集内容を破棄します。「上書き」は編集内容をファイルに保存します。",
+        "编辑期间配置文件已在磁盘上被修改。“重新载入”会采用文件中的值并丢弃你的修改；“覆盖”会用你的修改覆盖文件。",
+        "編輯期間設定檔已在磁碟上被修改。「重新載入」會採用檔案中的值並捨棄你的修改；「覆寫」會用你的修改覆寫檔案。",
+        "Die Konfigurationsdatei wurde während der Bearbeitung geändert. „Neu laden“ übernimmt ihre Werte und verwirft Ihre Änderungen; „Überschreiben“ speichert Ihre Werte darüber.",
+        "Le fichier de configuration a changé sur le disque pendant votre modification. « Recharger » reprend ses valeurs et abandonne vos changements ; « Écraser » enregistre les vôtres par-dessus.",
+        "El archivo de configuración cambió en el disco mientras lo editaba. «Recargar» toma sus valores y descarta sus cambios; «Sobrescribir» guarda los suyos encima.",
+    ],
+    Reload => [
+        "Reload",
+        "다시 읽기",
+        "再読み込み",
+        "重新载入",
+        "重新載入",
+        "Neu laden",
+        "Recharger",
+        "Recargar",
+    ],
+    Overwrite => [
+        "Overwrite",
+        "덮어쓰기",
+        "上書き",
+        "覆盖",
+        "覆寫",
+        "Überschreiben",
+        "Écraser",
+        "Sobrescribir",
+    ],
+    QuitRelay => [
+        "Quit synergy-middle",
+        "synergy-middle 종료",
+        "synergy-middle を終了",
+        "退出 synergy-middle",
+        "結束 synergy-middle",
+        "synergy-middle beenden",
+        "Quitter synergy-middle",
+        "Salir de synergy-middle",
+    ],
+    Save => [
+        "Save",
+        "저장",
+        "保存",
+        "保存",
+        "儲存",
+        "Speichern",
+        "Enregistrer",
+        "Guardar",
+    ],
+    Close => [
+        "Close",
+        "닫기",
+        "閉じる",
+        "关闭",
+        "關閉",
+        "Schließen",
+        "Fermer",
+        "Cerrar",
+    ],
+    /// `{state}`: the relay's state.
+    Connection => [
+        "Connection: {state}",
+        "연결: {state}",
+        "接続: {state}",
+        "连接：{state}",
+        "連線：{state}",
+        "Verbindung: {state}",
+        "Connexion : {state}",
+        "Conexión: {state}",
+    ],
+    /// `{hz}`: the rate in use.
+    CurrentRate => [
+        "Current polling rate: {hz} Hz",
+        "현재 폴링 레이트: {hz} Hz",
+        "現在のポーリングレート: {hz} Hz",
+        "当前回报率：{hz} Hz",
+        "目前回報率：{hz} Hz",
+        "Aktuelle Abfragerate: {hz} Hz",
+        "Taux d'interrogation actuel : {hz} Hz",
+        "Tasa de sondeo actual: {hz} Hz",
+    ],
+    /// `{name}`: `Lang::native_name` of the system language.
+    LanguageSystem => [
+        "System ({name})",
+        "시스템 언어 ({name})",
+        "システムの言語 ({name})",
+        "跟随系统（{name}）",
+        "跟隨系統（{name}）",
+        "System ({name})",
+        "Système ({name})",
+        "Sistema ({name})",
+    ],
+    LogTitle => [
+        "Log",
+        "로그",
+        "ログ",
+        "日志",
+        "記錄檔",
+        "Protokoll",
+        "Journal",
+        "Registro",
+    ],
+    Copy => [
+        "Copy",
+        "복사",
+        "コピー",
+        "复制",
+        "複製",
+        "Kopieren",
+        "Copier",
+        "Copiar",
+    ],
+    NoLogFile => [
+        "No log file: HOME is not set.",
+        "로그 파일이 없습니다: HOME이 설정되지 않았습니다.",
+        "ログファイルがありません: HOME が設定されていません。",
+        "没有日志文件：未设置 HOME。",
+        "沒有記錄檔：未設定 HOME。",
+        "Keine Protokolldatei: HOME ist nicht gesetzt.",
+        "Pas de fichier journal : HOME n'est pas défini.",
+        "No hay archivo de registro: HOME no está definido.",
+    ],
+    NoLogYet => [
+        "No log yet. The relay writes it once it runs.",
+        "아직 로그가 없습니다. 중계기가 실행되면 기록합니다.",
+        "ログはまだありません。リレーが動き出すと書き込みます。",
+        "还没有日志。中继运行后会写入。",
+        "還沒有記錄。中繼執行後會寫入。",
+        "Noch kein Protokoll. Das Relay schreibt es, sobald es läuft.",
+        "Pas encore de journal. Le relais l'écrit dès qu'il tourne.",
+        "Aún no hay registro. El retransmisor lo escribe en cuanto se ejecuta.",
+    ],
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn system_language_from_locale_variables() {
+        let env = |pairs: &'static [(&'static str, &'static str)]| {
+            move |var: &str| {
+                pairs
+                    .iter()
+                    .find(|(k, _)| *k == var)
+                    .map(|(_, v)| v.to_string())
+            }
+        };
+        for (vars, want) in [
+            (&[("LANG", "ko_KR.UTF-8")][..], Lang::Ko),
+            (&[("LANG", "ja_JP.eucJP")], Lang::Ja),
+            (&[("LANG", "zh_CN.UTF-8")], Lang::ZhCn),
+            (&[("LANG", "zh_SG")], Lang::ZhCn),
+            (&[("LANG", "zh_TW.UTF-8")], Lang::ZhTw),
+            (&[("LANG", "zh_HK.UTF-8")], Lang::ZhTw),
+            (&[("LANG", "zh")], Lang::ZhCn),
+            (&[("LANG", "de_AT.UTF-8")], Lang::De),
+            (&[("LANG", "fr_FR@euro")], Lang::Fr),
+            (&[("LANG", "es_MX.UTF-8")], Lang::Es),
+            (&[("LANG", "en_GB.UTF-8")], Lang::En),
+            (&[("LANG", "pt_BR.UTF-8")], Lang::En),
+            (&[("LANG", "C")], Lang::En),
+            (&[("LANG", "C.UTF-8")], Lang::En),
+            (&[("LANG", "POSIX")], Lang::En),
+            (&[], Lang::En),
+            (
+                &[("LANG", "ko_KR.UTF-8"), ("LC_MESSAGES", "de_DE.UTF-8")],
+                Lang::De,
+            ),
+            (
+                &[
+                    ("LANG", "ko_KR.UTF-8"),
+                    ("LC_MESSAGES", "de_DE.UTF-8"),
+                    ("LC_ALL", "ja_JP.UTF-8"),
+                ],
+                Lang::Ja,
+            ),
+            (&[("LANG", "ko_KR.UTF-8"), ("LC_ALL", "")], Lang::Ko),
+            (&[("LANG", "ko_KR.UTF-8"), ("LC_ALL", "C")], Lang::Ko),
+            (
+                &[("LANG", "fr_FR.UTF-8"), ("LC_MESSAGES", "POSIX")],
+                Lang::Fr,
+            ),
+            (
+                &[("LANG", "ko_KR.UTF-8"), ("LC_ALL", "pt_PT.UTF-8")],
+                Lang::En,
+            ),
+        ] {
+            assert_eq!(from_env(env(vars)), want, "{vars:?}");
+        }
+    }
+
+    #[test]
+    fn windows_language_ids() {
+        for (id, want) in [
+            (0x0409, Lang::En),
+            (0x0809, Lang::En),
+            (0x0412, Lang::Ko),
+            (0x0411, Lang::Ja),
+            (0x0804, Lang::ZhCn),
+            (0x1004, Lang::ZhCn),
+            (0x0404, Lang::ZhTw),
+            (0x0c04, Lang::ZhTw),
+            (0x1404, Lang::ZhTw),
+            (0x0407, Lang::De),
+            (0x0c07, Lang::De),
+            (0x040c, Lang::Fr),
+            (0x0c0a, Lang::Es),
+            (0x0416, Lang::En),
+        ] {
+            assert_eq!(from_langid(id), want, "{id:#06x}");
+        }
+    }
+
+    #[test]
+    fn choices_parse_exactly() {
+        assert_eq!(parse_choice("language", "auto"), Ok(Choice::Auto));
+        for l in Lang::ALL {
+            assert_eq!(parse_choice("language", l.code()), Ok(Choice::Lang(l)));
+            assert_eq!(Choice::Lang(l).as_str(), l.code());
+        }
+        assert_eq!(
+            parse_choice("language", "zh-TW"),
+            Ok(Choice::Lang(Lang::ZhTw))
+        );
+        for bad in [
+            "", "Auto", "EN", "kr", "zh", "zh_CN", "zh-cn", "pt", "ko_KR",
+        ] {
+            assert_eq!(
+                parse_choice("--language", bad),
+                Err(format!(
+                    "--language must be one of auto, en, ko, ja, zh-CN, zh-TW, de, fr, es, got {bad}"
+                ))
+            );
+        }
+        assert_eq!(Choice::Lang(Lang::Fr).resolve(), Lang::Fr);
+    }
+
+    #[test]
+    fn every_text_has_every_language() {
+        for &key in Key::ALL {
+            let en = key.text(Lang::En);
+            let places: Vec<&str> = en.match_indices('{').map(|(i, _)| &en[i..]).collect();
+            for lang in Lang::ALL {
+                let text = key.text(lang);
+                assert!(!text.trim().is_empty(), "{key:?} {lang:?}");
+                assert!(
+                    !text.contains('\u{2014}'),
+                    "{key:?} {lang:?} has an em dash"
+                );
+                for place in &places {
+                    let name = &place[..=place.find('}').unwrap()];
+                    assert!(text.contains(name), "{key:?} {lang:?} lacks {name}");
+                }
+            }
+        }
+        assert_ne!(Key::Save.text(Lang::Ko), Key::Save.text(Lang::En));
+        assert_eq!(Key::StateConnected.text(Lang::ZhTw), "已連線");
+    }
+
+    #[test]
+    fn fill_puts_values_in_places() {
+        assert_eq!(
+            fill(
+                Key::AdaptiveHelp.text(Lang::Ko),
+                &[
+                    ("tick_ms", &4),
+                    ("verdict_s", &0.5),
+                    ("min_drop", &5),
+                    ("max_drop", &30),
+                    ("raise", &10)
+                ]
+            ),
+            "Synergy 클라이언트와 그 클라이언트가 입력을 넘기는 데스크톱을 스스로 찾습니다(Linux). \
+             4 ms마다 밀린 입력을 재고, 커서가 0.5초 움직일 때마다 판단합니다. 밀림이 있으면 레이트를 \
+             5-30% 낮추고, 없으면 10% 올립니다. 최소와 최대 사이의 정수 Hz는 모두 쓸 수 있습니다."
+        );
+        assert_eq!(fill("{a} {b} {a}", &[("a", &1), ("b", &"x")]), "1 x 1");
+    }
+
+    #[test]
+    fn the_global_language_follows_set() {
+        set(Lang::Ja);
+        assert_eq!(current(), Lang::Ja);
+        assert_eq!(tr(Key::MenuQuit), "終了");
+        set(Lang::En);
+        assert_eq!(tr(Key::MenuQuit), "Quit");
+    }
+
+    #[test]
+    fn native_names_and_codes_are_distinct() {
+        let mut codes: Vec<_> = Lang::ALL.iter().map(|l| l.code()).collect();
+        codes.sort();
+        codes.dedup();
+        assert_eq!(codes.len(), 8);
+        assert_eq!(Lang::ZhCn.native_name(), "简体中文");
+        assert!(Lang::Ko.needs_cjk_font() && !Lang::De.needs_cjk_font());
+        assert_eq!(choices_list(), "auto, en, ko, ja, zh-CN, zh-TW, de, fr, es");
+    }
+}

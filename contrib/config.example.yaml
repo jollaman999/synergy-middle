@@ -51,3 +51,10 @@ smoothing: true
 # clipboard size limit applies. The desktop asks once for permission when the
 # relay starts. Files are not shared. Off, clipboard messages pass unchanged.
 clipboard: true
+
+# language: the language of the tray menu and the settings window: auto (the
+# system language) or one of en, ko, ja, zh-CN, zh-TW, de, fr, es. Korean,
+# Japanese and Chinese need a font for them installed on the system; without
+# one the settings window stays in English. The log and this file stay in
+# English.
+language: auto
