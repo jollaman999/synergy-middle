@@ -6,6 +6,8 @@ pub mod config;
 pub mod detect;
 pub mod diag;
 pub mod frame;
+#[cfg(target_os = "linux")]
+pub mod portal_clip;
 pub mod relay;
 pub mod resample;
 pub mod rt;
