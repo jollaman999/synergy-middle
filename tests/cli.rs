@@ -73,7 +73,7 @@ fn old_key_exits_2() {
 fn adaptive_rate_outside_the_range_exits_2() {
     let (code, err) = run(
         "range",
-        Some("upstream: 192.0.2.10:24800\nmode: adaptive\npolling_rate: 4000\n"),
+        Some("upstream: 192.0.2.10:24800\nmode: adaptive\npolling_rate: 125\n"),
         &[],
     );
     assert_eq!(code, Some(2), "{err}");
