@@ -64,7 +64,7 @@ Windows 서버 참고: "포인터 정확도 향상" 이 켜져 있으면, 저희
 - 클라이언트 → 서버: 클립보드(아래)를 빼고 그대로 복사합니다.
 - 네트워크가 잠깐 막혔다 풀리며 몰려온 이동은 가장 최신 하나로 줄어듭니다.
   밀린 이동을 다시 재생하지 않고 커서가 있어야 할 자리로 바로 갑니다.
-- 자동 조절 모드(Linux 기본, Windows·macOS 는 `mode: adaptive` 로 켬): 25ms 마다 클라이언트 입력 소켓의 데스크톱 쪽 끝에
+- 자동 조절 모드(모든 운영체제의 기본): 25ms 마다 클라이언트 입력 소켓의 데스크톱 쪽 끝에
   쌓인 못 읽은 바이트(Recv-Q)를 읽습니다. Wayland 에서는 libei 소켓의 컴포지터 쪽,
   libei 가 없으면 클라이언트 X 연결의 X 서버 쪽입니다. 따로 설정할 것은 없습니다.
   클라이언트는 중계 포트로 들어온 TCP 연결로, 데스크톱은 `$XDG_RUNTIME_DIR/wayland-N`
@@ -184,11 +184,12 @@ CPU 에 맞는 압축 파일을 내려받습니다(PowerShell 에서 `$env:PROCE
 
 풀고 PowerShell 에서 `install.ps1` 을 실행합니다(`powershell -ExecutionPolicy Bypass -File install.ps1`).
 프로그램을 `%LOCALAPPDATA%\Programs\synergy-middle` 에 복사하고,
-`%APPDATA%\synergy-middle\config.yaml` 을 fixed 모드, `clipboard: false` 로 만들고, 로그인할 때 자동으로
+`%APPDATA%\synergy-middle\config.yaml` 을 예시에서 `clipboard: false` 로 바꿔 만들고, 로그인할 때 자동으로
 띄우고, 시작 메뉴에 "synergy-middle settings" 를 `synergy-middle.ico` 아이콘으로
 넣습니다. `install.ps1 -Uninstall`
-로 지웁니다. Windows 는 fixed 모드로 시작합니다. `mode: adaptive` 로 두면 읽을
-컴포지터 대기열이 없으므로 클라이언트의 답 시간을 잽니다(동작 방식 참고).
+로 지웁니다. 여기서도 자동 조절 모드가 기본입니다. 읽을 컴포지터 대기열이 없으므로
+클라이언트의 답 시간을 잽니다(동작 방식 참고). 예전 install.ps1 이 만든 설정은
+`mode: fixed` 라서 바꾸기 전까지 fixed 로 돕니다.
 
 ### macOS
 
@@ -219,8 +220,8 @@ sh install-mac.sh
 
 macOS 에서는:
 
-- Windows 처럼 fixed 모드로 시작합니다. `mode: adaptive` 로 두면 클라이언트의 답
-  시간을 잽니다(동작 방식 참고).
+- 다른 운영체제처럼 자동 조절 모드가 기본이고, 클라이언트의 답 시간을 잽니다(동작
+  방식 참고).
 - `clipboard` 는 `false` 만 됩니다. macOS 용 Synergy 클라이언트가 클립보드를 직접
   공유합니다.
 - 중계 스레드는 Mach time constraint 정책을 받고(동작 방식 참고), Synergy
@@ -316,7 +317,7 @@ update: notify                 # notify | off, 하루에 한 번 새 릴리스 �
 --config FILE              읽을 YAML 설정 파일
 --listen IP:PORT           로컬 Synergy 클라이언트가 붙을 주소 (기본 127.0.0.1:24800)
 --upstream HOST:PORT       실제 Synergy 서버 (여기나 설정 파일 중 한 곳에 필수)
---mode adaptive|fixed      데스크톱 밀림에 맞춰 레이트 조절, 또는 고정 (기본 adaptive, Windows·macOS 는 fixed)
+--mode adaptive|fixed      데스크톱 밀림에 맞춰 레이트 조절, 또는 고정 (기본 adaptive)
 --polling-rate HZ          클라이언트로 넘기는 커서 이동의 초당 최대 횟수,
                            자동 조절에서는 시작값 (기본 1000)
 --min-polling-rate HZ      자동 조절 최저 레이트 (기본 250)

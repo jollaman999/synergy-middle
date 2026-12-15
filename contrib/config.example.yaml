@@ -34,7 +34,7 @@ polling_rate: 1000
 #   25%, more for a larger share (below 30% only 2 times in a row).
 #   No backlog at all: the rate rises by 10%. After a drop it rises again
 #   only after 3 clean verdicts and stays below the busy rate for 10 verdicts.
-# fixed: always use polling_rate (the default on Windows and macOS).
+# fixed: always use polling_rate.
 mode: adaptive
 
 # The range adaptive mode moves within. min_polling_rate <= polling_rate <=

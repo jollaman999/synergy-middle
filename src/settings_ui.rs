@@ -1251,10 +1251,9 @@ mod tests {
     }
 
     #[test]
-    fn both_modes_are_offered_and_the_default_follows_the_system() {
+    fn both_modes_are_offered_and_adaptive_is_the_default() {
         assert_eq!(modes(), [Mode::Adaptive, Mode::Fixed]);
-        let fixed_first = cfg!(any(windows, target_os = "macos"));
-        assert_eq!(Form::default().mode == Mode::Fixed, fixed_first);
+        assert_eq!(Form::default().mode, Mode::Adaptive);
         let s = form(Mode::Adaptive, 500, 125, 4000).to_settings().unwrap();
         assert_eq!(s.mode, Mode::Adaptive);
         let raw = RawConfig {
@@ -1365,12 +1364,7 @@ mod tests {
         .unwrap();
         let (f, e) = load_form(&path);
         let e = e.unwrap();
-        let want = if config::DEFAULT_MODE == Mode::Fixed {
-            "max_polling_rate is not used in fixed mode"
-        } else {
-            "polling_rate 4000 is outside"
-        };
-        assert!(e.contains(want), "{e}");
+        assert!(e.contains("polling_rate 4000 is outside"), "{e}");
         assert_eq!(f.upstream, "192.0.2.10:24800");
         assert_eq!(f.polling_rate, 4000);
         assert_eq!(f.min_polling_rate, config::DEFAULT_MIN_POLLING_RATE);

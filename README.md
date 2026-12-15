@@ -69,8 +69,8 @@ Turning it off made the pointer speed the same at every polling rate.
 - Client to server: copied unchanged, apart from the clipboard (below).
 - A burst that arrives after a network stall collapses to its newest move, so
   the cursor jumps to where it should be instead of replaying the backlog.
-- Adaptive mode (default on Linux; set `mode: adaptive` on Windows and
-  macOS): every 25 ms the relay reads the unread
+- Adaptive mode (the default on every system): every 25 ms the relay reads
+  the unread
   bytes (Recv-Q) on the desktop's end of the client's input socket: the Wayland
   compositor's end of the libei socket, or without libei the X server's end of
   the client's X connection. Nothing has to be configured: the client is found
@@ -210,13 +210,14 @@ PowerShell prints `AMD64` or `ARM64`):
 Unpack it and run `install.ps1` in PowerShell
 (`powershell -ExecutionPolicy Bypass -File install.ps1`). It copies the
 program to `%LOCALAPPDATA%\Programs\synergy-middle`, creates
-`%APPDATA%\synergy-middle\config.yaml` in fixed mode with `clipboard: false`,
-starts it at login and
+`%APPDATA%\synergy-middle\config.yaml` from the example with `clipboard:
+false`, starts it at login and
 adds a "synergy-middle settings" Start menu entry with the icon from
 `synergy-middle.ico`. `install.ps1 -Uninstall`
-removes it. Windows starts in fixed mode; with `mode: adaptive` the relay
-times the client's answers, as there is no compositor queue to read (see How
-it works).
+removes it. Adaptive mode is the default here too: with no compositor queue
+to read, the relay times the client's answers (see How it works). A config
+made by an older install.ps1 says `mode: fixed` and stays fixed until it is
+changed.
 
 ### macOS
 
@@ -248,8 +249,8 @@ Open, or run `xattr -dr com.apple.quarantine synergy-middle.app` first.
 
 On macOS:
 
-- Fixed mode by default, as on Windows; with `mode: adaptive` the relay times
-  the client's answers (see How it works).
+- Adaptive mode is the default, as everywhere; the relay times the client's
+  answers (see How it works).
 - `clipboard` may only be `false`: the Synergy client for macOS shares the
   clipboard itself.
 - The relay threads get the Mach time constraint policy (see How it works);
@@ -351,7 +352,7 @@ Command line options override the file:
 --config FILE              YAML config file to read
 --listen IP:PORT           where the local Synergy client connects (default 127.0.0.1:24800)
 --upstream HOST:PORT       the real Synergy server (required, here or in the file)
---mode adaptive|fixed      follow the desktop backlog, or keep one rate (default adaptive; Windows, macOS: fixed)
+--mode adaptive|fixed      follow the desktop backlog, or keep one rate (default adaptive)
 --polling-rate HZ          most cursor moves per second sent to the client;
                            the starting rate in adaptive mode (default 1000)
 --min-polling-rate HZ      lowest rate adaptive mode may pick (default 250)

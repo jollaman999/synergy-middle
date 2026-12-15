@@ -13,17 +13,10 @@ $ErrorActionPreference = 'Stop'
 
 # The example is written for Linux; on Windows the Synergy client shares
 # the clipboard itself and the relay refuses clipboard: true.
-function Convert-ToFixedConfig([string]$Text) {
+function Convert-ToWindowsConfig([string]$Text) {
     $out = foreach ($line in ($Text -split "`r?`n")) {
         if ($line -match '^\s*clipboard\s*:') {
             'clipboard: false'
-            continue
-        }
-        if ($line -match '^\s*(min|max)_polling_rate\s*:') {
-            continue
-        }
-        if ($line -match '^\s*mode\s*:') {
-            'mode: fixed'
             continue
         }
         $line
@@ -108,7 +101,7 @@ if (Test-Path -LiteralPath $Conf) {
     Write-Host "kept existing $Conf"
 } else {
     New-Item -ItemType Directory -Force -Path $ConfDir | Out-Null
-    $text = Convert-ToFixedConfig ([IO.File]::ReadAllText($example))
+    $text = Convert-ToWindowsConfig ([IO.File]::ReadAllText($example))
     [IO.File]::WriteAllText($Conf, $text, (New-Object Text.UTF8Encoding $false))
     Write-Host "created $Conf"
 }

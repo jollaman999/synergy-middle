@@ -24,7 +24,7 @@ Rates are in Hz: 125, 250, 500, 1000, 2000, 4000 or 8000.
   --listen IP:PORT           where the local Synergy client connects (default 127.0.0.1:24800)
   --upstream HOST:PORT       the real Synergy server (required, here or in the file)
   --mode adaptive|fixed      follow the desktop backlog, or keep one rate
-                             (default adaptive; Windows and macOS: fixed)
+                             (default adaptive)
   --polling-rate HZ          most cursor moves per second sent to the client;
                              the starting rate in adaptive mode (default 1000)
   --min-polling-rate HZ      lowest rate adaptive mode may pick (default 250)

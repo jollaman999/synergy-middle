@@ -44,7 +44,7 @@ pub const KEYS: [&str; 10] = [
 ];
 
 /// The system this build runs on when it has no clipboard of the relay's
-/// own and starts in fixed mode unless told otherwise; `None` on Linux.
+/// own; `None` on Linux.
 const LIMITED_ON: Option<&str> = if cfg!(windows) {
     Some("Windows")
 } else if cfg!(target_os = "macos") {
@@ -56,10 +56,9 @@ const LIMITED_ON: Option<&str> = if cfg!(windows) {
 /// True where the relay has no clipboard of its own (Windows and macOS).
 pub const NO_CLIPBOARD: bool = LIMITED_ON.is_some();
 
-/// The mode when none is set: adaptive on Linux, fixed on Windows and
-/// macOS, where adaptive mode times the client's answers instead of reading
-/// the desktop's backlog and is chosen by hand.
-pub const DEFAULT_MODE: Mode = Mode::default_for(NO_CLIPBOARD);
+/// The mode when none is set, on every system. Where the desktop's backlog
+/// cannot be read (Windows, macOS) adaptive mode times the client's answers.
+pub const DEFAULT_MODE: Mode = Mode::Adaptive;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
@@ -75,10 +74,6 @@ impl Mode {
             Mode::Adaptive => "adaptive",
             Mode::Fixed => "fixed",
         }
-    }
-
-    const fn default_for(limited: bool) -> Self {
-        if limited { Mode::Fixed } else { Mode::Adaptive }
     }
 }
 
@@ -465,7 +460,7 @@ pub fn resolve(cli: RawConfig, file: RawConfig) -> Result<Settings, String> {
 }
 
 /// `limited` names the system when it has no clipboard of the relay's own
-/// and starts in fixed mode (see `LIMITED_ON`).
+/// (see `LIMITED_ON`).
 fn resolve_on(cli: RawConfig, file: RawConfig, limited: Option<&str>) -> Result<Settings, String> {
     let listen = parse_listen(
         cli.listen
@@ -484,7 +479,7 @@ fn resolve_on(cli: RawConfig, file: RawConfig, limited: Option<&str>) -> Result<
         ));
     }
     let mode = match cli.mode.or(file.mode).as_deref() {
-        None => Mode::default_for(limited.is_some()),
+        None => DEFAULT_MODE,
         Some("adaptive") => Mode::Adaptive,
         Some("fixed") => Mode::Fixed,
         Some(other) => return Err(format!("mode must be adaptive or fixed, got {other}")),
@@ -624,7 +619,7 @@ polling_rate: {rate}
 #   {max_drop}%, more for a larger share (below {strong_pct}% only {busy_run} times in a row).
 #   No backlog at all: the rate rises by {raise_pct}%. After a drop it rises again
 #   only after {clean_after} clean verdicts and stays below the busy rate for {ceiling} verdicts.
-# fixed: always use polling_rate (the default on Windows and macOS).
+# fixed: always use polling_rate.
 mode: {mode}
 
 # The range adaptive mode moves within. min_polling_rate <= polling_rate <=
@@ -1179,10 +1174,10 @@ mod tests {
     }
 
     #[test]
-    fn windows_and_macos_start_fixed_and_have_no_clipboard() {
+    fn windows_and_macos_start_adaptive_and_have_no_clipboard() {
         for system in ["Windows", "macOS"] {
             let s = resolve_on(RawConfig::default(), parse(UP).unwrap(), Some(system)).unwrap();
-            assert_eq!(s.mode, Mode::Fixed);
+            assert_eq!(s.mode, Mode::Adaptive);
             assert!(!s.clipboard);
             let s = resolve_on(
                 RawConfig::default(),
@@ -1205,7 +1200,7 @@ mod tests {
         assert_eq!(load_str(UP).unwrap().mode, Mode::Adaptive);
         assert_eq!(NO_CLIPBOARD, cfg!(any(windows, target_os = "macos")));
         assert_eq!(DEFAULT_CLIPBOARD, !NO_CLIPBOARD);
-        assert_eq!(DEFAULT_MODE == Mode::Fixed, NO_CLIPBOARD);
+        assert_eq!(DEFAULT_MODE, Mode::Adaptive);
     }
 
     #[test]
@@ -1236,7 +1231,7 @@ mod tests {
             resolve(RawConfig::default(), parse(UP).unwrap())
                 .unwrap()
                 .mode,
-            Mode::Fixed
+            Mode::Adaptive
         );
         let p = default_path().unwrap();
         assert!(
@@ -1253,7 +1248,7 @@ mod tests {
             resolve(RawConfig::default(), parse(UP).unwrap())
                 .unwrap()
                 .mode,
-            Mode::Fixed
+            Mode::Adaptive
         );
         let p = default_path().unwrap();
         assert!(p.ends_with("synergy-middle/config.yaml"), "{}", p.display());
