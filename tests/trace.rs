@@ -235,7 +235,16 @@ fn without_trace_nothing_is_written() {
     let relay = start(&d, server(), port, &[]);
     relay_moves(port, 0.5);
     drop(relay);
-    assert!(!d.join("state").exists(), "the state dir was created");
+    let written: Vec<String> = match std::fs::read_dir(d.join("state").join("synergy-middle")) {
+        Ok(dir) => dir
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect(),
+        Err(_) => Vec::new(),
+    };
+    assert!(
+        written.iter().all(|n| n == "synergy-middle.log"),
+        "written to the state dir: {written:?}"
+    );
 }
 
 #[test]
@@ -250,6 +259,8 @@ fn a_trace_file_that_cannot_be_made_stops_the_start() {
         .arg(&bad)
         .env("XDG_CONFIG_HOME", &d)
         .env("APPDATA", &d)
+        .env("XDG_STATE_HOME", d.join("state"))
+        .env("LOCALAPPDATA", d.join("state"))
         .output()
         .unwrap();
     assert_eq!(out.status.code(), Some(1));

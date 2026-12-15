@@ -267,45 +267,6 @@ fn wake_accept(_socket: &TcpListener, addr: SocketAddr) {
     let _ = TcpStream::connect_timeout(&to, Duration::from_secs(1));
 }
 
-/// Size at which the Windows log file is moved to `.1` and started anew.
-pub const LOG_LIMIT: u64 = 1024 * 1024;
-
-/// `path` with `.1` added.
-#[cfg(any(windows, test))]
-fn rotated(path: &Path) -> PathBuf {
-    let mut name = path.as_os_str().to_owned();
-    name.push(".1");
-    PathBuf::from(name)
-}
-
-/// Opens `path` for appending, creating it and its folder if needed.
-#[cfg(any(windows, test))]
-fn open_log(path: &Path) -> io::Result<std::fs::File> {
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
-    std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)
-}
-
-/// When `path` has grown past `limit`, moves it to `path.1` (replacing an
-/// older one) and returns a new, empty file at `path`.
-#[cfg(any(windows, test))]
-fn rotate_if_over(path: &Path, limit: u64) -> io::Result<Option<std::fs::File>> {
-    let size = match std::fs::metadata(path) {
-        Ok(m) => m.len(),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => 0,
-        Err(e) => return Err(e),
-    };
-    if size <= limit {
-        return Ok(None);
-    }
-    std::fs::rename(path, rotated(path))?;
-    open_log(path).map(Some)
-}
-
 /// The console and the log file on Windows, where the program is built for
 /// the windows subsystem and starts without a console.
 #[cfg(windows)]
@@ -321,7 +282,7 @@ pub mod console {
         STD_HANDLE, STD_OUTPUT_HANDLE, SetStdHandle,
     };
 
-    use super::{LOG_LIMIT, open_log, rotate_if_over};
+    use crate::log_file::{self, LIMIT, rotate_if_over};
 
     fn missing(which: STD_HANDLE) -> bool {
         // SAFETY: reads the process's standard handle.
@@ -350,18 +311,6 @@ pub mod console {
         }
     }
 
-    /// `%LOCALAPPDATA%\synergy-middle\synergy-middle.log`.
-    pub fn log_path() -> Option<PathBuf> {
-        match std::env::var_os("LOCALAPPDATA") {
-            Some(dir) if !dir.is_empty() => Some(
-                PathBuf::from(dir)
-                    .join("synergy-middle")
-                    .join("synergy-middle.log"),
-            ),
-            _ => None,
-        }
-    }
-
     /// stderr pointed at the log file. Rust looks the handle up on every
     /// write, so threads already running follow it too.
     pub struct Log {
@@ -374,8 +323,8 @@ pub mod console {
 
     impl Log {
         fn open() -> Option<Self> {
-            let path = log_path()?;
-            let file = open_log(&path).ok()?;
+            let path = log_file::path()?;
+            let file = log_file::open(&path).ok()?;
             // SAFETY: `file` stays open while it is the standard handle.
             unsafe { SetStdHandle(STD_ERROR_HANDLE, file.as_raw_handle()) };
             Some(Self {
@@ -412,9 +361,9 @@ pub mod console {
             Some(log)
         }
 
-        /// Moves the file to `.1` once it passed `LOG_LIMIT`.
+        /// Moves the file to `.1` once it passed `log_file::LIMIT`.
         pub fn rotate(&mut self) {
-            if let Ok(Some(file)) = rotate_if_over(&self.path, LOG_LIMIT) {
+            if let Ok(Some(file)) = rotate_if_over(&self.path, LIMIT) {
                 // SAFETY: `file` stays open while it is the standard handle.
                 unsafe { SetStdHandle(STD_ERROR_HANDLE, file.as_raw_handle()) };
                 self.previous = Some(std::mem::replace(&mut self.file, file));
@@ -914,6 +863,8 @@ impl Drop for SettingsWindow {
 pub fn run(opts: Options) -> ExitCode {
     #[cfg(windows)]
     let log = console::Log::early();
+    #[cfg(target_os = "linux")]
+    let _log = crate::log_file::Tee::stderr();
     let watch_path = opts.config.clone().or_else(config::default_path);
     let mut watch = watch_path.map(|p| Watch::new(p, opts.config.is_some()));
 
@@ -1229,30 +1180,6 @@ mod tests {
             child: Some(child),
         });
         assert!(!proc_dir.exists(), "still running or not reaped");
-    }
-
-    #[test]
-    fn a_log_past_the_limit_moves_to_dot_1() {
-        use std::io::Write;
-        let dir = temp_dir("log");
-        let path = dir.join("sub").join("x.log");
-        let mut open = open_log(&path).unwrap();
-        open.write_all(b"0123456789").unwrap();
-        assert!(rotate_if_over(&path, 10).unwrap().is_none());
-        open.write_all(b"a").unwrap();
-        std::fs::write(rotated(&path), b"older").unwrap();
-        let mut new = rotate_if_over(&path, 10).unwrap().expect("rotated");
-        assert_eq!(std::fs::read(rotated(&path)).unwrap(), b"0123456789a");
-        assert_eq!(std::fs::read(&path).unwrap(), b"");
-        new.write_all(b"b").unwrap();
-        assert_eq!(std::fs::read(&path).unwrap(), b"b");
-        drop((open, new));
-        assert!(
-            rotate_if_over(&dir.join("missing.log"), 10)
-                .unwrap()
-                .is_none()
-        );
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     fn temp_dir(name: &str) -> PathBuf {

@@ -203,8 +203,13 @@ smoothing: true                # true | false, 몰려 올 때 이동을 고르�
 
 ## 로그
 
-Linux 에서는 저널에 남습니다. GNOME 이 자동 시작으로 띄운 것은
-`synergy-middle.desktop`, systemd 서비스와 직접 띄운 것은 `synergy-middle` 이라는
+설정 창 아래쪽에 Synergy 창처럼 로그의 마지막 500줄이 나옵니다. 맨 아래에 있으면
+새 줄을 따라 내려가고, 글을 골라 복사하거나 Copy 단추로 통째로 복사할 수 있습니다.
+
+Linux 에서는 `$XDG_STATE_HOME/synergy-middle/synergy-middle.log` (`XDG_STATE_HOME` 이
+없으면 `~/.local/state/...`) 에 남고, 1MB 를 넘으면 `synergy-middle.log.1` 로
+옮겨집니다. stderr 로도 그대로 나가서 저널에도 남습니다. GNOME 이 자동 시작으로 띄운
+것은 `synergy-middle.desktop`, systemd 서비스와 직접 띄운 것은 `synergy-middle` 이라는
 이름으로 남습니다.
 
 ```sh

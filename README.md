@@ -222,9 +222,15 @@ Command line options override the file:
 
 ## Logs
 
-On Linux the log goes to the journal: GNOME tags what it starts from autostart
-as `synergy-middle.desktop`, and the systemd service and a manual start as
-`synergy-middle`.
+The settings window shows the last 500 lines of the log below the settings,
+as the Synergy window does. It follows new lines while scrolled to the bottom;
+select text or use Copy to copy it.
+
+On Linux the log is written to `$XDG_STATE_HOME/synergy-middle/synergy-middle.log`
+(`~/.local/state/...` when `XDG_STATE_HOME` is not set); past 1 MB it moves to
+`synergy-middle.log.1`. It also still goes to stderr, so the journal keeps it:
+GNOME tags what it starts from autostart as `synergy-middle.desktop`, and the
+systemd service and a manual start as `synergy-middle`.
 
 ```sh
 journalctl --user -t synergy-middle.desktop -t synergy-middle -f

@@ -27,6 +27,8 @@ fn run(name: &str, config: Option<&str>, args: &[&str]) -> (Option<i32>, String)
         .args(args)
         .env("XDG_CONFIG_HOME", &home)
         .env("APPDATA", &home)
+        .env("XDG_STATE_HOME", home.join("state"))
+        .env("LOCALAPPDATA", home.join("state"))
         .output()
         .unwrap();
     (
@@ -68,6 +70,30 @@ fn old_key_exits_2() {
     );
     assert_eq!(code, Some(2), "{err}");
     assert!(err.contains("unknown key \"interval_ms\""), "{err}");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn the_relay_log_goes_to_stderr_and_the_state_folder() {
+    let log = config_home("logfile")
+        .join("state")
+        .join("synergy-middle")
+        .join("synergy-middle.log");
+    let _ = std::fs::remove_file(&log);
+    let (code, err) = run(
+        "logfile",
+        Some("upstream: 192.0.2.10:24800\ninterval_ms: 4\n"),
+        &[],
+    );
+    assert_eq!(code, Some(2), "{err}");
+    assert!(err.contains("unknown key \"interval_ms\""), "{err}");
+    assert_eq!(std::fs::read_to_string(&log).unwrap(), err);
+
+    let state = config_home("logfile-version").join("state");
+    let _ = std::fs::remove_dir_all(&state);
+    let (code, _) = run("logfile-version", None, &["--version"]);
+    assert_eq!(code, Some(0));
+    assert!(!state.exists(), "--version made {}", state.display());
 }
 
 #[test]
@@ -128,6 +154,8 @@ fn upstream_name_resolving_to_listen_is_not_connected() {
         .args(["--upstream", &format!("localhost:{port}")])
         .env("XDG_CONFIG_HOME", &home)
         .env("APPDATA", &home)
+        .env("XDG_STATE_HOME", home.join("state"))
+        .env("LOCALAPPDATA", home.join("state"))
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();

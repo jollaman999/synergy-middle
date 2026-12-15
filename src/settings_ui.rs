@@ -11,6 +11,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use eframe::egui;
 
 use crate::config::{self, Mode, RATES_HZ, RawConfig, Settings};
+use crate::log_view;
 use crate::tray::icon;
 
 pub const TITLE: &str = "synergy-middle settings";
@@ -368,7 +369,11 @@ fn rate_combo(ui: &mut egui::Ui, id: &str, value: &mut u32) {
 impl eframe::App for SettingsApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         egui::CentralPanel::default().show(ui, |ui| {
-            egui::ScrollArea::vertical().show(ui, |ui| self.draw(ui));
+            egui::ScrollArea::vertical()
+                .max_height(ui.available_height() - log_view::MIN_HEIGHT)
+                .show(ui, |ui| self.draw(ui));
+            ui.separator();
+            log_view::show(ui);
         });
     }
 }
@@ -389,7 +394,7 @@ pub fn native_options() -> eframe::NativeOptions {
     eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title(TITLE)
-            .with_inner_size([560.0, 520.0])
+            .with_inner_size([560.0, 780.0])
             .with_icon(window_icon()),
         ..Default::default()
     }

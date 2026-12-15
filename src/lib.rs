@@ -6,6 +6,8 @@ pub mod config;
 pub mod detect;
 pub mod diag;
 pub mod frame;
+pub mod log_file;
+pub mod log_view;
 #[cfg(target_os = "linux")]
 pub mod portal_clip;
 pub mod relay;

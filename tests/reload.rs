@@ -125,6 +125,8 @@ impl Relay {
             .arg(&path)
             .args(args)
             .env("XDG_CONFIG_HOME", &dir)
+            .env("XDG_STATE_HOME", dir.join("state"))
+            .env("LOCALAPPDATA", dir.join("state"))
             .stderr(Stdio::piped())
             .spawn()
             .unwrap();

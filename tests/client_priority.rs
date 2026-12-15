@@ -193,6 +193,7 @@ fn the_client_threads_get_rtkits_nice() {
             .arg("--config")
             .arg(&config)
             .env("XDG_CONFIG_HOME", &dir)
+            .env("XDG_STATE_HOME", dir.join("state"))
             .stderr(Stdio::piped())
             .spawn()
             .unwrap(),
