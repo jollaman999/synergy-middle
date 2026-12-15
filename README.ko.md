@@ -163,8 +163,12 @@ max_polling_rate: 2000
 
 ## 로그
 
+Linux 에서는 저널에 남습니다. GNOME 이 자동 시작으로 띄운 것은
+`synergy-middle.desktop`, systemd 서비스와 직접 띄운 것은 `synergy-middle` 이라는
+이름으로 남습니다.
+
 ```sh
-journalctl --user -u synergy-middle -f
+journalctl --user -t synergy-middle.desktop -t synergy-middle -f
 ```
 
 Windows 에서는 `%LOCALAPPDATA%\synergy-middle\synergy-middle.log` 에 남고, 1MB 를

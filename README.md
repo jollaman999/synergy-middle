@@ -175,8 +175,12 @@ Command line options override the file:
 
 ## Logs
 
+On Linux the log goes to the journal: GNOME tags what it starts from autostart
+as `synergy-middle.desktop`, and the systemd service and a manual start as
+`synergy-middle`.
+
 ```sh
-journalctl --user -u synergy-middle -f
+journalctl --user -t synergy-middle.desktop -t synergy-middle -f
 ```
 
 On Windows the log is `%LOCALAPPDATA%\synergy-middle\synergy-middle.log`; past
