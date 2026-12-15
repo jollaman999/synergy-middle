@@ -252,6 +252,8 @@ Synergy 클라이언트도 마찬가지라 서버와 이 PC 사이의 복사·�
 
 설정 창 아래쪽에 Synergy 창처럼 로그의 마지막 500줄이 나옵니다. 맨 아래에 있으면
 새 줄을 따라 내려가고, 글을 골라 복사하거나 Copy 단추로 통째로 복사할 수 있습니다.
+로그 파일의 줄마다 `[2026-12-15T21:40:02.123] ` 처럼 쓴 때의 현지 시각이 앞에 붙고,
+stderr 와 저널에는 시각 없이 나갑니다.
 
 Linux 에서는 `$XDG_STATE_HOME/synergy-middle/synergy-middle.log` (`XDG_STATE_HOME` 이
 없으면 `~/.local/state/...`) 에 남고, 1MB 를 넘으면 `synergy-middle.log.1` 로

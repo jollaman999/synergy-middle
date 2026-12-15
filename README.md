@@ -275,7 +275,9 @@ the desktop clipboard is not ready, every byte passes unchanged as before.
 
 The settings window shows the last 500 lines of the log below the settings,
 as the Synergy window does. It follows new lines while scrolled to the bottom;
-select text or use Copy to copy it.
+select text or use Copy to copy it. Each line in the log file starts with the
+local time it was written, as `[2026-12-15T21:40:02.123] `; stderr and the
+journal get the lines without it.
 
 On Linux the log is written to `$XDG_STATE_HOME/synergy-middle/synergy-middle.log`
 (`~/.local/state/...` when `XDG_STATE_HOME` is not set); past 1 MB it moves to

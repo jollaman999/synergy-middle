@@ -72,6 +72,23 @@ fn old_key_exits_2() {
     assert!(err.contains("unknown key \"interval_ms\""), "{err}");
 }
 
+/// `text` with the time taken off the front of every line, as
+/// `[2026-12-15T21:40:02.123] `; fails on a line without it.
+#[cfg(target_os = "linux")]
+fn unstamp(text: &str) -> String {
+    text.split_inclusive('\n')
+        .map(|line| {
+            let (stamp, rest) = line.split_at_checked(26).unwrap_or(("", line));
+            let shape: String = stamp
+                .chars()
+                .map(|c| if c.is_ascii_digit() { '9' } else { c })
+                .collect();
+            assert_eq!(shape, "[9999-99-99T99:99:99.999] ", "{line:?}");
+            rest
+        })
+        .collect()
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn the_relay_log_goes_to_stderr_and_the_state_folder() {
@@ -87,7 +104,9 @@ fn the_relay_log_goes_to_stderr_and_the_state_folder() {
     );
     assert_eq!(code, Some(2), "{err}");
     assert!(err.contains("unknown key \"interval_ms\""), "{err}");
-    assert_eq!(std::fs::read_to_string(&log).unwrap(), err);
+    let written = std::fs::read_to_string(&log).unwrap();
+    assert!(!err.contains('['), "{err}");
+    assert_eq!(unstamp(&written), err, "{written}");
 
     let state = config_home("logfile-version").join("state");
     let _ = std::fs::remove_dir_all(&state);

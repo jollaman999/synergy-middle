@@ -277,10 +277,13 @@ fn wake_accept(_socket: &TcpListener, addr: SocketAddr) {
 /// the windows subsystem and starts without a console.
 #[cfg(windows)]
 pub mod console {
-    use std::fs::{File, OpenOptions};
-    use std::io::IsTerminal;
+    use std::fs::OpenOptions;
+    use std::io::{IsTerminal, PipeReader, PipeWriter, Read};
     use std::os::windows::io::{AsRawHandle, IntoRawHandle};
     use std::path::PathBuf;
+    use std::sync::mpsc;
+    use std::thread;
+    use std::time::Duration;
 
     use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
     use windows_sys::Win32::System::Console::{
@@ -288,7 +291,7 @@ pub mod console {
         STD_HANDLE, STD_OUTPUT_HANDLE, SetStdHandle,
     };
 
-    use crate::log_file::{self, LIMIT, rotate_if_over};
+    use crate::log_file::{self, LIMIT};
 
     fn missing(which: STD_HANDLE) -> bool {
         // SAFETY: reads the process's standard handle.
@@ -317,26 +320,39 @@ pub mod console {
         }
     }
 
-    /// stderr pointed at the log file. Rust looks the handle up on every
+    /// How long the end of the run waits for the last lines to reach the
+    /// file. A settings window started by the relay holds a copy of the
+    /// pipe while it is open, so the copying thread may not see its end.
+    const DRAIN_WAIT: Duration = Duration::from_secs(1);
+
+    /// stderr pointed at a pipe whose lines a thread writes to the log
+    /// file with the time in front. Rust looks the handle up on every
     /// write, so threads already running follow it too.
     pub struct Log {
         path: PathBuf,
-        file: File,
-        /// The file before the last move to `.1`; a write that looked up
-        /// its handle just before the move may still be going on.
-        previous: Option<File>,
+        pipe: Option<PipeWriter>,
+        done: mpsc::Receiver<()>,
     }
 
     impl Log {
         fn open() -> Option<Self> {
             let path = log_file::path()?;
-            let file = log_file::open(&path).ok()?;
-            // SAFETY: `file` stays open while it is the standard handle.
-            unsafe { SetStdHandle(STD_ERROR_HANDLE, file.as_raw_handle()) };
+            let log = log_file::Writer::open(&path, LIMIT).ok()?;
+            let (read, pipe) = std::io::pipe().ok()?;
+            let (tx, done) = mpsc::channel();
+            thread::Builder::new()
+                .name("log".into())
+                .spawn(move || {
+                    copy(read, log);
+                    let _ = tx.send(());
+                })
+                .ok()?;
+            // SAFETY: `pipe` stays open while it is the standard handle.
+            unsafe { SetStdHandle(STD_ERROR_HANDLE, pipe.as_raw_handle()) };
             Some(Self {
                 path,
-                file,
-                previous: None,
+                pipe: Some(pipe),
+                done,
             })
         }
 
@@ -366,14 +382,36 @@ pub mod console {
             }
             Some(log)
         }
+    }
 
-        /// Moves the file to `.1` once it passed `log_file::LIMIT`.
-        pub fn rotate(&mut self) {
-            if let Ok(Some(file)) = rotate_if_over(&self.path, LIMIT) {
-                // SAFETY: `file` stays open while it is the standard handle.
-                unsafe { SetStdHandle(STD_ERROR_HANDLE, file.as_raw_handle()) };
-                self.previous = Some(std::mem::replace(&mut self.file, file));
+    /// Copies what comes through the pipe to the log file until every
+    /// write end is closed.
+    fn copy(mut read: PipeReader, mut log: log_file::Writer) {
+        let mut buf = [0u8; 8192];
+        loop {
+            match read.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => log.write(&buf[..n]),
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(_) => break,
             }
+        }
+        log.flush();
+    }
+
+    impl Drop for Log {
+        /// Points stderr at the file itself, so what is written from here
+        /// on is kept (without the time), closes the pipe and waits for
+        /// the lines still in it.
+        fn drop(&mut self) {
+            let handle = match log_file::open(&self.path) {
+                Ok(f) => f.into_raw_handle(),
+                Err(_) => std::ptr::null_mut(),
+            };
+            // SAFETY: the file is left open for the rest of the process.
+            unsafe { SetStdHandle(STD_ERROR_HANDLE, handle) };
+            drop(self.pipe.take());
+            let _ = self.done.recv_timeout(DRAIN_WAIT);
         }
     }
 }
@@ -939,7 +977,7 @@ pub fn run(opts: Options) -> ExitCode {
         }
     };
     #[cfg(windows)]
-    let mut log = console::Log::started(log);
+    let _log = console::Log::started(log);
     eprintln!(
         "synergy-middle {} settings from {}",
         env!("CARGO_PKG_VERSION"),
@@ -1044,10 +1082,6 @@ pub fn run(opts: Options) -> ExitCode {
             }
             relay.poll_config();
             relay.retry_listen(Instant::now());
-            #[cfg(windows)]
-            if let Some(l) = log.as_mut() {
-                l.rotate();
-            }
             if let Some(ended) = TRACE.ended() {
                 eprintln!("{ended}");
             }
