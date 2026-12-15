@@ -169,6 +169,44 @@ fn a_killed_relay_leaves_no_lock_behind() {
     assert!(again.child.try_wait().unwrap().is_none());
 }
 
+/// The relay started after an update waits for the one it replaces to end
+/// (Windows, where the new one is a process of its own) instead of exiting.
+#[test]
+fn after_an_update_the_new_relay_waits_for_the_lock() {
+    let home = home("after-update");
+    let mut old = Proc::relay(&home);
+    old.wait_line("listening on");
+    let listen = format!("127.0.0.1:{}", free_port());
+    let mut new = Proc::start(
+        &home,
+        &[
+            "--no-tray",
+            "--clipboard",
+            "false",
+            "--mode",
+            "fixed",
+            "--upstream",
+            "127.0.0.1:9",
+            "--listen",
+            &listen,
+            "--after-update",
+        ],
+    );
+    thread::sleep(Duration::from_millis(1500));
+    assert!(new.child.try_wait().unwrap().is_none(), "{:#?}", new.seen);
+    let killed = Instant::now();
+    old.child.kill().unwrap();
+    old.child.wait().unwrap();
+    new.wait_line("started after an update");
+    new.wait_line("listening on");
+    assert!(killed.elapsed() < Duration::from_secs(5));
+    assert!(
+        !new.seen.iter().any(|l| l.contains("already running")),
+        "{:#?}",
+        new.seen
+    );
+}
+
 #[test]
 fn a_second_settings_window_exits_0() {
     let home = home("settings");

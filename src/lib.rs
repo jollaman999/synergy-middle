@@ -23,4 +23,5 @@ pub mod status_file;
 pub mod synergy_clip;
 pub mod trace;
 pub mod tray;
+pub mod update;
 pub mod wait;

@@ -32,6 +32,7 @@ const INFO_ID: &str = "synergy-middle-info";
 const QUIT_ID: &str = "synergy-middle-quit";
 const TRACE_ID: &str = "synergy-middle-trace";
 const RECONNECT_ID: &str = "synergy-middle-reconnect-clipboard";
+const UPDATE_ID: &str = "synergy-middle-update";
 
 /// Where left clicks on the icon go while a tray thread runs.
 static CLICKS: Mutex<Option<Sender<TrayAction>>> = Mutex::new(None);
@@ -124,6 +125,12 @@ fn build_menu(status: &TrayStatus) -> Result<Menu, String> {
             MenuEntry::ReconnectClipboard => {
                 menu.append(&action(RECONNECT_ID, Key::MenuReconnectClipboard))
             }
+            MenuEntry::Update(version) => menu.append(&MenuItem::with_id(
+                UPDATE_ID,
+                escape_label(&MenuEntry::update_label(status.lang, &version)),
+                true,
+                None,
+            )),
             MenuEntry::Quit => menu.append(&action(QUIT_ID, Key::MenuQuit)),
         }
         .map_err(e)?;
@@ -206,6 +213,8 @@ fn run(
             TrayAction::ToggleTrace
         } else if event.id == RECONNECT_ID {
             TrayAction::ReconnectClipboard
+        } else if event.id == UPDATE_ID {
+            TrayAction::InstallUpdate
         } else if event.id == QUIT_ID {
             TrayAction::Quit
         } else {
@@ -292,6 +301,7 @@ mod tests {
             trace: None,
             clipboard: None,
             lang: Lang::En,
+            update: Default::default(),
         }
     }
 
@@ -365,6 +375,7 @@ mod tests {
             trace: None,
             clipboard: None,
             lang: Lang::En,
+            update: Default::default(),
         };
         let text = tooltip(&status);
         assert_eq!(text.encode_utf16().count(), TOOLTIP_MAX);

@@ -58,3 +58,10 @@ clipboard: true
 # one the settings window stays in English. The log and this file stay in
 # English.
 language: auto
+
+# update: notify or off. notify: a minute after the relay starts and then once
+# a day, ask GitHub for the latest release; a newer one is offered in the tray
+# menu and the info window, and nothing is installed until it is chosen there.
+# The download is checked against the release's SHA256SUMS. off: no checks
+# unless asked for in the info window.
+update: notify

@@ -252,6 +252,7 @@ max_polling_rate: 8000
 smoothing: true                # true | false, spread moves evenly when they come bunched
 clipboard: true                # true | false, share the clipboard (Linux only)
 language: auto                 # auto | en | ko | ja | zh-CN | zh-TW | de | fr | es
+update: notify                 # notify | off, look for new releases once a day
 ```
 
 Rates are in Hz and must be one of 125, 250, 500, 1000, 2000, 4000, 8000.
@@ -275,6 +276,10 @@ the key may only be `false` and is `false` by default.
 `language: auto` (the default) shows the tray and the settings window in the
 system language; see Language below.
 
+`update: notify` (the default) looks for a new release a minute after the
+relay starts and then once a day, and offers it; `update: off` looks only
+when asked in the info window. See Updates below.
+
 Every key except `upstream` is optional. Changes are applied as soon as the
 file is saved. An unknown key or a value outside the allowed lists stops the
 start with a message naming it; while running, the previous settings stay in
@@ -295,6 +300,7 @@ Command line options override the file:
 --clipboard true|false     share the clipboard through the desktop portal (default true; Windows: false only)
 --trace FILE               record a timing trace to FILE (see Trace below)
 --language LANG            language of the tray and the settings window (default auto)
+--update notify|off        look for new releases by itself, or only when asked (default notify)
 --version                  print the version
 ```
 
@@ -331,6 +337,39 @@ remote desktop tool, for instance) copies it on this desktop. The tray
 tooltip shows the state: `Clipboard: ready`, `waiting for permission`,
 `off`, or `stopped: ...` with the reason. With `clipboard: false`, or while
 the desktop clipboard is not ready, every byte passes unchanged as before.
+
+## Updates
+
+With `update: notify` the relay asks GitHub for the project's latest release
+(`api.github.com/repos/jollaman999/synergy-middle/releases/latest`, no
+account or token) a minute after it starts and then once a day. A newer
+release shows up as "Update to vX.Y.Z" in the tray menu, as a line in the tray
+tooltip and in the info window, which also has "Check for updates" (this
+works with `update: off` too, and without a tray). Nothing is downloaded until
+"Update to vX.Y.Z" or "Install vX.Y.Z" is chosen. A failed check is one line
+in the log; the same failure again is logged once a day.
+
+Installing downloads the release archive for this system
+(`synergy-middle-vX.Y.Z-ARCH-OS.tar.gz`, `.zip` on Windows) and the release's
+`SHA256SUMS` into `update/` in the state folder, refuses an archive whose
+SHA-256 differs from its line there, and takes only the program out of it. The
+program then replaces the running one in place: on Linux and macOS a new file
+beside it is renamed over it, on Windows the running file is moved aside to
+`synergy-middle.old.exe` (removed at the next start). The relay ends the way
+Quit does (the tray and the clipboard session are closed, and a settings or
+info window opened from the tray) and the new version starts with the same options: on Linux
+and macOS in the same process, so a systemd service or the login session
+keeps following it. A program in a folder the user cannot write to (for
+instance `/usr/bin`) is not touched; the tooltip says why, and it is updated
+the way it was installed. The SHA-256 guards against a broken download; there
+is no signature check, so the update is only as trustworthy as the project's
+GitHub releases. Only the program is replaced: the config file, the desktop
+entries and the service file stay as they are, and on macOS only
+`synergy-middle.app/Contents/MacOS/synergy-middle` changes (the app's
+`Info.plist` keeps its old version).
+
+`SYNERGY_MIDDLE_UPDATE_URL` replaces the GitHub address, for tests and
+debugging only (with it set, plain `http://` is accepted).
 
 ## Language
 

@@ -9,6 +9,12 @@ license = "Apache-2.0"
 yaml-rust2 = { version = "0.13", default-features = false }
 image = { version = "0.25", default-features = false, features = ["bmp", "png"] }
 eframe = { version = "0.38", default-features = false, features = ["default_fonts", "glow", "wayland", "x11"] }
+ureq = { version = "3.6", default-features = false, features = ["rustls-no-provider", "platform-verifier"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+sha2 = "0.11"
+tar = { version = "0.4.47", default-features = false }
+flate2 = { version = "1.1", default-features = false, features = ["rust_backend"] }
+zip = { version = "9.9", default-features = false, features = ["deflate-flate2"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 ksni = { version = "0.3", default-features = false, features = ["async-io", "blocking"] }

@@ -119,6 +119,14 @@ impl ksni::Tray for Item {
                 MenuEntry::ReconnectClipboard => {
                     action(Key::MenuReconnectClipboard, TrayAction::ReconnectClipboard)
                 }
+                MenuEntry::Update(version) => StandardItem {
+                    label: escape_label(&MenuEntry::update_label(self.status.lang, &version)),
+                    activate: Box::new(|this: &mut Self| {
+                        let _ = this.actions.send(TrayAction::InstallUpdate);
+                    }),
+                    ..Default::default()
+                }
+                .into(),
                 MenuEntry::Quit => action(Key::MenuQuit, TrayAction::Quit),
             })
             .collect()

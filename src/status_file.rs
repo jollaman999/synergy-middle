@@ -20,6 +20,7 @@ use crate::clipboard::ClipState;
 use crate::config::Mode;
 use crate::i18n::Lang;
 use crate::tray::State;
+use crate::update::{Available, Phase};
 
 /// The file name in the state folder.
 pub const FILE: &str = "status.json";
@@ -70,6 +71,10 @@ pub struct Snapshot {
     /// What raising the Synergy client did, as last logged.
     pub client_priority: Option<String>,
     pub clients: Vec<Client>,
+    /// A newer release, once a check found one.
+    pub update: Option<Available>,
+    /// Where updates stand.
+    pub update_state: Phase,
 }
 
 fn state_name(s: State) -> &'static str {
@@ -173,6 +178,69 @@ fn clipboard_of(y: &Yaml) -> Result<Option<ClipState>, String> {
     }))
 }
 
+fn update_json(a: &Available) -> String {
+    format!(
+        "{{\"latest\": {}, \"url\": {}}}",
+        quote(&a.latest),
+        quote(&a.url)
+    )
+}
+
+fn update_of(y: &Yaml) -> Result<Option<Available>, String> {
+    if y.is_null() || y.is_badvalue() {
+        return Ok(None);
+    }
+    let text = |key: &str| {
+        y[key]
+            .as_str()
+            .map(str::to_string)
+            .ok_or(format!("update.{key} is missing"))
+    };
+    Ok(Some(Available {
+        latest: text("latest")?,
+        url: text("url")?,
+    }))
+}
+
+fn phase_json(p: &Phase) -> String {
+    let (state, why) = match p {
+        Phase::NotChecked => ("not_checked", None),
+        Phase::Off => ("off", None),
+        Phase::Checking => ("checking", None),
+        Phase::UpToDate => ("up_to_date", None),
+        Phase::Available => ("available", None),
+        Phase::Installing => ("installing", None),
+        Phase::Failed(why) => ("failed", Some(why.as_str())),
+    };
+    format!(
+        "{{\"state\": {}, \"why\": {}}}",
+        quote(state),
+        quote_opt(why)
+    )
+}
+
+/// A file written before updates were known reads as no check yet.
+fn phase_of(y: &Yaml) -> Result<Phase, String> {
+    if y.is_null() || y.is_badvalue() {
+        return Ok(Phase::NotChecked);
+    }
+    Ok(match y["state"].as_str() {
+        Some("not_checked") => Phase::NotChecked,
+        Some("off") => Phase::Off,
+        Some("checking") => Phase::Checking,
+        Some("up_to_date") => Phase::UpToDate,
+        Some("available") => Phase::Available,
+        Some("installing") => Phase::Installing,
+        Some("failed") => Phase::Failed(
+            y["why"]
+                .as_str()
+                .map(str::to_string)
+                .ok_or("update_state.why is missing")?,
+        ),
+        other => return Err(format!("update_state.state {other:?} is not known")),
+    })
+}
+
 impl Snapshot {
     pub fn to_json(&self) -> String {
         let clients: Vec<String> = self
@@ -221,6 +289,13 @@ impl Snapshot {
                 quote_opt(self.client_priority.as_deref()),
             ),
             ("clients", clients),
+            (
+                "update",
+                self.update
+                    .as_ref()
+                    .map_or_else(|| "null".to_string(), update_json),
+            ),
+            ("update_state", phase_json(&self.update_state)),
         ];
         let body: Vec<String> = fields
             .iter()
@@ -290,6 +365,8 @@ impl Snapshot {
             thread_priority: maybe("thread_priority"),
             client_priority: maybe("client_priority"),
             clients,
+            update: update_of(&doc["update"])?,
+            update_state: phase_of(&doc["update_state"])?,
         })
     }
 }
@@ -466,7 +543,56 @@ mod tests {
                     process: None,
                 },
             ],
+            update: Some(Available {
+                latest: "0.4.0".into(),
+                url: "https://github.com/jollaman999/synergy-middle/releases/tag/v0.4.0".into(),
+            }),
+            update_state: Phase::Available,
         }
+    }
+
+    #[test]
+    fn every_update_state_reads_back() {
+        for phase in [
+            Phase::NotChecked,
+            Phase::Off,
+            Phase::Checking,
+            Phase::UpToDate,
+            Phase::Available,
+            Phase::Installing,
+            Phase::Failed("checksum mismatch for \"x\"".into()),
+        ] {
+            for update in [None, snapshot().update] {
+                let s = Snapshot {
+                    update,
+                    update_state: phase.clone(),
+                    ..snapshot()
+                };
+                assert_eq!(Snapshot::from_json(&s.to_json()), Ok(s));
+            }
+        }
+        let json = snapshot().to_json();
+        assert!(json.contains(
+            "\"update\": {\"latest\": \"0.4.0\", \"url\": \"https://github.com/jollaman999/synergy-middle/releases/tag/v0.4.0\"},"
+        ), "{json}");
+        assert!(
+            json.ends_with("\"update_state\": {\"state\": \"available\", \"why\": null}\n}\n"),
+            "{json}"
+        );
+        let i = json.find(",\n  \"update\"").unwrap();
+        let old = format!("{}\n}}\n", &json[..i]);
+        let read = Snapshot::from_json(&old).unwrap();
+        assert_eq!(
+            (read.update, read.update_state),
+            (None, Phase::NotChecked),
+            "a file of an older relay"
+        );
+        let bad = json.replace("\"available\"", "\"later\"");
+        assert!(
+            Snapshot::from_json(&bad)
+                .unwrap_err()
+                .contains("update_state.state")
+        );
     }
 
     fn temp_dir(name: &str) -> PathBuf {
@@ -532,7 +658,7 @@ mod tests {
         .to_json();
         assert!(json.starts_with("{\n  \"pid\": 4242,\n  \"version\": \"0.3.0\",\n"));
         assert!(json.contains(
-            "\"clients\": [\n    {\"address\": \"127.0.0.1:1\", \"process\": null}\n  ]\n}\n"
+            "\"clients\": [\n    {\"address\": \"127.0.0.1:1\", \"process\": null}\n  ],\n  \"update\": "
         ));
         assert!(json.contains("\"clipboard\": {\"state\": \"stopped\", \"why\": \"x\\\"y\"},"));
         assert!(json.contains("\"state\": \"connected\","));

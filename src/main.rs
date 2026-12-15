@@ -8,6 +8,7 @@ use synergy_middle::config::{self, RawConfig};
 use synergy_middle::i18n;
 use synergy_middle::info_ui;
 use synergy_middle::settings_ui;
+use synergy_middle::update::{self, Policy};
 
 const USAGE: &str = "\
 usage: synergy-middle [--config FILE] [options]
@@ -35,6 +36,9 @@ Rates are in Hz: 125, 250, 500, 1000, 2000, 4000 or 8000.
   --language LANG            language of the tray and the settings window:
                              auto (the system language), en, ko, ja, zh-CN,
                              zh-TW, de, fr or es (default auto)
+  --update notify|off        look for new releases once a day and offer them
+                             in the tray, or only when asked in the info
+                             window (default notify)
   --no-tray                  run without a tray icon
   --settings                 open the settings window
   --info                     open the info window: version and what the
@@ -50,6 +54,9 @@ struct Args {
     info: bool,
     no_tray: bool,
     trace: Option<PathBuf>,
+    /// Hidden: given by the relay that installed an update to the one it
+    /// starts.
+    after_update: bool,
 }
 
 #[derive(Debug, PartialEq)]
@@ -96,6 +103,10 @@ fn parse_args(argv: impl IntoIterator<Item = String>) -> Result<Args, Exit> {
             "--language" => {
                 out.cli.language = Some(i18n::parse_choice(&flag, &value()?).map_err(Exit::Usage)?)
             }
+            "--update" => {
+                out.cli.update = Some(Policy::parse(&flag, &value()?).map_err(Exit::Usage)?)
+            }
+            update::AFTER_UPDATE => out.after_update = true,
             "--no-tray" => out.no_tray = true,
             "--settings" => out.settings = true,
             "--info" => out.info = true,
@@ -147,6 +158,7 @@ fn main() -> ExitCode {
         config: args.config,
         tray: !args.no_tray,
         trace: args.trace,
+        after_update: args.after_update,
     })
 }
 
@@ -185,6 +197,9 @@ mod tests {
             "t.tsv",
             "--language",
             "zh-TW",
+            "--update",
+            "off",
+            "--after-update",
         ])
         .unwrap();
         assert_eq!(
@@ -200,12 +215,14 @@ mod tests {
                     smoothing: Some(false),
                     clipboard: Some(false),
                     language: Some(Choice::Lang(i18n::Lang::ZhTw)),
+                    update: Some(Policy::Off),
                 },
                 config: Some(PathBuf::from("c.yaml")),
                 settings: false,
                 info: false,
                 no_tray: true,
                 trace: Some(PathBuf::from("t.tsv")),
+                after_update: true,
             }
         );
         assert!(parse(&["--settings"]).unwrap().settings);
@@ -229,6 +246,7 @@ mod tests {
             &["--clipboard", "false", "--clipboard", "false"],
             &["--language", "ko", "--language", "ja"],
             &["--info", "--info"],
+            &["--update", "off", "--update", "off"],
         ] {
             match parse(args) {
                 Err(Exit::Usage(e)) => assert!(e.contains("more than once"), "{e}"),
@@ -282,6 +300,19 @@ mod tests {
             Some(Choice::Auto)
         );
         assert!(matches!(parse(&["--language"]), Err(Exit::Usage(_))));
+        for bad in ["on", "Notify", "auto", ""] {
+            match parse(&["--update", bad]) {
+                Err(Exit::Usage(e)) => {
+                    assert_eq!(e, format!("--update must be notify or off, got {bad}"))
+                }
+                other => panic!("{bad} -> {other:?}"),
+            }
+        }
+        assert_eq!(
+            parse(&["--update", "notify"]).unwrap().cli.update,
+            Some(Policy::Notify)
+        );
+        assert!(!parse(&[]).unwrap().after_update);
         assert_eq!(parse(&["--help"]), Err(Exit::Help));
         assert_eq!(parse(&["-V"]), Err(Exit::Version));
     }

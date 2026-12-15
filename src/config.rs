@@ -15,6 +15,7 @@ use yaml_rust2::{Event, Yaml};
 
 use crate::adapt;
 use crate::i18n::{self, Choice, Lang};
+use crate::update::Policy;
 
 /// Polling rates that may be configured, in Hz.
 pub const RATES_HZ: [u32; 7] = [125, 250, 500, 1000, 2000, 4000, 8000];
@@ -27,8 +28,9 @@ pub const DEFAULT_SMOOTHING: bool = true;
 /// Clipboard sharing is on by default on Linux; on Windows the Synergy
 /// client shares the clipboard itself and the relay has none.
 pub const DEFAULT_CLIPBOARD: bool = !ON_WINDOWS;
+pub const DEFAULT_UPDATE: Policy = Policy::Notify;
 
-pub const KEYS: [&str; 9] = [
+pub const KEYS: [&str; 10] = [
     "listen",
     "upstream",
     "mode",
@@ -38,6 +40,7 @@ pub const KEYS: [&str; 9] = [
     "smoothing",
     "clipboard",
     "language",
+    "update",
 ];
 
 const ON_WINDOWS: bool = cfg!(windows);
@@ -83,6 +86,8 @@ pub struct Settings {
     pub clipboard: bool,
     /// The language of the tray and the settings window.
     pub language: Choice,
+    /// Whether the relay looks for new releases by itself.
+    pub update: Policy,
 }
 
 /// Values as given in one place (file or command line), before merging.
@@ -98,6 +103,7 @@ pub struct RawConfig {
     pub smoothing: Option<bool>,
     pub clipboard: Option<bool>,
     pub language: Option<Choice>,
+    pub update: Option<Policy>,
 }
 
 /// Microseconds between moves at `hz`.
@@ -290,6 +296,10 @@ pub fn parse(text: &str) -> Result<RawConfig, String> {
                 let text = text_value(&key, &value).map_err(at)?;
                 cfg.language = Some(i18n::parse_choice(&key, &text).map_err(at)?);
             }
+            "update" => {
+                let text = text_value(&key, &value).map_err(at)?;
+                cfg.update = Some(Policy::parse(&key, &text).map_err(at)?);
+            }
             _ => {
                 return Err(at(format!(
                     "unknown key \"{key}\" (known keys: {})",
@@ -449,6 +459,7 @@ fn resolve_on(cli: RawConfig, file: RawConfig, windows: bool) -> Result<Settings
         );
     }
     let language = cli.language.or(file.language).unwrap_or_default();
+    let update = cli.update.or(file.update).unwrap_or(DEFAULT_UPDATE);
     let min = cli.min_polling_rate.or(file.min_polling_rate);
     let max = cli.max_polling_rate.or(file.max_polling_rate);
 
@@ -470,6 +481,7 @@ fn resolve_on(cli: RawConfig, file: RawConfig, windows: bool) -> Result<Settings
             smoothing,
             clipboard,
             language,
+            update,
         });
     }
 
@@ -495,6 +507,7 @@ fn resolve_on(cli: RawConfig, file: RawConfig, windows: bool) -> Result<Settings
         smoothing,
         clipboard,
         language,
+        update,
     })
 }
 
@@ -584,6 +597,13 @@ clipboard: {clipboard}
 # one the settings window stays in English. The log and this file stay in
 # English.
 language: {language}
+
+# update: notify or off. notify: a minute after the relay starts and then once
+# a day, ask GitHub for the latest release; a newer one is offered in the tray
+# menu and the info window, and nothing is installed until it is chosen there.
+# The download is checked against the release's SHA256SUMS. off: no checks
+# unless asked for in the info window.
+update: {update}
 ",
         upstream = yaml_text(&s.upstream),
         listen = yaml_text(&s.listen.to_string()),
@@ -607,6 +627,7 @@ language: {language}
         clipboard = s.clipboard,
         langs = Lang::ALL.map(Lang::code).join(", "),
         language = yaml_text(s.language.as_str()),
+        update = s.update.as_str(),
     )
 }
 
@@ -674,7 +695,8 @@ mod tests {
              max_polling_rate: 2000\n\
              smoothing: false\n\
              clipboard: false\n\
-             language: ko\n",
+             language: ko\n\
+             update: off\n",
         )
         .unwrap();
         assert_eq!(
@@ -689,6 +711,7 @@ mod tests {
                 smoothing: Some(false),
                 clipboard: Some(false),
                 language: Some(Choice::Lang(Lang::Ko)),
+                update: Some(Policy::Off),
             }
         );
     }
@@ -708,8 +731,45 @@ mod tests {
                 smoothing: true,
                 clipboard: true,
                 language: Choice::Auto,
+                update: Policy::Notify,
             }
         );
+    }
+
+    #[test]
+    fn update_is_notify_or_off() {
+        let update = |text: &str| parse(&format!("{UP}{text}")).map(|f| f.update);
+        assert_eq!(update(""), Ok(None));
+        assert_eq!(update("update:\n"), Ok(None));
+        assert_eq!(update("update: notify\n"), Ok(Some(Policy::Notify)));
+        assert_eq!(update("update: \"off\"\n"), Ok(Some(Policy::Off)));
+        for bad in ["on", "Notify", "auto", "daily"] {
+            assert_eq!(
+                update(&format!("update: {bad}\n")),
+                Err(format!("line 2: update must be notify or off, got {bad}"))
+            );
+        }
+        let e = update("update: false\n").unwrap_err();
+        assert!(e.contains("\"update\" must be text"), "{e}");
+        let e = update("update: off\nupdate: off\n").unwrap_err();
+        assert!(e.contains("appears twice"), "{e}");
+        assert_eq!(with("update: off\n").unwrap().update, Policy::Off);
+        let cli = RawConfig {
+            update: Some(Policy::Notify),
+            ..Default::default()
+        };
+        let file = parse(&format!("{UP}update: off\n")).unwrap();
+        assert_eq!(
+            resolve_on(cli, file, false).unwrap().update,
+            Policy::Notify,
+            "the command line wins"
+        );
+        let s = Settings {
+            update: Policy::Off,
+            ..load_str(UP).unwrap()
+        };
+        assert!(render(&s).ends_with("\nupdate: off\n"));
+        assert_eq!(parse(&render(&s)).unwrap().update, Some(Policy::Off));
     }
 
     #[test]
@@ -756,14 +816,14 @@ mod tests {
         assert_eq!(s.language, Choice::Lang(Lang::De), "the command line wins");
         let s = load_str(UP).unwrap();
         assert_eq!(s.language, Choice::Auto);
-        assert!(render(&s).ends_with("\nlanguage: auto\n"));
+        assert!(render(&s).contains("\nlanguage: auto\n\n"));
         let s = Settings {
             language: Choice::Lang(Lang::ZhCn),
             ..s
         };
         let back = parse(&render(&s)).unwrap();
         assert_eq!(back.language, Some(Choice::Lang(Lang::ZhCn)));
-        assert!(render(&s).ends_with("\nlanguage: zh-CN\n"));
+        assert!(render(&s).contains("\nlanguage: zh-CN\n\n"));
     }
 
     #[test]

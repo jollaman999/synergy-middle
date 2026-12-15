@@ -62,6 +62,21 @@ pub fn hold(path: &Path) -> Hold {
     }
 }
 
+/// How often `hold_waiting` tries again.
+pub const WAIT_STEP: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// `hold`, trying again while another process holds the lock, for up to
+/// `wait`. Gives `Hold::Taken` when it is still held then.
+pub fn hold_waiting(path: &Path, wait: std::time::Duration) -> Hold {
+    let end = std::time::Instant::now() + wait;
+    loop {
+        match hold(path) {
+            Hold::Taken if std::time::Instant::now() < end => std::thread::sleep(WAIT_STEP),
+            other => return other,
+        }
+    }
+}
+
 /// `hold` on `name` in the state folder.
 pub fn hold_named(name: &str) -> Hold {
     match path(name) {
@@ -94,6 +109,36 @@ mod tests {
         assert!(matches!(other, Hold::Held(_)), "another name is free");
         drop(first);
         assert!(matches!(hold(&path), Hold::Held(_)));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn waiting_takes_the_lock_once_it_is_let_go() {
+        use std::time::{Duration, Instant};
+        let dir = temp_dir("wait");
+        let path = dir.join(RELAY);
+        let first = hold(&path);
+        assert!(matches!(first, Hold::Held(_)));
+        let t0 = Instant::now();
+        assert!(matches!(
+            hold_waiting(&path, Duration::from_millis(300)),
+            Hold::Taken
+        ));
+        assert!(t0.elapsed() >= Duration::from_millis(300), "gave up early");
+        let let_go = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(400));
+            drop(first);
+        });
+        let t0 = Instant::now();
+        let second = hold_waiting(&path, Duration::from_secs(5));
+        let waited = t0.elapsed();
+        assert!(matches!(second, Hold::Held(_)), "{second:?}");
+        assert!(
+            waited >= Duration::from_millis(350) && waited < Duration::from_secs(3),
+            "{waited:?}"
+        );
+        let_go.join().unwrap();
+        drop(second);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

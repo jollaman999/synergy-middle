@@ -1,5 +1,6 @@
 //! The tray icon: shows how the relay is doing and offers the settings
-//! window, the info window, the trace, reconnecting the clipboard and Quit.
+//! window, the info window, the trace, reconnecting the clipboard, a newer
+//! release and Quit.
 //!
 //! Linux tries a StatusNotifierItem first (KDE, GNOME with the AppIndicator
 //! extension, XFCE and others with an SNI host), then the older XEmbed
@@ -16,6 +17,7 @@ use std::time::{Duration, Instant};
 use crate::clipboard::ClipState;
 use crate::config::Mode;
 use crate::i18n::{Key, Lang, fill};
+use crate::update::{self, Phase};
 
 pub mod icon;
 #[cfg(target_os = "linux")]
@@ -79,6 +81,8 @@ pub struct TrayStatus {
     pub clipboard: Option<ClipState>,
     /// The language of every text the tray shows.
     pub lang: Lang,
+    /// Where updates stand.
+    pub update: update::Status,
 }
 
 /// "Clipboard: ready" and so on in `lang`. Reasons stay in English.
@@ -132,15 +136,20 @@ impl TrayStatus {
     /// The menu from top to bottom. The status takes one line; the
     /// details stay in the tooltip so the menu stays short.
     pub fn menu(&self) -> Vec<MenuEntry> {
-        let mut entries = vec![
-            MenuEntry::Status(self.menu_line()),
+        let mut entries = vec![MenuEntry::Status(self.menu_line())];
+        if let Some(a) = &self.update.available
+            && self.update.phase != Phase::Installing
+        {
+            entries.push(MenuEntry::Update(a.latest.clone()));
+        }
+        entries.extend([
             MenuEntry::Separator,
             MenuEntry::Settings,
             MenuEntry::Info,
             MenuEntry::Trace {
                 checked: self.trace.is_some(),
             },
-        ];
+        ]);
         if self.clipboard.as_ref().is_some_and(|c| c.can_reconnect()) {
             entries.push(MenuEntry::ReconnectClipboard);
         }
@@ -159,6 +168,18 @@ impl TrayStatus {
         self.trace
             .as_ref()
             .map(|t| fill(self.text(Key::LineTrace), &[("file", t)]))
+    }
+
+    /// A newer release, the one being installed, or why updating failed.
+    pub fn update_line(&self) -> Option<String> {
+        let version = self.update.available.as_ref().map(|a| a.latest.as_str());
+        let (key, value) = match (&self.update.phase, version) {
+            (Phase::Failed(why), _) => (Key::LineUpdateFailed, ("why", why.as_str())),
+            (Phase::Installing, Some(v)) => (Key::LineUpdateInstalling, ("version", v)),
+            (_, Some(v)) => (Key::LineUpdateAvailable, ("version", v)),
+            (_, None) => return None,
+        };
+        Some(fill(self.text(key), &[(value.0, &value.1)]))
     }
 
     pub fn error_line(&self) -> Option<String> {
@@ -183,6 +204,7 @@ impl TrayStatus {
             self.clipboard_line(),
             self.trace_line(),
             self.error_line(),
+            self.update_line(),
         ]
         .into_iter()
         .flatten()
@@ -204,7 +226,16 @@ pub enum MenuEntry {
     },
     /// Only while the clipboard has stopped or is reconnecting.
     ReconnectClipboard,
+    /// "Update to v0.4.0", while a newer release is known.
+    Update(String),
     Quit,
+}
+
+impl MenuEntry {
+    /// The label of `Update`.
+    pub fn update_label(lang: Lang, version: &str) -> String {
+        fill(Key::MenuUpdate.text(lang), &[("version", &version)])
+    }
 }
 
 /// What the user asked for from the tray.
@@ -216,6 +247,8 @@ pub enum TrayAction {
     ToggleTrace,
     /// Open the desktop clipboard again after it stopped.
     ReconnectClipboard,
+    /// Download and install the newer release, then start it.
+    InstallUpdate,
     Quit,
 }
 
@@ -434,6 +467,92 @@ mod tests {
             trace: None,
             clipboard: None,
             lang: Lang::En,
+            update: update::Status::default(),
+        }
+    }
+
+    fn found(phase: Phase) -> update::Status {
+        update::Status {
+            phase,
+            available: Some(update::Available {
+                latest: "0.4.0".into(),
+                url: "https://example.invalid/r".into(),
+            }),
+        }
+    }
+
+    #[test]
+    fn a_newer_release_has_a_menu_entry_and_a_tooltip_line() {
+        use MenuEntry::*;
+        let s = TrayStatus {
+            update: found(Phase::Available),
+            ..status()
+        };
+        assert_eq!(
+            s.menu(),
+            [
+                Status("Connected · 1000 Hz".into()),
+                Update("0.4.0".into()),
+                Separator,
+                Settings,
+                Info,
+                Trace { checked: false },
+                Separator,
+                Quit
+            ]
+        );
+        assert_eq!(s.details(), ["Update available: v0.4.0"]);
+        assert_eq!(
+            MenuEntry::update_label(Lang::En, "0.4.0"),
+            "Update to v0.4.0"
+        );
+        assert_eq!(
+            MenuEntry::update_label(Lang::Ko, "0.4.0"),
+            "v0.4.0(으)로 업데이트"
+        );
+
+        let installing = TrayStatus {
+            update: found(Phase::Installing),
+            ..status()
+        };
+        assert!(!installing.menu().iter().any(|e| matches!(e, Update(_))));
+        assert_eq!(installing.details(), ["Installing update v0.4.0..."]);
+
+        let failed = TrayStatus {
+            update: found(Phase::Failed("checksum mismatch".into())),
+            ..status()
+        };
+        assert!(
+            failed.menu().contains(&Update("0.4.0".into())),
+            "to try again"
+        );
+        assert_eq!(failed.details(), ["Update failed: checksum mismatch"]);
+
+        let check_failed = TrayStatus {
+            update: update::Status {
+                phase: Phase::Failed("cannot get x".into()),
+                available: None,
+            },
+            ..status()
+        };
+        assert_eq!(check_failed.details(), ["Update failed: cannot get x"]);
+        assert!(!check_failed.menu().iter().any(|e| matches!(e, Update(_))));
+
+        for phase in [
+            Phase::NotChecked,
+            Phase::Off,
+            Phase::Checking,
+            Phase::UpToDate,
+        ] {
+            let s = TrayStatus {
+                update: update::Status {
+                    phase,
+                    available: None,
+                },
+                ..status()
+            };
+            assert!(s.details().is_empty());
+            assert_eq!(s.menu(), status().menu());
         }
     }
 

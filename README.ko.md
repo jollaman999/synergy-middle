@@ -230,6 +230,7 @@ max_polling_rate: 8000
 smoothing: true                # true | false, 몰려 올 때 이동을 고르게 펴기
 clipboard: true                # true | false, 클립보드 공유 (Linux 만)
 language: auto                 # auto | en | ko | ja | zh-CN | zh-TW | de | fr | es
+update: notify                 # notify | off, 하루에 한 번 새 릴리스 확인
 ```
 
 레이트는 Hz 단위이고 125, 250, 500, 1000, 2000, 4000, 8000 중 하나여야 합니다.
@@ -250,6 +251,10 @@ language: auto                 # auto | en | ko | ja | zh-CN | zh-TW | de | fr |
 `language: auto`(기본)는 트레이와 설정 창을 시스템 언어로 보여 줍니다. 아래 언어
 절을 보세요.
 
+`update: notify`(기본)는 중계 시작 1분 뒤와 그 뒤 하루에 한 번 새 릴리스를 확인해
+알려 주고, `update: off` 는 정보 창에서 요청할 때만 확인합니다. 아래 업데이트 절을
+보세요.
+
 `upstream` 말고는 모두 생략할 수 있습니다. 바꾼 설정은 파일을 저장하면 바로
 반영됩니다. 모르는 키나 허용 목록 밖의 값이 있으면 그 이름을 알려주고 시작하지
 않습니다. 실행 중에 잘못된 값을 저장하면 파일을 고칠 때까지 이전 설정으로 계속 돕니다.
@@ -269,6 +274,7 @@ language: auto                 # auto | en | ko | ja | zh-CN | zh-TW | de | fr |
 --clipboard true|false     데스크톱 포털로 클립보드 공유 (기본 true, Windows 는 false 만)
 --trace FILE               시각 기록을 FILE 에 남김 (아래 측정 기록 참고)
 --language LANG            트레이와 설정 창의 언어 (기본 auto)
+--update notify|off        새 릴리스를 스스로 확인, 또는 요청할 때만 (기본 notify)
 --version                  버전 출력
 ```
 
@@ -302,6 +308,34 @@ Synergy 클라이언트도 마찬가지라 서버와 이 PC 사이의 복사·�
 `Clipboard: ready`, `waiting for permission`, `off`, 이유가 붙은 `stopped: ...`
 처럼 상태가 나옵니다. `clipboard: false` 이거나 데스크톱 클립보드가 준비되지
 않은 동안에는 지금처럼 모든 바이트를 그대로 넘깁니다.
+
+## 업데이트
+
+`update: notify` 면 중계가 시작 1분 뒤와 그 뒤 하루에 한 번 GitHub 에 이 프로젝트의
+최신 릴리스를 묻습니다(`api.github.com/repos/jollaman999/synergy-middle/releases/latest`,
+계정·토큰 없음). 더 새 릴리스가 있으면 트레이 메뉴에 "vX.Y.Z(으)로 업데이트" 항목이,
+트레이 툴팁과 정보 창에 한 줄이 생깁니다. 정보 창의 "업데이트 확인" 버튼은
+`update: off` 일 때도, 트레이가 없을 때도 씁니다. "vX.Y.Z(으)로 업데이트" 나
+"vX.Y.Z 설치" 를 고르기 전에는 아무것도 내려받지 않습니다. 확인에 실패하면 로그에
+한 줄 남기고, 같은 실패는 하루에 한 번만 남깁니다.
+
+설치는 이 시스템용 릴리스 묶음(`synergy-middle-vX.Y.Z-ARCH-OS.tar.gz`, Windows 는
+`.zip`)과 릴리스의 `SHA256SUMS` 를 상태 폴더의 `update/` 에 내려받고, 묶음의
+SHA-256 이 `SHA256SUMS` 의 줄과 다르면 멈추며, 묶음에서 프로그램만 꺼냅니다. 그다음
+실행 중인 프로그램 자리에 넣습니다. Linux 와 macOS 는 옆에 새 파일을 쓴 뒤 이름을
+바꿔 덮고, Windows 는 실행 중인 파일을 `synergy-middle.old.exe` 로 옮겨 두고(다음
+시작 때 지움) 그 자리에 넣습니다. 중계는 종료 메뉴와 같은 길로 끝나고(트레이와
+클립보드 세션을 닫고, 트레이에서 연 설정 창·정보 창도 닫음) 새 버전이 같은 옵션으로
+시작합니다. Linux 와 macOS 는 같은 프로세스에서 이어지므로 systemd 서비스나 로그인
+세션이 그대로 따라갑니다. 사용자가 쓸 수 없는 폴더(예: `/usr/bin`)에 있는 프로그램은
+건드리지 않고 툴팁에 이유를 보여 주니, 설치한 방법대로 업데이트하세요. SHA-256 은
+깨진 내려받기를 막을 뿐이고 서명 확인은 없으므로, 업데이트는 이 프로젝트의 GitHub
+릴리스만큼만 믿을 수 있습니다. 바뀌는 것은 프로그램뿐이고 설정 파일, 데스크톱 항목,
+서비스 파일은 그대로입니다. macOS 에서는 `synergy-middle.app/Contents/MacOS/synergy-middle`
+만 바뀌고 앱의 `Info.plist` 는 옛 버전 그대로입니다.
+
+`SYNERGY_MIDDLE_UPDATE_URL` 은 GitHub 주소를 바꿉니다. 시험과 디버깅 전용이고, 이
+값이 있으면 `http://` 도 받습니다.
 
 ## 언어
 

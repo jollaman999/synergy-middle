@@ -22,6 +22,7 @@ use crate::i18n_font;
 use crate::instance::{self, Hold};
 use crate::log_view;
 use crate::tray::icon;
+use crate::update::Policy;
 
 /// The application name eframe runs the window under. The title bar shows
 /// `Key::WindowTitle` in the window's language.
@@ -92,6 +93,7 @@ pub struct Form {
     pub smoothing: bool,
     pub clipboard: bool,
     pub language: Choice,
+    pub update: Policy,
 }
 
 impl Default for Form {
@@ -106,6 +108,7 @@ impl Default for Form {
             smoothing: config::DEFAULT_SMOOTHING,
             clipboard: config::DEFAULT_CLIPBOARD,
             language: Choice::Auto,
+            update: config::DEFAULT_UPDATE,
         }
     }
 }
@@ -122,6 +125,7 @@ impl Form {
             smoothing: s.smoothing,
             clipboard: s.clipboard,
             language: s.language,
+            update: s.update,
         }
     }
 
@@ -144,6 +148,7 @@ impl Form {
             smoothing: raw.smoothing.unwrap_or(d.smoothing),
             clipboard: raw.clipboard.unwrap_or(d.clipboard),
             language: raw.language.unwrap_or(d.language),
+            update: raw.update.unwrap_or(d.update),
         }
     }
 
@@ -161,6 +166,7 @@ impl Form {
             smoothing: Some(self.smoothing),
             clipboard: Some(self.clipboard),
             language: Some(self.language),
+            update: Some(self.update),
         }
     }
 
@@ -241,6 +247,7 @@ pub enum Field {
     Range,
     Smoothing,
     Clipboard,
+    Update,
 }
 
 impl Field {
@@ -256,6 +263,7 @@ impl Field {
             "min_polling_rate" | "max_polling_rate" => Field::Range,
             "smoothing" => Field::Smoothing,
             "clipboard" => Field::Clipboard,
+            "update" => Field::Update,
             _ => return None,
         })
     }
@@ -702,6 +710,20 @@ impl SettingsApp {
             let (help, summary) = (t(Key::LanguageHelp), t(Key::LanguageSummary));
             row(ui, w, "language", help, summary, None, |ui| {
                 language_combo(ui, &labels, &mut form.language).on_hover_text(help);
+            });
+            let (help, summary) = (t(Key::UpdateHelp), t(Key::UpdateSummary));
+            let e = error_of(Field::Update);
+            row(ui, w, "update", help, summary, e, |ui| {
+                egui::ComboBox::from_id_salt("update")
+                    .width(INPUT_WIDTH)
+                    .selected_text(form.update.as_str())
+                    .show_ui(ui, |ui| {
+                        for p in Policy::ALL {
+                            ui.selectable_value(&mut form.update, p, p.as_str());
+                        }
+                    })
+                    .response
+                    .on_hover_text(help);
             });
         });
 
@@ -1171,6 +1193,7 @@ mod tests {
             smoothing: true,
             clipboard: config::DEFAULT_CLIPBOARD,
             language: Choice::Auto,
+            update: Policy::Notify,
         }
     }
 
@@ -1911,7 +1934,7 @@ mod tests {
         assert!(
             std::fs::read_to_string(&path)
                 .unwrap()
-                .ends_with("\nlanguage: de\n")
+                .contains("\nlanguage: de\n\n")
         );
         for want in ["Speichern", "Verbindung", "Deutsch", "Protokoll"] {
             assert!(shown.iter().any(|(t, ..)| t == want), "{want:?} not drawn");

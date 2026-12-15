@@ -5,6 +5,7 @@ use synergy_middle::config::{
     RawConfig, Settings, load, resolve, save,
 };
 use synergy_middle::i18n::{Choice, Lang};
+use synergy_middle::update::Policy;
 
 fn scratch_dir(name: &str) -> PathBuf {
     let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("config-{name}"));
@@ -26,6 +27,7 @@ fn save_then_load_round_trips() {
         smoothing: false,
         clipboard: false,
         language: Choice::Lang(Lang::Ko),
+        update: Policy::Off,
     }];
     if cfg!(not(windows)) {
         cases.push(Settings {
@@ -38,6 +40,7 @@ fn save_then_load_round_trips() {
             smoothing: true,
             clipboard: true,
             language: Choice::Auto,
+            update: Policy::Notify,
         });
     }
     for s in cases {
@@ -66,6 +69,7 @@ fn save_refuses_a_range_fixed_mode_would_drop() {
         smoothing: true,
         clipboard: DEFAULT_CLIPBOARD,
         language: Choice::Auto,
+        update: Policy::Notify,
     };
     let e = save(&path, &s).unwrap_err();
     assert!(
@@ -98,6 +102,7 @@ fn save_refuses_invalid_settings() {
         smoothing: true,
         clipboard: DEFAULT_CLIPBOARD,
         language: Choice::Auto,
+        update: Policy::Notify,
     };
     let e = save(&path, &s).unwrap_err();
     assert!(e.contains("polling_rate must be one of"), "{e}");
@@ -120,6 +125,7 @@ fn example_file_matches_render() {
         smoothing: DEFAULT_SMOOTHING,
         clipboard: DEFAULT_CLIPBOARD,
         language: Choice::Auto,
+        update: Policy::Notify,
     };
     let example = include_str!("../contrib/config.example.yaml");
     assert_eq!(render(&s), example);

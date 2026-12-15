@@ -51,6 +51,7 @@ fn main() {
         trace: None,
         clipboard: None,
         lang: i18n::detect(),
+        update: Default::default(),
     };
     let (tx, rx) = mpsc::channel();
     let Some(handle) = tray::spawn(status.clone(), tx) else {

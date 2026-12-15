@@ -1,6 +1,6 @@
 //! The running relay: listens for the local Synergy client, relays it to the
-//! server, follows the config file while running, drives the tray and keeps
-//! `status.json` up to date for the info window.
+//! server, follows the config file while running, drives the tray, keeps
+//! `status.json` up to date for the info window and looks for updates.
 //!
 //! The settings in use sit behind a mutex that is only taken to copy them or
 //! to swap in new ones. The relay loop itself reads nothing but the
@@ -28,6 +28,7 @@ use crate::settings_ui;
 use crate::status_file::{self, Snapshot};
 use crate::trace::{self, TRACE};
 use crate::tray::{self, State, TrayAction, TrayStatus};
+use crate::update::{self, Updater};
 
 /// How often the config file is checked for changes.
 pub const WATCH_EVERY: Duration = Duration::from_millis(500);
@@ -48,6 +49,9 @@ pub struct Options {
     pub tray: bool,
     /// `--trace`: record a trace to this file from the start.
     pub trace: Option<PathBuf>,
+    /// Started by the relay it replaces after an update: wait for that one
+    /// to let go of the lock.
+    pub after_update: bool,
 }
 
 /// Keeps the log short while the upstream server cannot be reached: the
@@ -538,6 +542,11 @@ fn differences(old: &Settings, new: &Settings) -> Vec<String> {
         old.language.as_str().into(),
         new.language.as_str().into(),
     );
+    add(
+        "update",
+        old.update.as_str().into(),
+        new.update.as_str().into(),
+    );
     out
 }
 
@@ -593,6 +602,7 @@ fn ignored_keys(cli: &RawConfig, old: &RawConfig, new: &RawConfig) -> Vec<&'stat
     .chain((cli.smoothing.is_some() && old.smoothing != new.smoothing).then_some("smoothing"))
     .chain((cli.clipboard.is_some() && old.clipboard != new.clipboard).then_some("clipboard"))
     .chain((cli.language.is_some() && old.language != new.language).then_some("language"))
+    .chain((cli.update.is_some() && old.update != new.update).then_some("update"))
     .collect()
 }
 
@@ -702,6 +712,7 @@ struct Relay {
     /// The file's listen address that could not be opened, and when to try
     /// it again. While set, `error` says why.
     retry_listen: Option<(SocketAddr, Instant)>,
+    updater: Updater,
 }
 
 impl Relay {
@@ -803,6 +814,7 @@ impl Relay {
             h.set_enabled(new.clipboard);
         }
         let language = (new.language != old.language).then_some(new.language);
+        self.updater.set_policy(new.update);
         let diff = differences(&old, &new);
         *self
             .shared
@@ -883,6 +895,7 @@ impl Relay {
             trace: TRACE.path().map(|p| p.display().to_string()),
             clipboard: self.shared.clip.as_ref().map(Hub::state),
             lang: self.lang,
+            update: self.updater.status(),
         }
     }
 
@@ -917,6 +930,8 @@ impl Relay {
                 .iter()
                 .map(|(_, c)| c.clone())
                 .collect(),
+            update: status.update.available.clone(),
+            update_state: status.update.phase.clone(),
         }
     }
 
@@ -1133,8 +1148,28 @@ impl Drop for InfoWindow {
 }
 
 /// Runs the relay until Quit is chosen. Errors before it is listening end
-/// it with 2 (settings) or 1 (cannot listen).
+/// it with 2 (settings) or 1 (cannot listen). Once an update is in place the
+/// new binary takes over (see `update::restart`).
 pub fn run(opts: Options) -> ExitCode {
+    let (code, installed) = serve(opts);
+    match installed {
+        Some(exe) => update::restart(&exe),
+        None => code,
+    }
+}
+
+/// Takes the relay lock, waiting up to `update::AFTER_UPDATE_WAIT` for the
+/// relay this one replaces when `after_update`.
+fn hold_relay(after_update: bool) -> Hold {
+    match instance::path(instance::RELAY) {
+        Some(p) if after_update => instance::hold_waiting(&p, update::AFTER_UPDATE_WAIT),
+        _ => instance::hold_named(instance::RELAY),
+    }
+}
+
+/// The relay until it ends, and the binary to start when it ended for an
+/// update.
+fn serve(opts: Options) -> (ExitCode, Option<PathBuf>) {
     let started = Started::now();
     #[cfg(windows)]
     let log = console::Log::early();
@@ -1147,7 +1182,7 @@ pub fn run(opts: Options) -> ExitCode {
         Ok(f) => f,
         Err(e) => {
             eprintln!("{e}");
-            return ExitCode::from(2);
+            return (ExitCode::from(2), None);
         }
     };
     let source = match &path {
@@ -1158,21 +1193,21 @@ pub fn run(opts: Options) -> ExitCode {
         Ok(s) => s,
         Err(e) => {
             eprintln!("invalid settings ({source}): {e}");
-            return ExitCode::from(2);
+            return (ExitCode::from(2), None);
         }
     };
     if let Some(w) = watch.as_mut() {
         w.file = file;
     }
 
-    let _instance = match instance::hold_named(instance::RELAY) {
+    let _instance = match hold_relay(opts.after_update) {
         Hold::Held(f) => Some(f),
         Hold::Taken => {
             eprintln!(
                 "synergy-middle is already running (another one holds {}); exiting",
                 instance::shown(instance::RELAY)
             );
-            return ExitCode::SUCCESS;
+            return (ExitCode::SUCCESS, None);
         }
         Hold::Unknown(e) => {
             eprintln!("cannot tell whether synergy-middle is already running ({e}); starting");
@@ -1180,11 +1215,18 @@ pub fn run(opts: Options) -> ExitCode {
         }
     };
 
+    if opts.after_update {
+        eprintln!("started after an update");
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        update::remove_old(&exe);
+    }
+
     let socket = match TcpListener::bind(cfg.listen) {
         Ok(l) => l,
         Err(e) => {
             eprintln!("cannot listen on {}: {e}", cfg.listen);
-            return ExitCode::FAILURE;
+            return (ExitCode::FAILURE, None);
         }
     };
     #[cfg(windows)]
@@ -1231,7 +1273,7 @@ pub fn run(opts: Options) -> ExitCode {
     if let Some(p) = &opts.trace
         && !start_trace(p)
     {
-        return ExitCode::FAILURE;
+        return (ExitCode::FAILURE, None);
     }
 
     let interval_us = Arc::new(AtomicU64::new(config::interval_us(cfg.polling_rate)));
@@ -1243,6 +1285,7 @@ pub fn run(opts: Options) -> ExitCode {
         cfg.listen,
         rate_command(&cfg),
     );
+    let cfg_update = cfg.update;
     let (events, rx) = mpsc::channel();
     let clip = start_clipboard(cfg.clipboard, &events);
     let shared = Arc::new(Shared {
@@ -1263,7 +1306,7 @@ pub fn run(opts: Options) -> ExitCode {
         Ok(l) => l,
         Err(e) => {
             eprintln!("cannot listen: {e}");
-            return ExitCode::FAILURE;
+            return (ExitCode::FAILURE, None);
         }
     };
     let mut window = SettingsWindow {
@@ -1271,6 +1314,18 @@ pub fn run(opts: Options) -> ExitCode {
         child: None,
     };
     let mut info = InfoWindow { child: None };
+    let (client, update_url) = update::Client::from_env();
+    let wake = events.clone();
+    let updater = Updater::new(
+        client,
+        update_url,
+        cfg_update,
+        Instant::now(),
+        crate::trace::default_dir().as_deref(),
+        Arc::new(move || {
+            let _ = wake.send(Event::Connections);
+        }),
+    );
     let mut published = status_file::Writer::new(status_file::path());
     let mut relay = Relay {
         cli: opts.cli,
@@ -1281,11 +1336,13 @@ pub fn run(opts: Options) -> ExitCode {
         watch,
         error: None,
         retry_listen: None,
+        updater,
     };
 
     let mut shown = relay.status();
     let mut tray = opts.tray.then(|| start_tray(&shown, events));
 
+    let mut installed = None;
     let mut next_poll = Instant::now() + WATCH_EVERY;
     loop {
         match rx.recv_timeout(next_poll.saturating_duration_since(Instant::now())) {
@@ -1297,6 +1354,7 @@ pub fn run(opts: Options) -> ExitCode {
                     h.reconnect();
                 }
             }
+            Ok(Event::Tray(TrayAction::InstallUpdate)) => relay.updater.install(),
             Ok(Event::Tray(TrayAction::Quit)) => {
                 eprintln!("quit from the tray");
                 break;
@@ -1316,6 +1374,11 @@ pub fn run(opts: Options) -> ExitCode {
             }
             if window.quit_requested() {
                 eprintln!("quit from the settings window");
+                break;
+            }
+            if let Some(exe) = relay.updater.poll(Instant::now()) {
+                eprintln!("update: in place, starting {}", exe.display());
+                installed = Some(exe);
                 break;
             }
         }
@@ -1338,7 +1401,7 @@ pub fn run(opts: Options) -> ExitCode {
     if let Some(ended) = TRACE.stop() {
         eprintln!("{ended}");
     }
-    ExitCode::SUCCESS
+    (ExitCode::SUCCESS, installed)
 }
 
 #[cfg(test)]
@@ -1356,6 +1419,7 @@ mod tests {
             smoothing: true,
             clipboard: true,
             language: Choice::Auto,
+            update: update::Policy::Notify,
         }
     }
 

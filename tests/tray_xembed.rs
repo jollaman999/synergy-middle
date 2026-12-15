@@ -83,6 +83,7 @@ fn status(state: State) -> TrayStatus {
         trace: None,
         clipboard: None,
         lang: Lang::En,
+        update: Default::default(),
     }
 }
 

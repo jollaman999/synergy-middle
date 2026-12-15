@@ -4,6 +4,10 @@
 //! Like the settings window it is a process of its own, one at a time
 //! (`LOCK` in the state folder), drawn with egui in the language the tray
 //! shows. No paths are shown: they belong in the log.
+//!
+//! While a relay runs, the latest release it knows of is shown with buttons
+//! to check again and to install a newer one; they ask the relay through
+//! `update::REQUEST_FILE` beside `status.json`.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
@@ -19,6 +23,7 @@ use crate::instance::{self, Hold};
 use crate::settings_ui;
 use crate::status_file::{self, Found, Snapshot};
 use crate::tray::{APP_NAME, State};
+use crate::update::{self, Phase, Request};
 
 /// The command line option that opens the window.
 pub const FLAG: &str = "--info";
@@ -34,7 +39,7 @@ pub const LOCK: &str = instance::INFO;
 pub const READ_EVERY: Duration = Duration::from_millis(500);
 
 /// The window's inner size; what does not fit scrolls.
-pub const WINDOW_SIZE: [f32; 2] = [520.0, 560.0];
+pub const WINDOW_SIZE: [f32; 2] = [520.0, 620.0];
 
 pub const REPOSITORY: &str = "https://github.com/jollaman999/synergy-middle";
 
@@ -48,6 +53,10 @@ const COLUMN_GAP: f32 = 14.0;
 pub struct InfoApp {
     /// None in unit tests, which set what is found themselves.
     status_path: Option<PathBuf>,
+    /// Where requests to the relay go; beside `status_path`.
+    request_path: Option<PathBuf>,
+    /// The request the buttons made last, for tests.
+    requested: Option<Request>,
     found: Found,
     next_read: Instant,
     /// The language while no relay runs: the config file's, or the system's.
@@ -66,8 +75,14 @@ pub struct InfoApp {
 impl InfoApp {
     /// A window reading `status_path`, in `fallback` while no relay runs.
     pub fn new(status_path: Option<PathBuf>, fallback: Lang) -> Self {
+        let request_path = status_path
+            .as_deref()
+            .and_then(Path::parent)
+            .map(|d| d.join(update::REQUEST_FILE));
         let mut app = InfoApp {
             status_path,
+            request_path,
+            requested: None,
             found: Found::NotRunning,
             next_read: Instant::now(),
             fallback,
@@ -131,9 +146,21 @@ impl InfoApp {
         ctx.request_repaint();
     }
 
-    fn draw(&self, ui: &mut egui::Ui, now_unix: u64) {
+    /// Asks the relay for `req`.
+    fn request(&mut self, req: Request) {
+        self.requested = Some(req);
+        if let Some(p) = &self.request_path
+            && let Err(e) = update::write_request(p, req)
+        {
+            eprintln!("info: cannot write {}: {e}", p.display());
+        }
+    }
+
+    /// Draws the window; gives what a button asked for.
+    fn draw(&self, ui: &mut egui::Ui, now_unix: u64) -> Option<Request> {
         let lang = self.lang;
         let t = |k: Key| k.text(lang);
+        let mut asked = None;
         section(ui, t(Key::SectionProgram), |ui| {
             rows(ui, "program", |ui, w| {
                 row(ui, w, t(Key::InfoName), &[APP_NAME.into()]);
@@ -143,6 +170,9 @@ impl InfoApp {
                     t(Key::InfoVersion),
                     &[env!("CARGO_PKG_VERSION").into()],
                 );
+                if let Found::Running(s) = &self.found {
+                    asked = update_row(ui, w, s, lang);
+                }
                 row(ui, w, t(Key::InfoCommit), &[COMMIT.into()]);
                 row(
                     ui,
@@ -170,7 +200,63 @@ impl InfoApp {
                 rows(ui, "relay", |ui, w| relay_rows(ui, w, s, lang, now_unix));
             }
         });
+        asked
     }
+}
+
+/// What `s` says of updates, in `lang`, and whether it is an error.
+pub fn update_text(s: &Snapshot, lang: Lang) -> (String, bool) {
+    let version = s.update.as_ref().map(|a| a.latest.as_str());
+    let with = |k: Key, name: &str, v: &str| fill(k.text(lang), &[(name, &v)]);
+    match (&s.update_state, version) {
+        (Phase::Failed(why), _) => (with(Key::InfoUpdateFailed, "why", why), true),
+        (Phase::Installing, Some(v)) => (with(Key::InfoUpdateInstalling, "version", v), false),
+        (Phase::Checking, _) => (Key::InfoUpdateChecking.text(lang).into(), false),
+        (_, Some(v)) => (with(Key::InfoUpdateAvailable, "version", v), false),
+        (Phase::UpToDate, None) => (Key::InfoUpdateUpToDate.text(lang).into(), false),
+        (Phase::Off, None) => (Key::InfoUpdateOff.text(lang).into(), false),
+        (_, None) => (Key::InfoUpdateNotChecked.text(lang).into(), false),
+    }
+}
+
+/// The latest release the relay knows of, with a button to check again and,
+/// while a newer one is known, one to install it.
+fn update_row(ui: &mut egui::Ui, w: f32, s: &Snapshot, lang: Lang) -> Option<Request> {
+    let busy = matches!(s.update_state, Phase::Checking | Phase::Installing);
+    let (text, error) = update_text(s, lang);
+    let mut text = egui::RichText::new(text);
+    if error {
+        text = text.color(ui.visuals().error_fg_color);
+    }
+    let mut asked = None;
+    ui.vertical(|ui| ui.label(Key::InfoUpdate.text(lang)));
+    ui.vertical(|ui| {
+        ui.set_width(w);
+        match &s.update {
+            Some(a) if !error && !a.url.is_empty() => {
+                if ui.link(text).on_hover_text(&a.url).clicked() {
+                    open_url(&a.url);
+                }
+            }
+            _ => {
+                ui.add(egui::Label::new(text).wrap());
+            }
+        }
+        ui.horizontal_wrapped(|ui| {
+            let check = egui::Button::new(Key::InfoCheckUpdates.text(lang));
+            if ui.add_enabled(!busy, check).clicked() {
+                asked = Some(Request::Check);
+            }
+            if let Some(a) = &s.update {
+                let label = fill(Key::InfoInstallUpdate.text(lang), &[("version", &a.latest)]);
+                if ui.add_enabled(!busy, egui::Button::new(label)).clicked() {
+                    asked = Some(Request::Install);
+                }
+            }
+        });
+    });
+    ui.end_row();
+    asked
 }
 
 /// The rows about the running relay.
@@ -340,6 +426,9 @@ pub fn layout(app: &mut InfoApp, ui: &mut egui::Ui) {
             .auto_shrink([false, false])
             .show(ui, |ui| app.draw(ui, now));
         app.spare = view - out.content_size.y;
+        if let Some(req) = out.inner {
+            app.request(req);
+        }
     });
 }
 
@@ -498,6 +587,11 @@ mod tests {
                 address: "127.0.0.1:51234".into(),
                 process: Some("synergyc[12345]".into()),
             }],
+            update: Some(update::Available {
+                latest: "10.20.30".into(),
+                url: "https://github.com/jollaman999/synergy-middle/releases/tag/v10.20.30".into(),
+            }),
+            update_state: Phase::Available,
         }
     }
 
@@ -552,7 +646,13 @@ mod tests {
             let s = snapshot(lang);
             let mut want = labels(lang);
             let clip = clipboard_text(lang, s.clipboard.as_ref().unwrap());
+            let found = fill(t(Key::InfoUpdateAvailable), &[("version", &"10.20.30")]);
+            let install = fill(t(Key::InfoInstallUpdate), &[("version", &"10.20.30")]);
             want.extend([
+                t(Key::InfoUpdate),
+                &found,
+                t(Key::InfoCheckUpdates),
+                &install,
                 t(Key::InfoState),
                 State::Connected.label(lang),
                 t(Key::InfoRate),
@@ -647,6 +747,105 @@ mod tests {
             let shown = texts(&mut app);
             assert!(drawn(&shown, Key::InfoUnreadable.text(app.lang())));
         }
+    }
+
+    #[test]
+    fn the_update_line_says_where_updates_stand() {
+        let s = snapshot(Lang::En);
+        let with = |update_state: Phase, found: bool| Snapshot {
+            update_state,
+            update: if found { s.update.clone() } else { None },
+            ..s.clone()
+        };
+        for (snap, want, error) in [
+            (with(Phase::Available, true), "v10.20.30 available", false),
+            (with(Phase::UpToDate, false), "Up to date", false),
+            (with(Phase::Checking, true), "Checking...", false),
+            (
+                with(Phase::Installing, true),
+                "Installing v10.20.30...",
+                false,
+            ),
+            (with(Phase::NotChecked, false), "Not checked yet", false),
+            (with(Phase::Off, false), "Automatic checks are off", false),
+            (with(Phase::Off, true), "v10.20.30 available", false),
+            (
+                with(Phase::Failed("checksum mismatch".into()), true),
+                "Failed: checksum mismatch",
+                true,
+            ),
+        ] {
+            assert_eq!(update_text(&snap, Lang::En), (want.to_string(), error));
+        }
+        assert_eq!(
+            update_text(&with(Phase::UpToDate, false), Lang::Ko).0,
+            "최신 상태"
+        );
+    }
+
+    /// Clicks the button whose text is `label` and gives what was asked.
+    fn click(app: &mut InfoApp, label: &str) -> Option<Request> {
+        let shown = texts(app);
+        let (_, rect, _) = shown
+            .iter()
+            .find(|(t, ..)| t == label)
+            .unwrap_or_else(|| panic!("no {label:?}"));
+        let at = rect.center();
+        let ctx = egui::Context::default();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, WINDOW_SIZE.into());
+        app.requested = None;
+        for events in [
+            vec![egui::Event::PointerMoved(at)],
+            vec![egui::Event::PointerButton {
+                pos: at,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: Default::default(),
+            }],
+            vec![egui::Event::PointerButton {
+                pos: at,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: Default::default(),
+            }],
+            vec![],
+        ] {
+            let input = egui::RawInput {
+                screen_rect: Some(screen),
+                events,
+                ..Default::default()
+            };
+            ctx.run_ui(input, |ui| layout(app, ui))
+                .textures_delta
+                .clear();
+        }
+        app.requested
+    }
+
+    #[test]
+    fn the_buttons_ask_the_running_relay() {
+        let dir =
+            std::env::temp_dir().join(format!("synergy-middle-info-{}-ask", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let status = dir.join(status_file::FILE);
+        let mut app = InfoApp::new(Some(status), Lang::En);
+        app.found = Found::Running(snapshot(Lang::En));
+        app.next_read = Instant::now() + Duration::from_secs(3600);
+        assert_eq!(click(&mut app, "Check for updates"), Some(Request::Check));
+        let request = dir.join(update::REQUEST_FILE);
+        assert_eq!(std::fs::read_to_string(&request).unwrap(), "check\n");
+        assert_eq!(click(&mut app, "Install v10.20.30"), Some(Request::Install));
+        assert_eq!(std::fs::read_to_string(&request).unwrap(), "install\n");
+
+        app.found = Found::Running(Snapshot {
+            update_state: Phase::Installing,
+            ..snapshot(Lang::En)
+        });
+        assert_eq!(click(&mut app, "Check for updates"), None, "busy");
+        app.found = Found::NotRunning;
+        let shown = texts(&mut app);
+        assert!(!drawn(&shown, "Check for updates"), "no relay to ask");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
