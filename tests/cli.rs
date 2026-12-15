@@ -115,7 +115,13 @@ fn upstream_name_resolving_to_listen_is_not_connected() {
         .unwrap();
     let home = config_home("selfname");
     let mut child = Command::new(env!("CARGO_BIN_EXE_synergy-middle"))
-        .args(["--mode", "fixed", "--listen", &listen.to_string()])
+        .args([
+            "--no-tray",
+            "--mode",
+            "fixed",
+            "--listen",
+            &listen.to_string(),
+        ])
         .args(["--upstream", &format!("localhost:{port}")])
         .env("XDG_CONFIG_HOME", &home)
         .stderr(Stdio::piped())

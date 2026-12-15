@@ -13,10 +13,14 @@
 //! while the cursor was moving, the rate drops one step after
 //! `BUSY_WINDOWS_DOWN` busy verdicts in a row, rises one step after
 //! `CLEAN_WINDOWS_UP` clean verdicts in a row, and then holds for `HOLD`.
+//!
+//! One thread owns the rate. In fixed mode it only stores the rate it is
+//! given and waits for the next `Command`.
 
 use std::net::SocketAddr;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{self, RecvTimeoutError, Sender};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -191,23 +195,33 @@ impl Rediscover {
     }
 }
 
+/// The signal adaptive mode measures, as text, for the tray.
+pub type SharedSignal = Arc<Mutex<Option<String>>>;
+
 pub struct Probe {
     listen: SocketAddr,
     inodes: Vec<u32>,
     schedule: Rediscover,
     found: Option<Result<Signal, String>>,
     diag: Option<SockDiag>,
+    shown: SharedSignal,
 }
 
 impl Probe {
     /// Watches the client connected to `listen`.
     pub fn new(listen: SocketAddr) -> Self {
+        Self::showing(listen, SharedSignal::default())
+    }
+
+    /// Like `new`, and keeps `shown` set to the signal found last.
+    pub fn showing(listen: SocketAddr, shown: SharedSignal) -> Self {
         Self {
             listen,
             inodes: Vec::new(),
             schedule: Rediscover::default(),
             found: None,
             diag: None,
+            shown,
         }
     }
 
@@ -218,6 +232,8 @@ impl Probe {
                 Ok(s) => eprintln!("adaptive signal: {s}"),
                 Err(why) => eprintln!("adaptive signal: none ({why})"),
             }
+            let text = found.as_ref().ok().map(|s| s.to_string());
+            *self.shown.lock().unwrap_or_else(|e| e.into_inner()) = text;
         }
         self.inodes = found.as_ref().map(|s| s.inodes.clone()).unwrap_or_default();
         self.found = Some(found);
@@ -264,22 +280,112 @@ impl Probe {
     }
 }
 
-/// Runs the controller loop on its own thread. `moves_in` counts cursor
-/// moves received from the server across all connections.
+/// What the rate thread does from now on.
+pub enum Command {
+    /// Adapt with this controller, starting at its current rate.
+    Adaptive(Controller),
+    /// Keep this rate in Hz and stop measuring.
+    Fixed(u32),
+    /// The relay now listens here; the client is looked for on it.
+    Listen(SocketAddr),
+}
+
+/// Talks to the rate thread.
+pub struct Rates {
+    commands: Sender<Command>,
+    signal: SharedSignal,
+}
+
+impl Rates {
+    pub fn send(&self, command: Command) {
+        let _ = self.commands.send(command);
+    }
+
+    /// The signal adaptive mode measures, if one was found.
+    pub fn signal(&self) -> Option<String> {
+        self.signal
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+}
+
+/// Counts for the once a minute adapt log line.
+#[derive(Default)]
+struct Summary {
+    ticks: u32,
+    active: u32,
+    busy: u32,
+    blind: u32,
+    max_backlog: u64,
+}
+
+/// Starts the thread that owns `interval_us` and runs `first`. `moves_in`
+/// counts cursor moves received from the server across all connections;
+/// `listen` is where the client connects.
 pub fn spawn(
     interval_us: Arc<AtomicU64>,
     moves_in: Arc<AtomicU64>,
-    mut ctl: Controller,
-    mut probe: Probe,
-) {
-    interval_us.store(ctl.current_us(), Ordering::Relaxed);
+    listen: SocketAddr,
+    first: Command,
+) -> Rates {
+    let (commands, rx) = mpsc::channel();
+    let signal = SharedSignal::default();
+    let shown = Arc::clone(&signal);
+    let _ = commands.send(first);
     thread::spawn(move || {
+        let mut listen = listen;
+        let mut running: Option<(Controller, Probe)> = None;
+        let mut next_tick = Instant::now() + TICK;
         let mut next_log = Instant::now() + LOG_EVERY;
         let mut last_moves = moves_in.load(Ordering::Relaxed);
-        let (mut ticks, mut active, mut busy, mut blind, mut max_backlog) =
-            (0u32, 0u32, 0u32, 0u32, 0u64);
+        let mut sum = Summary::default();
         loop {
-            thread::sleep(TICK);
+            let command = if running.is_some() {
+                rx.recv_timeout(next_tick.saturating_duration_since(Instant::now()))
+            } else {
+                rx.recv().map_err(|_| RecvTimeoutError::Disconnected)
+            };
+            match command {
+                Ok(Command::Adaptive(ctl)) => {
+                    interval_us.store(ctl.current_us(), Ordering::Relaxed);
+                    let probe = match running.take() {
+                        Some((_, probe)) => probe,
+                        None => Probe::showing(listen, Arc::clone(&shown)),
+                    };
+                    running = Some((ctl, probe));
+                    let now = Instant::now();
+                    (next_tick, next_log) = (now + TICK, now + LOG_EVERY);
+                    last_moves = moves_in.load(Ordering::Relaxed);
+                    sum = Summary::default();
+                    continue;
+                }
+                Ok(Command::Fixed(hz)) => {
+                    interval_us.store(crate::config::interval_us(hz), Ordering::Relaxed);
+                    running = None;
+                    *shown.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                    continue;
+                }
+                Ok(Command::Listen(addr)) => {
+                    listen = addr;
+                    if let Some((_, probe)) = running.as_mut() {
+                        *shown.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                        *probe = Probe::showing(listen, Arc::clone(&shown));
+                    }
+                    continue;
+                }
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => return,
+            }
+            let Some((ctl, probe)) = running.as_mut() else {
+                continue;
+            };
+            next_tick += TICK;
+            let now = Instant::now();
+            if next_tick < now {
+                next_tick = now + TICK;
+            }
+
             let backlog = probe.sample();
             let moves = moves_in.load(Ordering::Relaxed);
             let moving = moves != last_moves;
@@ -293,29 +399,35 @@ pub fn spawn(
                 );
             }
 
-            ticks += 1;
+            sum.ticks += 1;
             match backlog {
-                None => blind += 1,
+                None => sum.blind += 1,
                 Some(b) if moving => {
-                    active += 1;
+                    sum.active += 1;
                     if b > 0 {
-                        busy += 1;
-                        max_backlog = max_backlog.max(b);
+                        sum.busy += 1;
+                        sum.max_backlog = sum.max_backlog.max(b);
                     }
                 }
                 _ => {}
             }
             if Instant::now() >= next_log {
                 eprintln!(
-                    "adapt last {}s: polling rate {}Hz, backlog in {busy}/{active} moving samples max {max_backlog}B, unreadable {blind}/{ticks}",
+                    "adapt last {}s: polling rate {}Hz, backlog in {}/{} moving samples max {}B, unreadable {}/{}",
                     LOG_EVERY.as_secs(),
-                    ctl.current_hz()
+                    ctl.current_hz(),
+                    sum.busy,
+                    sum.active,
+                    sum.max_backlog,
+                    sum.blind,
+                    sum.ticks
                 );
-                (ticks, active, busy, blind, max_backlog) = (0, 0, 0, 0, 0);
+                sum = Summary::default();
                 next_log += LOG_EVERY;
             }
         }
     });
+    Rates { commands, signal }
 }
 
 #[cfg(test)]

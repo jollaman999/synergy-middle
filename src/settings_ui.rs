@@ -5,6 +5,8 @@
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use eframe::egui;
 
@@ -38,6 +40,13 @@ pub const FIXED_HELP: &str = "Always uses polling_rate.";
 pub const RANGE_HELP: &str = "The range adaptive mode moves within.";
 pub const SAVED: &str = "Saved - applied by the running relay within a second";
 pub const UPSTREAM_REQUIRED: &str = "upstream is required: the Synergy server as HOST:PORT";
+pub const QUIT_RELAY_LABEL: &str = "Quit synergy-middle";
+/// Set by the relay on the settings window it starts; the window then
+/// offers `QUIT_RELAY_LABEL`.
+pub const FROM_RELAY_ENV: &str = "SYNERGY_MIDDLE_FROM_RELAY";
+/// The settings window exits with this when `QUIT_RELAY_LABEL` was used,
+/// and the relay that started it stops.
+pub const QUIT_RELAY_EXIT: u8 = 3;
 
 /// Modes this build can run.
 pub fn modes() -> &'static [Mode] {
@@ -195,6 +204,8 @@ pub struct SettingsApp {
     /// The form as last saved, while it has not been edited since.
     saved: Option<Form>,
     pub status: Status,
+    quit_button: bool,
+    quit_relay: Arc<AtomicBool>,
 }
 
 impl SettingsApp {
@@ -206,7 +217,25 @@ impl SettingsApp {
             error,
             saved: None,
             status: Status::default(),
+            quit_button: false,
+            quit_relay: Arc::default(),
         }
+    }
+
+    /// Adds `QUIT_RELAY_LABEL`, for a window started by the relay.
+    pub fn with_quit_button(mut self) -> Self {
+        self.quit_button = true;
+        self
+    }
+
+    /// Asks the relay that started this window to stop.
+    pub fn quit_relay(&mut self) {
+        self.quit_relay.store(true, Ordering::Relaxed);
+    }
+
+    /// True once `quit_relay` was called.
+    pub fn quits_relay(&self) -> bool {
+        self.quit_relay.load(Ordering::Relaxed)
     }
 
     pub fn form(&self) -> &Form {
@@ -303,6 +332,10 @@ impl SettingsApp {
             if ui.button("Close").clicked() {
                 ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
             }
+            if self.quit_button && ui.button(QUIT_RELAY_LABEL).clicked() {
+                self.quit_relay();
+                ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+            }
         });
         if self.is_saved() {
             ui.colored_label(green, SAVED);
@@ -337,11 +370,23 @@ pub fn native_options() -> eframe::NativeOptions {
     }
 }
 
+/// The exit status of the window: `QUIT_RELAY_EXIT` when the relay is to
+/// stop, else 0.
+pub fn exit_status(quit_relay: bool) -> u8 {
+    if quit_relay { QUIT_RELAY_EXIT } else { 0 }
+}
+
 /// Opens the settings window for `config_path` and returns when it closes.
-pub fn run(config_path: &Path) -> ExitCode {
-    let app = SettingsApp::new(config_path);
+/// With `quit_button` the window also offers to stop the relay that
+/// started it, and exits with `QUIT_RELAY_EXIT` when that is used.
+pub fn run(config_path: &Path, quit_button: bool) -> ExitCode {
+    let mut app = SettingsApp::new(config_path);
+    if quit_button {
+        app = app.with_quit_button();
+    }
+    let quit = Arc::clone(&app.quit_relay);
     match eframe::run_native(TITLE, native_options(), Box::new(|_| Ok(Box::new(app)))) {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(()) => ExitCode::from(exit_status(quit.load(Ordering::Relaxed))),
         Err(e) => {
             eprintln!("cannot open the settings window: {e}");
             ExitCode::FAILURE
@@ -519,6 +564,18 @@ mod tests {
         assert_eq!(load_form(&path), (good, None));
         std::fs::remove_file(&path).unwrap();
         std::fs::remove_dir(&dir).unwrap();
+    }
+
+    #[test]
+    fn quit_relay_gives_its_own_exit_status() {
+        let mut app = SettingsApp::new(Path::new("/nonexistent/config.yaml"));
+        assert!(!app.quits_relay());
+        assert_eq!(exit_status(app.quits_relay()), 0);
+        app.quit_relay();
+        assert!(app.quits_relay());
+        assert_eq!(exit_status(app.quits_relay()), QUIT_RELAY_EXIT);
+        assert_ne!(QUIT_RELAY_EXIT, 1, "1 is a failure to open the window");
+        assert_ne!(QUIT_RELAY_EXIT, 2, "2 is a usage error");
     }
 
     #[test]

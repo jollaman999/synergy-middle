@@ -466,7 +466,7 @@ pub fn render(s: &Settings) -> String {
 # synergy-middle configuration
 # Location: ~/.config/synergy-middle/config.yaml
 #   (Windows: %APPDATA%\\synergy-middle\\config.yaml)
-# Restart synergy-middle to apply changes.
+# Changes are applied as soon as the file is saved.
 # Every key except upstream is optional; command line options win over this file.
 # Unknown keys and values that are not in the allowed lists are errors.
 

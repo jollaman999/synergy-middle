@@ -1,4 +1,5 @@
 pub mod adapt;
+pub mod app;
 pub mod coalesce;
 pub mod config;
 pub mod detect;

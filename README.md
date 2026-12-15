@@ -153,9 +153,10 @@ moves a second; of the moves that arrive in between only the newest is sent.
 In adaptive mode `min_polling_rate <= polling_rate <= max_polling_rate` must
 hold; in fixed mode the range keys are not allowed.
 
-Every key except `upstream` is optional. Apply changes with
-`systemctl --user restart synergy-middle`. An unknown key or a value outside
-the allowed lists stops the start with a message naming it.
+Every key except `upstream` is optional. Changes are applied as soon as the
+file is saved. An unknown key or a value outside the allowed lists stops the
+start with a message naming it; while running, the previous settings stay in
+use until the file is fixed.
 
 Command line options override the file:
 

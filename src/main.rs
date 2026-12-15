@@ -1,15 +1,9 @@
-use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
-use std::process::ExitCode;
-use std::sync::atomic::AtomicU64;
-use std::sync::{Arc, Mutex};
-use std::thread;
-use std::time::{Duration, Instant};
-
 use std::path::PathBuf;
+use std::process::ExitCode;
 
-use synergy_middle::adapt::{self, Controller, Probe};
-use synergy_middle::config::{self, Mode, RawConfig};
-use synergy_middle::relay;
+use synergy_middle::app::{self, Options};
+use synergy_middle::config::{self, RawConfig};
+use synergy_middle::settings_ui;
 
 const USAGE: &str = "\
 usage: synergy-middle [--config FILE] [options]
@@ -38,6 +32,7 @@ struct Args {
     cli: RawConfig,
     config: Option<PathBuf>,
     settings: bool,
+    no_tray: bool,
 }
 
 #[derive(Debug, PartialEq)]
@@ -72,7 +67,7 @@ fn parse_args(argv: impl IntoIterator<Item = String>) -> Result<Args, Exit> {
             "--polling-rate" => out.cli.polling_rate = Some(rate(&flag, value()?)?),
             "--min-polling-rate" => out.cli.min_polling_rate = Some(rate(&flag, value()?)?),
             "--max-polling-rate" => out.cli.max_polling_rate = Some(rate(&flag, value()?)?),
-            "--no-tray" => {}
+            "--no-tray" => out.no_tray = true,
             "--settings" => out.settings = true,
             "-V" | "--version" => return Err(Exit::Version),
             "-h" | "--help" => return Err(Exit::Help),
@@ -80,77 +75,6 @@ fn parse_args(argv: impl IntoIterator<Item = String>) -> Result<Args, Exit> {
         }
     }
     Ok(out)
-}
-
-/// How often a run of identical upstream failures is summed up in the log.
-const FAILURE_SUMMARY_EVERY: Duration = Duration::from_secs(60);
-
-/// Keeps the log short while the upstream server cannot be reached: the
-/// first failure and every change are logged, a run of the same failure is
-/// summed up once a minute.
-#[derive(Default)]
-struct Attempts {
-    failing: Option<String>,
-    repeats: u64,
-    since: Option<Instant>,
-}
-
-impl Attempts {
-    /// Lines to log for a failed attempt by the client at `peer`.
-    fn failed(&mut self, peer: &str, error: String, now: Instant) -> Vec<String> {
-        if self.failing.as_ref() == Some(&error) {
-            self.repeats += 1;
-            let since = *self.since.get_or_insert(now);
-            if now.duration_since(since) < FAILURE_SUMMARY_EVERY {
-                return Vec::new();
-            }
-            return self.summary(now).into_iter().collect();
-        }
-        let mut lines: Vec<String> = self.summary(now).into_iter().collect();
-        lines.push(format!(
-            "client {peer} connected but the upstream server is unreachable: {error}"
-        ));
-        self.failing = Some(error);
-        lines
-    }
-
-    /// Lines to log for a successful attempt, before the line that names
-    /// the new connection.
-    fn succeeded(&mut self, now: Instant) -> Vec<String> {
-        let line = self.summary(now);
-        self.failing = None;
-        line.into_iter().collect()
-    }
-
-    fn summary(&mut self, now: Instant) -> Option<String> {
-        let since = self.since.replace(now)?;
-        let repeats = std::mem::take(&mut self.repeats);
-        let error = self.failing.as_ref()?;
-        (repeats > 0).then(|| {
-            format!(
-                "{repeats} connection attempts failed in the last {:.0} s: {error}",
-                now.duration_since(since).as_secs_f64()
-            )
-        })
-    }
-}
-
-/// Resolves and connects to the upstream server for one client.
-fn open_upstream(upstream: &str, listen: SocketAddr) -> Result<(TcpStream, SocketAddr), String> {
-    let addr = match upstream.to_socket_addrs().map(|mut a| a.next()) {
-        Ok(Some(a)) => a,
-        Ok(None) => return Err(format!("no address for {upstream}")),
-        Err(e) => return Err(format!("cannot resolve {upstream}: {e}")),
-    };
-    if config::reaches_listen(listen, addr) {
-        return Err(format!(
-            "upstream resolves to our own listen address ({upstream} is {addr})"
-        ));
-    }
-    match relay::connect(addr) {
-        Ok(s) => Ok((s, addr)),
-        Err(e) => Err(format!("cannot connect to {upstream} ({addr}): {e}")),
-    }
 }
 
 fn main() -> ExitCode {
@@ -171,107 +95,18 @@ fn main() -> ExitCode {
         }
     };
     if args.settings {
-        eprintln!("--settings is not implemented yet");
-        return ExitCode::FAILURE;
-    }
-
-    let (file, path) = match config::load_file(args.config.as_deref()) {
-        Ok(f) => f,
-        Err(e) => {
-            eprintln!("{e}");
+        let Some(path) = args.config.or_else(config::default_path) else {
+            eprintln!("no config file path: pass --config FILE");
             return ExitCode::from(2);
-        }
-    };
-    let source = match &path {
-        Some(p) => p.display().to_string(),
-        None => "command line only".to_string(),
-    };
-    let cfg = match config::resolve(args.cli, file) {
-        Ok(s) => s,
-        Err(e) => {
-            eprintln!("invalid settings ({source}): {e}");
-            return ExitCode::from(2);
-        }
-    };
-
-    let listener = match TcpListener::bind(cfg.listen) {
-        Ok(l) => l,
-        Err(e) => {
-            eprintln!("cannot listen on {}: {e}", cfg.listen);
-            return ExitCode::FAILURE;
-        }
-    };
-    let interval_us = Arc::new(AtomicU64::new(config::interval_us(cfg.polling_rate)));
-    let moves_in = Arc::new(AtomicU64::new(0));
-    eprintln!(
-        "synergy-middle {} settings from {}",
-        env!("CARGO_PKG_VERSION"),
-        source
-    );
-    eprintln!(
-        "listening on {} -> {} mode {} polling rate {}Hz",
-        cfg.listen,
-        cfg.upstream,
-        cfg.mode.as_str(),
-        cfg.polling_rate
-    );
-    if cfg.mode == Mode::Adaptive {
-        eprintln!(
-            "adapting in steps between {}Hz and {}Hz",
-            cfg.min_polling_rate, cfg.max_polling_rate
-        );
-        adapt::spawn(
-            Arc::clone(&interval_us),
-            Arc::clone(&moves_in),
-            Controller::new(cfg.min_polling_rate, cfg.max_polling_rate, cfg.polling_rate),
-            Probe::new(cfg.listen),
-        );
-    }
-
-    let attempts = Arc::new(Mutex::new(Attempts::default()));
-    for conn in listener.incoming() {
-        let client = match conn {
-            Ok(c) => c,
-            Err(e) => {
-                eprintln!("accept failed: {e}");
-                continue;
-            }
         };
-        let peer = client
-            .peer_addr()
-            .map(|a| a.to_string())
-            .unwrap_or_default();
-        let upstream = cfg.upstream.clone();
-        let listen = cfg.listen;
-        let interval_us = Arc::clone(&interval_us);
-        let moves_in = Arc::clone(&moves_in);
-        let attempts = Arc::clone(&attempts);
-        thread::spawn(move || {
-            let opened = open_upstream(&upstream, listen);
-            let lines = {
-                let mut a = attempts.lock().unwrap_or_else(|e| e.into_inner());
-                match &opened {
-                    Ok(_) => a.succeeded(Instant::now()),
-                    Err(e) => a.failed(&peer, e.clone(), Instant::now()),
-                }
-            };
-            for line in lines {
-                eprintln!("{line}");
-            }
-            let Ok((server, addr)) = opened else {
-                return;
-            };
-            eprintln!("client {peer} connected to upstream {upstream} ({addr})");
-            match relay::serve(client, server, interval_us, moves_in) {
-                Ok(s) => eprintln!(
-                    "client {peer} closed: moves received {} sent {}",
-                    s.received, s.sent
-                ),
-                Err(e) => eprintln!("client {peer} ended: {e}"),
-            }
-        });
+        let from_relay = std::env::var_os(settings_ui::FROM_RELAY_ENV).is_some();
+        return settings_ui::run(&path, from_relay);
     }
-    ExitCode::SUCCESS
+    app::run(Options {
+        cli: args.cli,
+        config: args.config,
+        tray: !args.no_tray,
+    })
 }
 
 #[cfg(test)]
@@ -315,9 +150,11 @@ mod tests {
                 },
                 config: Some(PathBuf::from("c.yaml")),
                 settings: false,
+                no_tray: true,
             }
         );
         assert!(parse(&["--settings"]).unwrap().settings);
+        assert!(!parse(&["--settings"]).unwrap().no_tray);
     }
 
     #[test]
@@ -332,49 +169,6 @@ mod tests {
                 other => panic!("{args:?} -> {other:?}"),
             }
         }
-    }
-
-    #[test]
-    fn repeated_upstream_failures_are_summed_up() {
-        let t0 = Instant::now();
-        let at = |s: u64| t0 + Duration::from_secs(s);
-        let refused = || "cannot connect to a:1: refused".to_string();
-        let mut a = Attempts::default();
-        assert!(a.succeeded(at(0)).is_empty(), "nothing failed before");
-        assert_eq!(
-            a.failed("p:1", refused(), at(0)),
-            [
-                "client p:1 connected but the upstream server is unreachable: cannot connect to a:1: refused"
-            ]
-        );
-        for s in 1..60 {
-            assert!(a.failed("p:1", refused(), at(s)).is_empty(), "second {s}");
-        }
-        assert_eq!(
-            a.failed("p:1", refused(), at(61)),
-            ["60 connection attempts failed in the last 61 s: cannot connect to a:1: refused"]
-        );
-        assert!(a.failed("p:1", refused(), at(62)).is_empty());
-        assert_eq!(
-            a.failed("p:2", "cannot resolve a:1: unknown".to_string(), at(70)),
-            [
-                "1 connection attempts failed in the last 9 s: cannot connect to a:1: refused",
-                "client p:2 connected but the upstream server is unreachable: cannot resolve a:1: unknown",
-            ]
-        );
-        assert!(a.succeeded(at(71)).is_empty());
-        assert!(a.succeeded(at(72)).is_empty());
-        assert_eq!(
-            a.failed("p:1", refused(), at(80)),
-            [
-                "client p:1 connected but the upstream server is unreachable: cannot connect to a:1: refused"
-            ]
-        );
-        assert!(a.failed("p:1", refused(), at(81)).is_empty());
-        assert_eq!(
-            a.succeeded(at(85)),
-            ["1 connection attempts failed in the last 5 s: cannot connect to a:1: refused"]
-        );
     }
 
     #[test]

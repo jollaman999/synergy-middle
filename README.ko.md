@@ -142,9 +142,9 @@ max_polling_rate: 2000
 `min_polling_rate <= polling_rate <= max_polling_rate` 여야 하고, fixed 에서는 범위
 키를 쓰면 에러입니다.
 
-`upstream` 말고는 모두 생략할 수 있습니다. 바꾼 설정은
-`systemctl --user restart synergy-middle` 로 반영합니다. 모르는 키나 허용 목록 밖의
-값이 있으면 그 이름을 알려주고 시작하지 않습니다.
+`upstream` 말고는 모두 생략할 수 있습니다. 바꾼 설정은 파일을 저장하면 바로
+반영됩니다. 모르는 키나 허용 목록 밖의 값이 있으면 그 이름을 알려주고 시작하지
+않습니다. 실행 중에 잘못된 값을 저장하면 파일을 고칠 때까지 이전 설정으로 계속 돕니다.
 
 실행 인자가 설정 파일보다 우선합니다.
 
