@@ -2497,6 +2497,7 @@ name = "synergy-middle"
 version = "0.2.0"
 dependencies = [
  "eframe",
+ "image",
  "ksni",
  "tray-icon",
  "windows-sys 0.61.2",

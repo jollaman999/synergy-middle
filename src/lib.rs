@@ -10,6 +10,7 @@ pub mod relay;
 pub mod resample;
 pub mod rt;
 pub mod settings_ui;
+pub mod synergy_clip;
 pub mod trace;
 pub mod tray;
 pub mod wait;
