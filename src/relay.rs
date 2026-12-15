@@ -42,7 +42,15 @@ pub fn serve(
     moves_in: Arc<AtomicU64>,
     smoothing: Arc<AtomicBool>,
 ) -> io::Result<Stats> {
-    serve_with(client, server, interval_us, rate_hz, moves_in, smoothing, None)
+    serve_with(
+        client,
+        server,
+        interval_us,
+        rate_hz,
+        moves_in,
+        smoothing,
+        None,
+    )
 }
 
 /// Like `serve`, sharing the clipboard through `clip` when given.
