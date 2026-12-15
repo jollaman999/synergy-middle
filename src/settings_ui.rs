@@ -11,6 +11,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use eframe::egui;
 
 use crate::config::{self, Mode, RATES_HZ, RawConfig, Settings};
+use crate::tray::icon;
 
 pub const TITLE: &str = "synergy-middle settings";
 
@@ -361,11 +362,24 @@ impl eframe::App for SettingsApp {
     }
 }
 
+const WINDOW_ICON_SIZE: u32 = 64;
+
+/// The tray icon in its connected colour, for the title bar and taskbar.
+pub fn window_icon() -> egui::IconData {
+    let image = icon::render(WINDOW_ICON_SIZE, icon::GREEN);
+    egui::IconData {
+        rgba: image.rgba_bytes(),
+        width: image.size,
+        height: image.size,
+    }
+}
+
 pub fn native_options() -> eframe::NativeOptions {
     eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title(TITLE)
-            .with_inner_size([560.0, 520.0]),
+            .with_inner_size([560.0, 520.0])
+            .with_icon(window_icon()),
         ..Default::default()
     }
 }
@@ -407,6 +421,19 @@ mod tests {
             min_polling_rate: min,
             max_polling_rate: max,
         }
+    }
+
+    #[test]
+    fn window_icon_is_the_tray_icon() {
+        let icon = native_options().viewport.icon.expect("window icon");
+        assert_eq!((icon.width, icon.height), (64, 64));
+        assert_eq!(icon.rgba.len(), 64 * 64 * 4);
+        assert_eq!(&icon.rgba[..4], [0, 0, 0, 0]);
+        let left_of_pointer = ((32 * 64 + 12) * 4) as usize;
+        assert_eq!(
+            &icon.rgba[left_of_pointer..left_of_pointer + 4],
+            [0x2e, 0xa0, 0x43, 255]
+        );
     }
 
     #[test]
