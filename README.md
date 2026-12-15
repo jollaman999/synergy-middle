@@ -2,6 +2,8 @@
 
 # synergy-middle
 
+![Tray icon, menu and settings window: changing the polling rate applies at once](docs/demo.gif)
+
 Use Synergy with your high-end, high polling rate mouse.
 
 A small relay that runs next to the Synergy client. It passes everything
