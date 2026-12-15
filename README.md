@@ -95,7 +95,8 @@ Turning it off made the pointer speed the same at every polling rate.
   tray shows the rate in use. Rate changes are logged at most once per 5 s;
   the changes in between are summed up in the next line, with the range they
   covered. Each change of the watched client or desktop is logged too.
-- Both relay threads (moves to the client, clicks and keys to the server) ask
+- Both relay threads (server to client: moves, clicks and keys; client to
+  server: keep-alives, screen info and clipboard) ask
   for a higher priority so ticks stay on time while the CPU is busy: on Linux
   SCHED_RR through rtkit, or a lower nice value if realtime is refused; on
   Windows the MMCSS "Games" task. The result is logged as

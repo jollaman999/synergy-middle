@@ -1,5 +1,6 @@
-//! Raising the priority of the relay threads: the one that sends moves to
-//! the client and the one that copies the client's clicks and keys to the
+//! Raising the priority of the relay threads: the one that passes what the
+//! server sends (moves, clicks, keys) to the client and the one that passes
+//! what the client sends back (keep-alives, screen info, clipboard) to the
 //! server.
 //!
 //! The first wakes once per tick. Under CPU load an ordinary thread waits
