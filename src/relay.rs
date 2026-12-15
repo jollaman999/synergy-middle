@@ -280,16 +280,14 @@ fn downward(
 
         let elapsed = now.saturating_duration_since(stats_from);
         if elapsed >= STATS_EVERY {
-            eprintln!(
-                "{}",
-                stats_line(
-                    elapsed,
-                    moves.received - last_received,
-                    moves.sent - last_sent,
-                    rate_hz.load(Ordering::Relaxed),
-                    us
-                )
-            );
+            let (received, sent) = (moves.received - last_received, moves.sent - last_sent);
+            // A minute without moves says nothing; leave it out of the log.
+            if received > 0 || sent > 0 {
+                eprintln!(
+                    "{}",
+                    stats_line(elapsed, received, sent, rate_hz.load(Ordering::Relaxed), us)
+                );
+            }
             (last_received, last_sent) = (moves.received, moves.sent);
             stats_from = now;
         }

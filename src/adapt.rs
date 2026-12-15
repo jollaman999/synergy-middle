@@ -662,7 +662,10 @@ pub fn spawn(
                 }
                 _ => {}
             }
-            if now >= next_log {
+            // A minute without cursor motion or a rate change says nothing;
+            // leave it out of the log.
+            let eventful = sum.active > 0 || sum.low_hz.is_some_and(|l| l != sum.high_hz);
+            if now >= next_log && eventful {
                 eprintln!(
                     "adapt last {}s: polling rate {}Hz ({}..{}Hz), backlog in {}/{} moving samples max {}B, unreadable {}/{}",
                     LOG_EVERY.as_secs(),
@@ -675,6 +678,8 @@ pub fn spawn(
                     sum.blind,
                     sum.ticks
                 );
+            }
+            if now >= next_log {
                 sum = Summary::default();
                 next_log += LOG_EVERY;
             }
