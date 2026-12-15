@@ -3,9 +3,9 @@
 use std::ffi::c_int;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{mpsc, mpsc::Receiver};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -13,6 +13,7 @@ use synergy_middle::frame::abs_move;
 use synergy_middle::relay;
 use synergy_middle::rt::{self, Outcome};
 
+const SCHED_OTHER: c_int = 0;
 const SCHED_RR: c_int = 2;
 const SCHED_RESET_ON_FORK: c_int = 0x4000_0000;
 
@@ -26,6 +27,24 @@ unsafe extern "C" {
     fn sched_getscheduler(pid: c_int) -> c_int;
     fn sched_getparam(pid: c_int, param: *mut SchedParam) -> c_int;
     fn getpriority(which: c_int, who: c_int) -> c_int;
+}
+
+/// The tests count the realtime threads of this process; one at a time.
+fn serial() -> MutexGuard<'static, ()> {
+    static SERIAL: Mutex<()> = Mutex::new(());
+    SERIAL.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Waits at most 3 s for thread `tid` to become realtime.
+fn becomes_realtime(tid: c_int) -> bool {
+    let t0 = Instant::now();
+    while t0.elapsed() < Duration::from_secs(3) {
+        if realtime_threads().contains(&tid) {
+            return true;
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+    false
 }
 
 /// "Max realtime timeout" soft and hard limits of this process.
@@ -107,6 +126,7 @@ fn flood(server: &mut TcpStream, every: Duration, until: Instant) {
 
 #[test]
 fn relay_thread_runs_realtime_and_survives_moves() {
+    let _serial = serial();
     wait_for_rtkit();
     let server_l = TcpListener::bind("127.0.0.1:0").unwrap();
     let relay_l = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -124,6 +144,7 @@ fn relay_thread_runs_realtime_and_survives_moves() {
             c,
             s,
             iv,
+            Arc::new(AtomicU32::new(0)),
             Arc::new(AtomicU64::new(0)),
             Arc::new(AtomicBool::new(true)),
         )
@@ -226,4 +247,99 @@ fn relay_thread_runs_realtime_and_survives_moves() {
     let stats = relay_thread.join().unwrap().unwrap();
     assert!(reader.join().unwrap() > 0);
     assert!(stats.sent > 3000, "sent {}", stats.sent);
+}
+
+/// A relay whose server never stops sending, with the relay thread's id.
+fn flooded_relay() -> (
+    thread::JoinHandle<std::io::Result<relay::Stats>>,
+    c_int,
+    TcpStream,
+    thread::JoinHandle<usize>,
+) {
+    let server_l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let relay_l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let upstream = server_l.local_addr().unwrap();
+    let relay_addr = relay_l.local_addr().unwrap();
+    let (tid_tx, tid_rx): (_, Receiver<c_int>) = mpsc::channel();
+    let relay_thread = thread::spawn(move || {
+        // SAFETY: gettid has no preconditions.
+        tid_tx.send(unsafe { gettid() }).unwrap();
+        let (c, _) = relay_l.accept().unwrap();
+        let s = relay::connect(upstream).unwrap();
+        relay::serve(
+            c,
+            s,
+            Arc::new(AtomicU64::new(125)),
+            Arc::new(AtomicU32::new(8000)),
+            Arc::new(AtomicU64::new(0)),
+            Arc::new(AtomicBool::new(true)),
+        )
+    });
+    let tid = tid_rx.recv().unwrap();
+    let mut client = TcpStream::connect(relay_addr).unwrap();
+    let (server, _) = server_l.accept().unwrap();
+    let reader = thread::spawn(move || {
+        let mut buf = vec![0u8; 1 << 16];
+        let mut got = 0;
+        while let Ok(n) = client.read(&mut buf) {
+            if n == 0 {
+                break;
+            }
+            got += n;
+        }
+        got
+    });
+    (relay_thread, tid, server, reader)
+}
+
+#[test]
+fn a_flooded_relay_thread_stays_realtime_and_alive() {
+    let _serial = serial();
+    wait_for_rtkit();
+    let (relay_thread, tid, mut server, reader) = flooded_relay();
+    if !becomes_realtime(tid) {
+        println!("skipped: the relay thread did not become realtime");
+        return;
+    }
+    // Moves back to back for 1 s, five times the hard RLIMIT_RTTIME: the
+    // relay thread never has to wait for bytes and must sleep by itself.
+    let chunk: Vec<u8> = (0..4096).flat_map(|i| abs_move(i, i)).collect();
+    let t0 = Instant::now();
+    while t0.elapsed() < Duration::from_secs(1) {
+        server.write_all(&chunk).unwrap();
+    }
+    assert!(realtime_threads().contains(&tid), "relay thread lowered");
+    drop(server);
+    let stats = relay_thread.join().unwrap().unwrap();
+    assert!(reader.join().unwrap() > 0);
+    assert!(stats.received > 100_000, "received {}", stats.received);
+}
+
+#[test]
+fn a_realtime_thread_that_never_sleeps_is_lowered_not_killed() {
+    let _serial = serial();
+    wait_for_rtkit();
+    let spinner = thread::spawn(|| {
+        rt::raise_this_thread();
+        // SAFETY: gettid has no preconditions.
+        let tid = unsafe { gettid() };
+        if !becomes_realtime(tid) {
+            return None;
+        }
+        let limits = rttime_limits();
+        // Twice the hard limit without sleeping.
+        let t0 = Instant::now();
+        while t0.elapsed() < Duration::from_millis(400) {
+            std::hint::spin_loop();
+        }
+        // SAFETY: plain syscall on this thread.
+        Some((limits, unsafe { sched_getscheduler(0) }))
+    });
+    let Some((limits, policy)) = spinner.join().unwrap() else {
+        println!("skipped: the thread did not become realtime");
+        return;
+    };
+    assert_eq!(policy & !SCHED_RESET_ON_FORK, SCHED_OTHER, "{policy:#x}");
+    assert_ne!(policy & SCHED_RESET_ON_FORK, 0, "{policy:#x}");
+    assert_eq!(rttime_limits(), limits, "the soft limit is put back");
 }

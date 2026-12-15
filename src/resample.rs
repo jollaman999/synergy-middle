@@ -112,6 +112,15 @@ impl Timeline {
         self.pending = pending;
     }
 
+    /// Forgets every move: the next read is placed as if it were the first,
+    /// its newest move alone. How bunched reads have come is kept.
+    pub fn forget(&mut self) {
+        self.read = None;
+        self.samples.clear();
+        self.prev_read = None;
+        self.pending = false;
+    }
+
     /// Places the moves of the read that came in last.
     fn place(&mut self) {
         let Some((now, moves)) = self.read.take() else {
@@ -395,6 +404,28 @@ mod tests {
         }
         let last = got.last().unwrap();
         assert_eq!(last.3, last.4);
+    }
+
+    #[test]
+    fn after_forget_the_next_read_starts_afresh_whatever_the_lag() {
+        let (mut t, t0) = started();
+        let mut x = 0;
+        run(&mut t, t0, &mut x, (2, 40), 2, 2);
+        assert_eq!(t.lag(), Duration::from_millis(2));
+        t.forget();
+        assert!(!t.pending());
+        assert_eq!(t.newest(), None);
+        for p in [(1890, 500), (1900, 500)] {
+            t.push(p, ms(t0, 41.0));
+        }
+        assert_eq!(
+            t.read_off(ms(t0, 41.0), Duration::from_millis(1)),
+            Some((1900, 500))
+        );
+        assert!(!t.pending());
+        t.push((1910, 500), ms(t0, 42.0));
+        let next = t.read_off(ms(t0, 42.0), Duration::from_millis(1)).unwrap();
+        assert!((1900..=1910).contains(&next.0), "{next:?}");
     }
 
     #[test]

@@ -3,15 +3,16 @@
 //! Server to client goes through the coalescer, which smooths the moves
 //! while `smoothing` is set. Client to server is copied unchanged.
 
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpStream};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::coalesce::Coalescer;
 use crate::frame::{FrameBuf, is_abs_move, trim};
+use crate::rt::Breather;
 use crate::trace::{self, Event, SendKind, TRACE};
 use crate::wait::{self, ClientQueue};
 
@@ -27,10 +28,14 @@ pub fn connect(upstream: SocketAddr) -> io::Result<TcpStream> {
     TcpStream::connect_timeout(&upstream, Duration::from_secs(5))
 }
 
+/// `interval_us` is the tick in microseconds and `rate_hz` the polling rate
+/// it was made from, for the log: an interval in whole microseconds can
+/// stand for more than one rate.
 pub fn serve(
     client: TcpStream,
     server: TcpStream,
     interval_us: Arc<AtomicU64>,
+    rate_hz: Arc<AtomicU32>,
     moves_in: Arc<AtomicU64>,
     smoothing: Arc<AtomicBool>,
 ) -> io::Result<Stats> {
@@ -42,7 +47,7 @@ pub fn serve(
     let upward = thread::spawn(move || {
         crate::rt::raise_this_thread();
         let (mut from, mut to) = (up_client, up_server);
-        let _ = io::copy(&mut from, &mut to);
+        let _ = copy(&mut from, &mut to);
         let _ = to.shutdown(Shutdown::Both);
         let _ = from.shutdown(Shutdown::Both);
     });
@@ -50,7 +55,8 @@ pub fn serve(
     wait::precise_timers();
     let conn = TRACE.next_conn();
     TRACE.record(Instant::now(), Event::Open { conn });
-    let result = downward(conn, &server, &client, &interval_us, &moves_in, &smoothing);
+    let rate = (&*interval_us, &*rate_hz);
+    let result = downward(conn, &server, &client, rate, &moves_in, &smoothing);
     TRACE.record(Instant::now(), Event::Close { conn });
     let _ = server.shutdown(Shutdown::Both);
     let _ = client.shutdown(Shutdown::Both);
@@ -58,11 +64,28 @@ pub fn serve(
     result
 }
 
+/// Copies `from` to `to` until `from` ends, sleeping a moment now and then
+/// if it never has to wait (see `rt::Breather`).
+fn copy(from: &mut TcpStream, to: &mut TcpStream) -> io::Result<()> {
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut breather = Breather::new();
+    loop {
+        breather.breathe();
+        let n = match from.read(&mut buf) {
+            Ok(0) => return Ok(()),
+            Ok(n) => n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        to.write_all(&buf[..n])?;
+    }
+}
+
 fn downward(
     conn: u64,
     server: &TcpStream,
     mut client: &TcpStream,
-    interval_us: &AtomicU64,
+    (interval_us, rate_hz): (&AtomicU64, &AtomicU32),
     moves_in: &AtomicU64,
     smoothing: &AtomicBool,
 ) -> io::Result<Stats> {
@@ -73,8 +96,10 @@ fn downward(
     let mut out = Vec::new();
     let mut stats_from = Instant::now();
     let (mut last_received, mut last_sent) = (0, 0);
+    let mut breather = Breather::new();
 
     loop {
+        breather.breathe();
         let us = interval_us.load(Ordering::Relaxed).max(1);
         let interval = Duration::from_micros(us);
         moves.set_smoothing(smoothing.load(Ordering::Relaxed), Instant::now());
@@ -96,7 +121,7 @@ fn downward(
                     } else {
                         n_other += 1;
                         let tick = moves.tick_at();
-                        if let Some(m) = moves.flush(now) {
+                        if let Some(m) = moves.on_other(&frame, now) {
                             out.extend_from_slice(&m);
                             if TRACE.on() {
                                 trace_send(conn, now, tick, SendKind::Flush, us);
@@ -161,11 +186,14 @@ fn downward(
         let elapsed = now.saturating_duration_since(stats_from);
         if elapsed >= STATS_EVERY {
             eprintln!(
-                "moves last {:.0}s: received {} sent {} polling rate {}Hz",
-                elapsed.as_secs_f64(),
-                moves.received - last_received,
-                moves.sent - last_sent,
-                1_000_000 / us
+                "{}",
+                stats_line(
+                    elapsed,
+                    moves.received - last_received,
+                    moves.sent - last_sent,
+                    rate_hz.load(Ordering::Relaxed),
+                    us
+                )
             );
             (last_received, last_sent) = (moves.received, moves.sent);
             stats_from = now;
@@ -181,6 +209,26 @@ fn downward(
     })
 }
 
+/// The once a minute line. `hz` is the polling rate in use; 0, from a
+/// caller that does not know it, gives the one `interval_us` stands for.
+pub fn stats_line(
+    elapsed: Duration,
+    received: u64,
+    sent: u64,
+    hz: u32,
+    interval_us: u64,
+) -> String {
+    let hz = if hz == 0 {
+        1_000_000 / interval_us.max(1)
+    } else {
+        u64::from(hz)
+    };
+    format!(
+        "moves last {:.0}s: received {received} sent {sent} polling rate {hz}Hz",
+        elapsed.as_secs_f64()
+    )
+}
+
 /// Records a move sent at `now` for the tick at `tick`.
 fn trace_send(conn: u64, now: Instant, tick: Option<Instant>, kind: SendKind, interval_us: u64) {
     TRACE.record(
@@ -192,4 +240,28 @@ fn trace_send(conn: u64, now: Instant, tick: Option<Instant>, kind: SendKind, in
             interval_us,
         },
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_minute_line_shows_the_rate_in_use() {
+        let min = Duration::from_secs(60);
+        let us = crate::config::interval_us(1318);
+        assert_eq!(us, 758);
+        assert_eq!(
+            stats_line(min, 9, 8, 1318, us),
+            "moves last 60s: received 9 sent 8 polling rate 1318Hz"
+        );
+        assert_eq!(
+            stats_line(min, 9, 8, 0, us),
+            "moves last 60s: received 9 sent 8 polling rate 1319Hz"
+        );
+        assert_eq!(
+            stats_line(min, 0, 0, 7999, crate::config::interval_us(7999)),
+            "moves last 60s: received 0 sent 0 polling rate 7999Hz"
+        );
+    }
 }

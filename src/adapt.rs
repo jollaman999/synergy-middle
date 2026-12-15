@@ -9,7 +9,10 @@
 //!
 //! The rate is any whole number of Hz between the configured bounds. The
 //! backlog is sampled every `TICK`; once `VERDICT_SAMPLES` samples were taken
-//! while the cursor was moving, they are judged. Steady motion is therefore
+//! while the cursor was moving, they are judged. A sample counts as busy only
+//! when the one before it saw a backlog too: a moving cursor keeps events in
+//! flight, and a sample may catch one on its way at any rate, while a display
+//! server that falls behind keeps a backlog for longer than a `TICK`. Steady motion is therefore
 //! judged often and a resting cursor not at all. A busy verdict lowers the
 //! rate by `MIN_DROP` to `MAX_DROP`, more when more samples saw a backlog; a
 //! clean one raises it by `RAISE`. Small steps keep a change from showing as
@@ -119,6 +122,9 @@ pub struct Controller {
     busy: u32,
     busy_run: u32,
     clean_run: u32,
+    /// The moving sample before saw a backlog; `Some(true)` once it was
+    /// counted busy, `Some(false)` while it is not.
+    backlog_before: Option<bool>,
     /// Clean verdicts in a row the next raise needs.
     clean_needed: u32,
     ceiling: Option<Ceiling>,
@@ -144,6 +150,7 @@ impl Controller {
             busy: 0,
             busy_run: 0,
             clean_run: 0,
+            backlog_before: None,
             clean_needed: 1,
             ceiling: None,
             ended: None,
@@ -163,16 +170,25 @@ impl Controller {
     /// Returns the change a verdict made, if any.
     pub fn tick(&mut self, moving: bool, backlog: Option<u64>) -> Option<Change> {
         self.ticks = self.ticks.saturating_add(1);
-        if moving && let Some(b) = backlog {
-            self.active += 1;
-            if b > 0 {
-                self.busy += 1;
+        match backlog {
+            Some(b) if moving => {
+                self.active += 1;
+                self.backlog_before = match (b > 0, self.backlog_before) {
+                    (false, _) => None,
+                    (true, None) => Some(false),
+                    (true, Some(counted)) => {
+                        // The first of a run is counted with the second.
+                        self.busy += if counted { 1 } else { 2 };
+                        Some(true)
+                    }
+                };
             }
+            _ => self.backlog_before = None,
         }
         if self.active < VERDICT_SAMPLES {
             return None;
         }
-        let (active, busy, ticks) = (self.active, self.busy, self.ticks);
+        let (active, busy, ticks) = (self.active, self.busy.min(self.active), self.ticks);
         (self.ticks, self.active, self.busy) = (0, 0, 0);
         let share = f64::from(busy) / f64::from(active);
         let verdict = if share >= DOWN_RATIO {
@@ -470,6 +486,11 @@ impl Rates {
         self.hz.load(Ordering::Relaxed)
     }
 
+    /// The rate in use as it changes, set together with the interval.
+    pub fn hz_shared(&self) -> Arc<AtomicU32> {
+        Arc::clone(&self.hz)
+    }
+
     /// The signal adaptive mode measures, if one was found.
     pub fn signal(&self) -> Option<String> {
         self.signal
@@ -760,7 +781,7 @@ mod tests {
 
         let mut c = Controller::new(125, 8000, 4000);
         assert_eq!(verdict(&mut c, mild), None);
-        assert_eq!(verdict(&mut c, 1), None, "a mixed verdict breaks the run");
+        assert_eq!(verdict(&mut c, 2), None, "a mixed verdict breaks the run");
         assert_eq!(verdict(&mut c, mild), None);
         assert_eq!(c.current_hz(), 4000);
     }
@@ -883,6 +904,58 @@ mod tests {
             );
             assert_eq!(c.take_window_end(), None);
         }
+    }
+
+    /// A verdict over `samples`, each true when it saw a backlog.
+    fn judged(c: &mut Controller, samples: impl IntoIterator<Item = bool>) -> WindowEnd {
+        c.take_window_end();
+        for b in samples {
+            c.tick(true, Some(if b { 16 } else { 0 }));
+        }
+        c.take_window_end().expect("a verdict")
+    }
+
+    #[test]
+    fn a_backlog_caught_by_one_sample_alone_is_not_busy() {
+        // One sample in ten catches an event in flight: clean, not mixed.
+        let mut c = Controller::new(250, 8000, 1000);
+        let w = judged(&mut c, (0..VERDICT_SAMPLES).map(|i| i % 10 == 3));
+        assert_eq!((w.verdict, w.busy), (Verdict::Clean, 0));
+        assert_eq!(c.current_hz(), 1100, "clean raises");
+    }
+
+    #[test]
+    fn a_backlog_seen_twice_in_a_row_counts_both_samples() {
+        let mut c = Controller::new(250, 8000, 1000);
+        // Runs of 2, 3 and 1 busy samples: 5 counted.
+        let runs = [5, 6, 20, 21, 22, 30];
+        let w = judged(&mut c, (0..VERDICT_SAMPLES).map(|i| runs.contains(&i)));
+        assert_eq!((w.verdict, w.busy), (Verdict::Busy, 5));
+        // A run that starts on the last sample of a verdict counts in the next.
+        let mut c = Controller::new(250, 8000, 1000);
+        let w = judged(&mut c, (0..VERDICT_SAMPLES).map(|i| i == 39));
+        assert_eq!(w.busy, 0);
+        let w = judged(&mut c, (0..VERDICT_SAMPLES).map(|i| i == 0));
+        assert_eq!(w.busy, 2);
+    }
+
+    #[test]
+    fn a_pause_or_an_unreadable_sample_ends_a_run() {
+        let mut c = Controller::new(250, 8000, 1000);
+        c.take_window_end();
+        c.tick(true, Some(16));
+        c.tick(false, Some(16));
+        c.tick(true, Some(16));
+        c.tick(true, None);
+        c.tick(true, Some(16));
+        for _ in 3..VERDICT_SAMPLES {
+            c.tick(true, Some(0));
+        }
+        let w = c.take_window_end().unwrap();
+        assert_eq!(
+            (w.verdict, w.busy, w.active),
+            (Verdict::Clean, 0, VERDICT_SAMPLES)
+        );
     }
 
     #[test]

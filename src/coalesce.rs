@@ -20,7 +20,12 @@
 //! position equal to the one sent last is not sent again. The ticks go on
 //! until the newest move has gone out, at most two ticks later than without
 //! smoothing. Another message first releases the newest move itself, not a
-//! position on the way to it, and the timeline starts over after it.
+//! position on the way to it, and the timeline starts over after it: the
+//! client has the cursor there, so the moves after it start from there.
+//! Entering or leaving the screen is different. The client puts the cursor
+//! where the server says, not where the last move was, so the coalescer
+//! forgets the last move and the first move after it goes out as the very
+//! first one does, as itself and at once.
 
 use std::time::{Duration, Instant};
 
@@ -46,6 +51,12 @@ fn pos_of(frame: &[u8]) -> Pos {
         i16::from_be_bytes([frame[8], frame[9]]),
         i16::from_be_bytes([frame[10], frame[11]]),
     )
+}
+
+/// True for `CINN` and `COUT`, the messages that move the cursor onto this
+/// screen and off it.
+pub fn is_screen_switch(frame: &[u8]) -> bool {
+    matches!(frame.get(4..8), Some(b"CINN" | b"COUT"))
 }
 
 impl Coalescer {
@@ -114,6 +125,21 @@ impl Coalescer {
         let pos = self.newest?;
         t.restart(now, pos, false);
         self.send(pos)
+    }
+
+    /// Releases the newest move before `frame`, another message, as `flush`
+    /// does. A message entering or leaving the screen then also forgets
+    /// every move, so the next one is not placed on the way from the last.
+    pub fn on_other(&mut self, frame: &[u8], now: Instant) -> Option<Vec<u8>> {
+        let out = self.flush(now);
+        if is_screen_switch(frame) {
+            self.newest = None;
+            self.last_sent = None;
+            if let Some(t) = self.smooth.as_mut() {
+                t.forget();
+            }
+        }
+        out
     }
 
     fn send(&mut self, pos: Pos) -> Option<Vec<u8>> {
@@ -559,6 +585,126 @@ mod tests {
         c.on_move(abs_move(40, 0), at(4000));
         assert_eq!(c.on_tick(at(4000), iv), Some(abs_move(40, 0)));
         assert_eq!(c.deadline(at(4000)), None);
+    }
+
+    /// The client's cursor after the moves in `reads`, `COUT` at `leave_us`,
+    /// `CINN` at `enter_us` and a move to (1900, 500) at `first_us`: the
+    /// positions sent after `CINN`.
+    fn after_entering(
+        mut c: Coalescer,
+        iv: Duration,
+        reads: &[(u64, Vec<i16>)],
+        (leave_us, enter_us, first_us): (u64, u64, u64),
+    ) -> Vec<Pos> {
+        let t0 = Instant::now();
+        let at = |us: u64| t0 + Duration::from_micros(us);
+        drive_from(&mut c, t0, iv, reads);
+        let cout = crate::frame::encode(b"COUT");
+        let cinn = crate::frame::encode(b"CINN\x07\x6c\x01\xf4\0\0\0\x01\0\0");
+        assert!(is_screen_switch(&cout) && is_screen_switch(&cinn));
+        c.on_other(&cout, at(leave_us));
+        assert_eq!(c.on_other(&cinn, at(enter_us)), None);
+        c.on_move(abs_move(1900, 500), at(first_us));
+        let mut out = Vec::new();
+        let mut now = at(first_us);
+        while let Some(d) = c.deadline(now) {
+            now = d;
+            out.extend(c.on_tick(now, iv).map(|m| pos_of(&m)));
+        }
+        out
+    }
+
+    #[test]
+    fn the_first_move_after_entering_goes_out_as_itself() {
+        // Bunched moves along the diagonal up to (100, 100) raise the lag;
+        // after leaving there and entering, the first move must not come
+        // out on the line from (100, 100) to it.
+        for iv_us in [125, 250, 1000] {
+            for gap in [0, 300, 1200, 5000] {
+                let iv = Duration::from_micros(iv_us);
+                let reads: Vec<(u64, Vec<i16>)> = (0..10)
+                    .map(|i| (i * 2 * iv_us, vec![i as i16 * 10 + 5, i as i16 * 10 + 10]))
+                    .collect();
+                let leave = 20 * iv_us + 1000;
+                let enter = leave + 50_000;
+                let what = format!("{iv_us} us, first move {gap} us after CINN");
+                let sent = after_entering(smoothing(), iv, &reads, (leave, enter, enter + gap));
+                assert_eq!(sent, [(1900, 500)], "{what}");
+                let sent =
+                    after_entering(Coalescer::new(), iv, &reads, (leave, enter, enter + gap));
+                assert_eq!(sent, [(1900, 500)], "{what}, no smoothing");
+            }
+        }
+    }
+
+    #[test]
+    fn a_move_back_to_the_last_position_after_entering_is_sent() {
+        let t0 = Instant::now();
+        let iv = Duration::from_millis(1);
+        let at = |us: u64| t0 + Duration::from_micros(us);
+        let mut c = smoothing();
+        c.on_move(abs_move(5, 5), at(0));
+        assert_eq!(c.on_tick(at(0), iv), Some(abs_move(5, 5)));
+        c.on_other(&crate::frame::encode(b"COUT"), at(1000));
+        c.on_other(&crate::frame::encode(b"CINN"), at(2000));
+        c.on_move(abs_move(5, 5), at(3000));
+        assert_eq!(c.on_tick(at(3000), iv), Some(abs_move(5, 5)));
+    }
+
+    #[test]
+    fn other_messages_still_start_from_the_newest_move() {
+        let t0 = Instant::now();
+        let iv = Duration::from_millis(1);
+        let at = |us: u64| t0 + Duration::from_micros(us);
+        let mut c = smoothing();
+        drive_from(&mut c, t0, iv, &reads((0, 0), 10, 2000, 2));
+        assert_eq!(lag(&c), 2 * iv);
+        assert!(!is_screen_switch(&crate::frame::encode(b"DMDN\x01")));
+        c.on_other(&crate::frame::encode(b"DMDN\x01"), at(20_000));
+        c.on_move(abs_move(300, 0), at(21_000));
+        assert_eq!(c.on_tick(at(21_000), iv), None, "200 went out with DMDN");
+        let x = pos_of(&c.on_tick(at(22_500), iv).unwrap()).0;
+        assert_eq!(x, 250, "halfway from 200, 2 ms behind");
+    }
+
+    #[test]
+    fn a_new_interval_never_sends_the_cursor_back() {
+        // A mouse moving right, read bunched or one move at a time, while
+        // the rate changes between two ticks.
+        for (from_us, to_us) in [
+            (125, 1000),
+            (125, 8000),
+            (250, 1000),
+            (1000, 125),
+            (4000, 500),
+        ] {
+            for (every, per_read) in [(1000, 1), (2000, 2), (4000, 4)] {
+                let t0 = Instant::now();
+                let at = |us: u64| t0 + Duration::from_micros(us);
+                let mut c = smoothing();
+                let mut sent = Vec::new();
+                let mut x = 0;
+                for us in (0..60_000).step_by(5) {
+                    let iv = Duration::from_micros(if us < 30_050 { from_us } else { to_us });
+                    if us < 50_000 && us % every == 0 {
+                        for _ in 0..per_read {
+                            x += 10;
+                            c.on_move(abs_move(x, 0), at(us));
+                        }
+                    }
+                    if c.is_due(at(us))
+                        && let Some(m) = c.on_tick(at(us), iv)
+                    {
+                        sent.push((us, pos_of(&m).0));
+                    }
+                }
+                let what = format!("{from_us} -> {to_us} us, {per_read} every {every} us");
+                for w in sent.windows(2) {
+                    assert!(w[1].1 > w[0].1, "{what}: {:?} then {:?}", w[0], w[1]);
+                }
+                assert_eq!(sent.last().unwrap().1, x, "{what}");
+            }
+        }
     }
 
     #[test]

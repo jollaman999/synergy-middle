@@ -12,8 +12,19 @@
 //! most its RTTimeUSecMax: a realtime thread that runs that long without
 //! blocking is stopped by the kernel instead of starving the machine. The
 //! relay threads block in `ppoll` between ticks and in `read` between
-//! clicks. rtkit sets SCHED_RESET_ON_FORK, so child processes start with
-//! ordinary priority.
+//! clicks; while bytes come faster than they are handled they never block,
+//! so `Breather` makes them sleep a moment every `BREATHE_EVERY`. Should a
+//! realtime thread still reach the soft limit, the SIGXCPU the kernel sends
+//! there puts it back to ordinary scheduling instead of the process being
+//! killed at the hard limit. rtkit sets SCHED_RESET_ON_FORK, so child
+//! processes start with ordinary priority.
+//!
+//! rtkit is asked from a thread of its own, one thread at a time; a relay
+//! thread only queues itself and goes on, so a system bus that does not
+//! answer does not hold up the relay. rtkit refuses a user more than about
+//! 25 requests per 20 s. The relay threads spend at most `MAX_PER_WINDOW`
+//! of them, and when rtkit is busy or does not answer, the same thread is
+//! asked for again `RETRY_AFTER` later if it still runs.
 //!
 //! On Windows each thread joins the MMCSS "Games" task at high priority, or
 //! failing that gets THREAD_PRIORITY_HIGHEST. Either is undone when the
@@ -22,6 +33,9 @@
 use std::cell::Cell;
 use std::fmt;
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+use crate::client_priority::RateLimit;
 
 /// Realtime priority asked for; rtkit's MaxRealtimePriority caps it.
 pub const PRIORITY: i32 = 10;
@@ -74,9 +88,73 @@ pub fn raise_this_thread() {
         return;
     }
     #[cfg(target_os = "linux")]
-    report(linux::raise());
+    linux::raise();
     #[cfg(windows)]
     report(windows::raise());
+}
+
+/// Logs the realtime threads that ran past RLIMIT_RTTIME and were put back
+/// to ordinary scheduling. The rtkit thread calls it every second.
+pub fn report_overruns() {
+    #[cfg(target_os = "linux")]
+    linux::report_overruns();
+}
+
+/// How long a thread may go without sleeping before `Breather` makes it.
+pub const BREATHE_EVERY: Duration = Duration::from_millis(20);
+
+/// How long `Breather` sleeps.
+pub const BREATH: Duration = Duration::from_micros(50);
+
+/// Keeps a realtime thread that never runs out of work from running past
+/// RLIMIT_RTTIME. A relay thread sleeps whenever it waits for the next
+/// tick or the next bytes, but while bytes keep coming faster than it
+/// handles them, a clipboard flood say, it never waits. Every
+/// `BREATHE_EVERY` the thread looks whether it slept since the last look;
+/// if not it sleeps `BREATH`, which starts its realtime budget over.
+pub struct Breather {
+    #[cfg(target_os = "linux")]
+    looked: Instant,
+    #[cfg(target_os = "linux")]
+    switches: u64,
+}
+
+impl Default for Breather {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Breather {
+    pub fn new() -> Self {
+        Self {
+            #[cfg(target_os = "linux")]
+            looked: Instant::now(),
+            #[cfg(target_os = "linux")]
+            switches: linux::voluntary_switches(),
+        }
+    }
+
+    /// Call once per round of work. Returns whether it slept.
+    pub fn breathe(&mut self) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            let now = Instant::now();
+            if now.saturating_duration_since(self.looked) < BREATHE_EVERY {
+                return false;
+            }
+            let switches = linux::voluntary_switches();
+            let slept = switches == self.switches;
+            if slept {
+                std::thread::sleep(BREATH);
+            }
+            self.switches = linux::voluntary_switches();
+            self.looked = Instant::now();
+            slept
+        }
+        #[cfg(not(target_os = "linux"))]
+        false
+    }
 }
 
 /// The last outcome, from any thread.
@@ -112,6 +190,90 @@ pub fn rttime_limits(cur: (u64, u64), max: u64) -> (u64, u64) {
     (cur.0.min(hard / 2), hard)
 }
 
+/// Longest one rtkit call may take.
+pub const WAIT: Duration = Duration::from_secs(1);
+
+/// How long rtkit is left alone after it said it is busy or did not answer
+/// within `WAIT`. It counts a user's requests over 20 s.
+pub const RETRY_AFTER: Duration = Duration::from_secs(21);
+
+/// Requests the relay threads may send per `client_priority::WINDOW`. With
+/// the client's `client_priority::MAX_PER_WINDOW` this stays below the
+/// about 25 rtkit allows a user, leaving some for the sound server.
+pub const MAX_PER_WINDOW: usize = 10;
+
+/// Threads waiting to be raised, oldest first, and when rtkit may be asked
+/// next. A thread is in it once however often it asks, and leaves it when
+/// it ends.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub struct Asks {
+    waiting: Vec<u64>,
+    hold_until: Option<Instant>,
+    limit: RateLimit,
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+impl Asks {
+    pub fn new() -> Self {
+        Self {
+            waiting: Vec::new(),
+            hold_until: None,
+            limit: RateLimit::new(MAX_PER_WINDOW, crate::client_priority::WINDOW),
+        }
+    }
+
+    pub fn add(&mut self, tid: u64) {
+        if !self.waiting.contains(&tid) {
+            self.waiting.push(tid);
+        }
+    }
+
+    pub fn ended(&mut self, tid: u64) {
+        self.waiting.retain(|&t| t != tid);
+    }
+
+    pub fn waiting(&self) -> &[u64] {
+        &self.waiting
+    }
+
+    /// The thread to ask for at `now`, if rtkit may be asked: not while it
+    /// is left alone after a refusal, and not past `MAX_PER_WINDOW`.
+    pub fn next(&mut self, now: Instant) -> Option<u64> {
+        if self.hold_until.is_some_and(|h| now < h) {
+            return None;
+        }
+        let tid = *self.waiting.first()?;
+        self.limit.take(now).then_some(tid)
+    }
+
+    /// Takes rtkit's answer `o` for `tid`, which took `took`. A busy rtkit,
+    /// or one that did not answer in time, is asked for the same thread
+    /// again `RETRY_AFTER` later if it still runs; the outcome says so.
+    pub fn answered(&mut self, tid: u64, o: Outcome, took: Duration, now: Instant) -> Outcome {
+        let again = match &o {
+            Outcome::Unchanged { reason } => reason.contains("busy") || took >= WAIT,
+            _ => false,
+        };
+        if !again || !self.waiting.contains(&tid) {
+            self.ended(tid);
+            return o;
+        }
+        self.hold_until = Some(now + RETRY_AFTER);
+        match o {
+            Outcome::Unchanged { reason } => Outcome::Unchanged {
+                reason: format!("{reason}; asking again in {} s", RETRY_AFTER.as_secs()),
+            },
+            o => o,
+        }
+    }
+}
+
+impl Default for Asks {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// What rtkit offers.
 #[derive(Debug, Clone, Copy)]
 pub struct Limits {
@@ -137,6 +299,9 @@ pub fn decide(
         Some(_) if l.rttime_max_us <= 0 => format!("RTTimeUSecMax is {}", l.rttime_max_us),
         Some(p) => match set_rttime(l.rttime_max_us as u64).and_then(|()| realtime(p)) {
             Ok(()) => return Outcome::Realtime { priority: p },
+            // Asking for nice would only be refused the same way and
+            // count against the rate limit once more.
+            Err(e) if e.contains("busy") => return unchanged(format!("realtime: {e}")),
             Err(e) => e,
         },
     };
@@ -163,23 +328,29 @@ fn unchanged(reason: String) -> Outcome {
 
 #[cfg(target_os = "linux")]
 mod linux {
-    use std::ffi::{c_int, c_ulong};
+    use std::cell::Cell;
+    use std::ffi::{c_int, c_long, c_ulong};
     use std::io;
-    use std::sync::OnceLock;
-    use std::sync::mpsc::{self, Sender};
+    use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+    use std::sync::{Condvar, Mutex, Once, OnceLock};
     use std::thread;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     use zbus::blocking::{Connection, Proxy, connection, proxy};
     use zbus::proxy::CacheProperties;
 
-    use super::{Limits, Outcome, decide, rttime_limits, unchanged};
+    use super::{Asks, Limits, Outcome, WAIT, decide, report, rttime_limits, unchanged};
 
     const RTKIT: &str = "org.freedesktop.RealtimeKit1";
     const RTKIT_PATH: &str = "/org/freedesktop/RealtimeKit1";
-    /// Longest a relay thread waits for rtkit before going on unchanged.
-    const WAIT: Duration = Duration::from_secs(1);
+    /// How often the rtkit thread looks for overruns to log and for a
+    /// request it may send again.
+    const LOOK_EVERY: Duration = Duration::from_secs(1);
     const RLIMIT_RTTIME: c_int = 15;
+    const RUSAGE_THREAD: c_int = 1;
+    const SIGXCPU: c_int = 24;
+    const SCHED_OTHER: c_int = 0;
+    const SCHED_RESET_ON_FORK: c_int = 0x4000_0000;
 
     #[repr(C)]
     struct Rlimit {
@@ -187,57 +358,98 @@ mod linux {
         max: c_ulong,
     }
 
+    #[repr(C)]
+    struct Rusage {
+        utime: [c_long; 2],
+        stime: [c_long; 2],
+        /// maxrss .. nivcsw; nvcsw is the 13th.
+        rest: [c_long; 14],
+    }
+
+    #[repr(C)]
+    struct SchedParam {
+        priority: c_int,
+    }
+
     unsafe extern "C" {
         fn gettid() -> c_int;
         fn getrlimit(resource: c_int, rlim: *mut Rlimit) -> c_int;
         fn setrlimit(resource: c_int, rlim: *const Rlimit) -> c_int;
+        fn getrusage(who: c_int, usage: *mut Rusage) -> c_int;
+        fn sched_setscheduler(pid: c_int, policy: c_int, param: *const SchedParam) -> c_int;
+        fn signal(signum: c_int, handler: usize) -> usize;
+        fn __errno_location() -> *mut c_int;
     }
 
-    struct Request {
-        tid: u64,
-        reply: Sender<Outcome>,
+    static ASKS: Mutex<Option<Asks>> = Mutex::new(None);
+    static WAKE: Condvar = Condvar::new();
+
+    /// Takes the thread out of the queue when it ends before rtkit got to it.
+    struct Queued(Cell<Option<u64>>);
+
+    impl Drop for Queued {
+        fn drop(&mut self) {
+            if let Some(tid) = self.0.get() {
+                with_asks(|a| a.ended(tid));
+            }
+        }
     }
 
-    /// Asks the rtkit thread to raise the calling thread and waits at most
-    /// `WAIT`. The system bus is reached from a thread of its own so that a
-    /// bus that does not answer only delays the relay by `WAIT`.
-    pub fn raise() -> Outcome {
+    thread_local! {
+        static QUEUED: Queued = const { Queued(Cell::new(None)) };
+    }
+
+    fn with_asks<T>(f: impl FnOnce(&mut Asks) -> T) -> T {
+        let mut a = ASKS.lock().unwrap_or_else(|e| e.into_inner());
+        f(a.get_or_insert_with(Asks::new))
+    }
+
+    /// Queues the calling thread for the rtkit thread and returns at once:
+    /// a system bus that does not answer must not hold up the relay. The
+    /// rtkit thread logs what came of it.
+    pub fn raise() {
         // SAFETY: gettid has no preconditions.
         let tid = unsafe { gettid() } as u64;
-        let Some(worker) = worker() else {
-            return unchanged("could not start the rtkit thread".into());
-        };
-        let (reply, answer) = mpsc::channel();
-        if worker.send(Request { tid, reply }).is_err() {
-            return unchanged("the rtkit thread has ended".into());
+        if !worker_started() {
+            report(unchanged("could not start the rtkit thread".into()));
+            return;
         }
-        answer
-            .recv_timeout(WAIT)
-            .unwrap_or_else(|_| unchanged(format!("no answer within {} s", WAIT.as_secs())))
+        QUEUED.with(|q| q.0.set(Some(tid)));
+        with_asks(|a| a.add(tid));
+        WAKE.notify_one();
     }
 
-    fn worker() -> Option<&'static Sender<Request>> {
-        static WORKER: OnceLock<Option<Sender<Request>>> = OnceLock::new();
-        WORKER
-            .get_or_init(|| {
-                let (tx, rx) = mpsc::channel::<Request>();
-                thread::Builder::new()
-                    .name("rtkit".into())
-                    .spawn(move || {
-                        let mut bus = None;
-                        for req in rx {
-                            let o = serve(&mut bus, req.tid);
-                            if let Err(late) = req.reply.send(o) {
-                                // The relay thread stopped waiting; still say
-                                // what became of it.
-                                super::report(late.0);
-                            }
-                        }
-                    })
-                    .ok()
-                    .map(|_| tx)
-            })
-            .as_ref()
+    fn worker_started() -> bool {
+        static STARTED: OnceLock<bool> = OnceLock::new();
+        *STARTED.get_or_init(|| {
+            thread::Builder::new()
+                .name("rtkit".into())
+                .spawn(run)
+                .is_ok()
+        })
+    }
+
+    fn run() {
+        let mut bus = None;
+        loop {
+            report_overruns();
+            let next = {
+                let mut a = ASKS.lock().unwrap_or_else(|e| e.into_inner());
+                match a.get_or_insert_with(Asks::new).next(Instant::now()) {
+                    Some(tid) => Some(tid),
+                    None => {
+                        let _ = WAKE.wait_timeout(a, LOOK_EVERY);
+                        None
+                    }
+                }
+            };
+            let Some(tid) = next else { continue };
+            let started = Instant::now();
+            let o = serve(&mut bus, tid);
+            let took = started.elapsed();
+            let o = with_asks(|a| a.answered(tid, o, took, Instant::now()));
+            report(o);
+        }
     }
 
     /// Raises thread `tid`; keeps the bus connection while it works.
@@ -290,8 +502,84 @@ mod linux {
         )
     }
 
+    /// The soft RLIMIT_RTTIME set, which the handler puts back.
+    static SOFT_US: AtomicU64 = AtomicU64::new(u64::MAX);
+    /// Threads the handler put back to ordinary scheduling, not logged yet.
+    static LOWERED: AtomicU32 = AtomicU32::new(0);
+    /// Threads the handler could not put back, not logged yet.
+    static NOT_LOWERED: AtomicU32 = AtomicU32::new(0);
+
+    /// Runs on the thread that used up its soft RLIMIT_RTTIME: it goes
+    /// back to ordinary scheduling before the hard limit kills the process.
+    /// The kernel raised the soft limit by a second when it sent the
+    /// signal, which would leave the next overrun no warning; it is put
+    /// back. Only system calls and atomics here.
+    extern "C" fn on_sigxcpu(_: c_int) {
+        // SAFETY: errno is this thread's; it is put back before returning.
+        let errno = unsafe { *__errno_location() };
+        let p = SchedParam { priority: 0 };
+        // SAFETY: plain system call on the calling thread; leaving realtime
+        // needs no privilege, and SCHED_RESET_ON_FORK must be kept.
+        let lowered = unsafe { sched_setscheduler(0, SCHED_OTHER | SCHED_RESET_ON_FORK, &p) } == 0;
+        let soft = SOFT_US.load(Ordering::Relaxed);
+        let mut r = Rlimit { cur: 0, max: 0 };
+        // SAFETY: r is a valid rlimit; the limit is only lowered.
+        unsafe {
+            if getrlimit(RLIMIT_RTTIME, &mut r) == 0 && (r.cur as u64) > soft {
+                r.cur = soft as c_ulong;
+                setrlimit(RLIMIT_RTTIME, &r);
+            }
+            *__errno_location() = errno;
+        }
+        if lowered {
+            LOWERED.fetch_add(1, Ordering::Relaxed);
+        } else {
+            NOT_LOWERED.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    fn install_overrun_handler() {
+        static ONCE: Once = Once::new();
+        ONCE.call_once(|| {
+            // SAFETY: on_sigxcpu only makes system calls and touches atomics.
+            unsafe { signal(SIGXCPU, on_sigxcpu as extern "C" fn(c_int) as usize) };
+        });
+    }
+
+    /// Logs the threads the SIGXCPU handler lowered since the last call.
+    pub fn report_overruns() {
+        let lowered = LOWERED.swap(0, Ordering::Relaxed);
+        let failed = NOT_LOWERED.swap(0, Ordering::Relaxed);
+        if lowered > 0 {
+            eprintln!(
+                "thread priority: {lowered} realtime thread(s) ran past RLIMIT_RTTIME without \
+                 sleeping; now ordinary scheduling"
+            );
+        }
+        if failed > 0 {
+            eprintln!(
+                "thread priority: {failed} realtime thread(s) ran past RLIMIT_RTTIME and could \
+                 not leave realtime"
+            );
+        }
+    }
+
+    /// Voluntary context switches of the calling thread.
+    pub fn voluntary_switches() -> u64 {
+        let mut r = Rusage {
+            utime: [0; 2],
+            stime: [0; 2],
+            rest: [0; 14],
+        };
+        // SAFETY: r is a valid rusage for the call to fill.
+        if unsafe { getrusage(RUSAGE_THREAD, &mut r) } != 0 {
+            return 0;
+        }
+        r.rest[12] as u64
+    }
+
     /// Lowers the process's RLIMIT_RTTIME so that its hard limit is at most
-    /// `max` microseconds.
+    /// `max` microseconds, with the SIGXCPU handler in place first.
     fn set_rttime(max: u64) -> io::Result<()> {
         let mut r = Rlimit { cur: 0, max: 0 };
         // SAFETY: r is a valid rlimit for the call to fill.
@@ -299,6 +587,8 @@ mod linux {
             return Err(io::Error::last_os_error());
         }
         let (soft, hard) = rttime_limits((r.cur as u64, r.max as u64), max);
+        install_overrun_handler();
+        SOFT_US.store(soft, Ordering::Relaxed);
         let new = Rlimit {
             cur: soft as c_ulong,
             max: hard as c_ulong,
@@ -535,6 +825,131 @@ mod tests {
             |_| panic!(),
         );
         assert_eq!(o.to_string(), "unchanged (rtkit: ServiceUnknown)");
+    }
+
+    #[test]
+    fn a_busy_rtkit_is_not_asked_for_nice_too() {
+        let busy = "org.freedesktop.DBus.Error.AccessDenied: Device or resource busy";
+        let o = decide(
+            Ok(RTKIT),
+            |_| Ok(()),
+            |_| Err(busy.into()),
+            |_| panic!("nice would be refused as busy too"),
+        );
+        assert_eq!(
+            o,
+            Outcome::Unchanged {
+                reason: format!("rtkit: realtime: {busy}")
+            }
+        );
+    }
+
+    fn busy() -> Outcome {
+        unchanged("realtime: Device or resource busy".into())
+    }
+
+    #[test]
+    fn a_thread_waits_once_and_leaves_when_answered() {
+        let t0 = Instant::now();
+        let mut a = Asks::new();
+        a.add(7);
+        a.add(8);
+        a.add(7);
+        assert_eq!(a.waiting(), [7, 8]);
+        assert_eq!(a.next(t0), Some(7));
+        let ok = Outcome::Realtime { priority: 10 };
+        let ms = Duration::from_millis(3);
+        assert_eq!(a.answered(7, ok.clone(), ms, t0), ok);
+        assert_eq!(a.waiting(), [8]);
+        let denied = unchanged("realtime: denied; nice: denied".into());
+        assert_eq!(a.answered(8, denied.clone(), ms, t0), denied);
+        assert_eq!(a.next(t0), None);
+    }
+
+    #[test]
+    fn a_thread_that_ended_is_not_asked_for() {
+        let t0 = Instant::now();
+        let mut a = Asks::new();
+        a.add(7);
+        a.add(8);
+        a.ended(7);
+        assert_eq!(a.next(t0), Some(8));
+    }
+
+    #[test]
+    fn busy_or_silent_rtkit_is_asked_again_for_the_same_thread_later() {
+        let t0 = Instant::now();
+        for (o, took) in [
+            (busy(), Duration::from_millis(3)),
+            (unchanged("no reply".into()), WAIT),
+        ] {
+            let mut a = Asks::new();
+            a.add(7);
+            a.add(8);
+            assert_eq!(a.next(t0), Some(7));
+            let said = a.answered(7, o.clone(), took, t0);
+            let Outcome::Unchanged { reason } = said else {
+                panic!("{said:?}")
+            };
+            assert!(reason.ends_with("; asking again in 21 s"), "{reason}");
+            assert_eq!(a.waiting(), [7, 8]);
+            assert_eq!(a.next(t0 + RETRY_AFTER - Duration::from_millis(1)), None);
+            assert_eq!(a.next(t0 + RETRY_AFTER), Some(7));
+        }
+    }
+
+    #[test]
+    fn a_busy_answer_for_a_thread_that_ended_meanwhile_holds_nothing() {
+        let t0 = Instant::now();
+        let mut a = Asks::new();
+        a.add(7);
+        a.add(8);
+        assert_eq!(a.next(t0), Some(7));
+        a.ended(7);
+        assert_eq!(a.answered(7, busy(), Duration::ZERO, t0), busy());
+        assert_eq!(a.next(t0), Some(8));
+    }
+
+    #[test]
+    fn requests_stay_within_their_share_of_the_rate_limit() {
+        let t0 = Instant::now();
+        let mut a = Asks::new();
+        let ok = Outcome::Realtime { priority: 10 };
+        for tid in 0..30 {
+            a.add(tid);
+        }
+        let mut asked = Vec::new();
+        while let Some(tid) = a.next(t0) {
+            asked.push(tid);
+            a.answered(tid, ok.clone(), Duration::ZERO, t0);
+        }
+        assert_eq!(asked, (0..MAX_PER_WINDOW as u64).collect::<Vec<_>>());
+        let later = t0 + crate::client_priority::WINDOW;
+        assert_eq!(a.next(later), Some(MAX_PER_WINDOW as u64));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn breather_sleeps_only_a_thread_that_never_sleeps() {
+        let run = |sleeps: bool| {
+            std::thread::spawn(move || {
+                let mut b = Breather::new();
+                let t0 = Instant::now();
+                let mut breaths = 0;
+                while t0.elapsed() < BREATHE_EVERY * 5 {
+                    if sleeps {
+                        std::thread::sleep(Duration::from_micros(200));
+                    }
+                    breaths += u32::from(b.breathe());
+                }
+                breaths
+            })
+            .join()
+            .unwrap()
+        };
+        assert_eq!(run(true), 0);
+        let busy = run(false);
+        assert!((3..=5).contains(&busy), "{busy}");
     }
 
     #[test]

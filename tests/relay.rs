@@ -1,7 +1,7 @@
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -27,6 +27,7 @@ fn setup_with(interval_us: u64, smoothing: Arc<AtomicBool>) -> (TcpStream, TcpSt
             c,
             s,
             Arc::new(AtomicU64::new(interval_us)),
+            Arc::new(AtomicU32::new(0)),
             Arc::new(AtomicU64::new(0)),
             smoothing,
         );

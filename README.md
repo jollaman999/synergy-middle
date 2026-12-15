@@ -63,6 +63,9 @@ Turning it off made the pointer speed the same at every polling rate.
   guessed past the newest move: when the moves stop, the last one goes out
   at most two ticks later than without smoothing. Other messages still
   release the newest move itself first, not a position on the way to it.
+  Entering or leaving the screen also forgets the moves so far: the client
+  puts the cursor where the server says, so the first move after it goes out
+  as itself and at once, not on the line from where the cursor left.
 - Client to server: copied unchanged.
 - A burst that arrives after a network stall collapses to its newest move, so
   the cursor jumps to where it should be instead of replaying the backlog.
@@ -79,6 +82,9 @@ Turning it off made the pointer speed the same at every polling rate.
   the desktop takes rather than on the step below it. Samples count only while
   the cursor moves: every 40 of them (1 s of steady motion) are judged, so
   steady motion is judged about once a second and a resting cursor not at all.
+  A sample counts as busy only when the one before it saw a backlog too:
+  while the cursor moves a sample may catch an event on its way at any rate,
+  but a desktop that falls behind keeps a backlog for longer than 25 ms.
   A verdict is busy when 10% or more of its samples saw a backlog. A busy
   verdict lowers the rate by 10% to 25%, more when more samples saw a backlog;
   below 30% it takes two busy verdicts in a row, so one short stall costs
@@ -93,7 +99,13 @@ Turning it off made the pointer speed the same at every polling rate.
   for a higher priority so ticks stay on time while the CPU is busy: on Linux
   SCHED_RR through rtkit, or a lower nice value if realtime is refused; on
   Windows the MMCSS "Games" task. The result is logged as
-  `thread priority: ...`.
+  `thread priority: ...`. On Linux the request goes out in the background,
+  so a system bus that does not answer never holds up the relay. The relay
+  threads spend at most 10 rtkit requests per 20 s, and when rtkit is busy
+  the same thread is asked for again 21 s later. A realtime thread that
+  could not sleep for long (a flood of bytes) sleeps a moment every 20 ms;
+  one that still reaches RLIMIT_RTTIME goes back to ordinary scheduling
+  instead of the process being killed, and that is logged.
 - The Synergy client connected to the relay is raised too, so it turns the
   moves into input events without waiting for its turn. On Linux every thread
   of the client gets rtkit's lowest nice value (MinNiceLevel, not realtime),

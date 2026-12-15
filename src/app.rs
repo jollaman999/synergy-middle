@@ -10,7 +10,7 @@ use std::io;
 use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitCode};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -124,6 +124,7 @@ struct Shared {
     /// The settings in use. Taken only to copy a value or swap them.
     settings: Mutex<Settings>,
     interval_us: Arc<AtomicU64>,
+    rate_hz: Arc<AtomicU32>,
     moves_in: Arc<AtomicU64>,
     smoothing: Arc<AtomicBool>,
     /// Clients relayed to the server right now.
@@ -179,6 +180,7 @@ fn serve_client(shared: &Shared, client: TcpStream, listen: SocketAddr) {
         client,
         server,
         Arc::clone(&shared.interval_us),
+        Arc::clone(&shared.rate_hz),
         Arc::clone(&shared.moves_in),
         Arc::clone(&shared.smoothing),
     ) {
@@ -944,6 +946,7 @@ pub fn run(opts: Options) -> ExitCode {
     let shared = Arc::new(Shared {
         settings: Mutex::new(cfg),
         interval_us,
+        rate_hz: rates.hz_shared(),
         moves_in,
         smoothing,
         sessions: AtomicUsize::new(0),
