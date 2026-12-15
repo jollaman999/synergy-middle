@@ -3,20 +3,23 @@
 //! `read_until` waits for bytes from the server or for a deadline, whichever
 //! comes first. On Linux it uses `ppoll`, whose timeout is in nanoseconds;
 //! a socket read timeout is rounded up to the kernel's millisecond tick,
-//! which made a waiting move go out late.
+//! which made a waiting move go out late. On Windows a socket read timeout
+//! follows the system timer, about 15.6 ms by default; there a zero-byte
+//! overlapped receive signals an event when bytes arrive, and the wait is
+//! on that event and a high resolution waitable timer.
 //!
 //! `ClientQueue` reports how many bytes the client has not read yet. On
 //! loopback the bytes we send land in the client's receive queue at once and
 //! are acknowledged, so our own send queue stays empty while the client is
 //! not reading. The client's socket is looked up with NETLINK_SOCK_DIAG
 //! instead. It only works when the client runs on this machine; otherwise
-//! it reports nothing, as on other systems.
+//! it reports nothing, as on other systems, Windows included.
 
 use std::io::{self, Read};
 use std::net::TcpStream;
 use std::time::Instant;
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", windows)))]
 use std::time::Duration;
 
 /// Reads from `sock`, waiting at most until `deadline`. `Ok(None)` means the
@@ -36,7 +39,23 @@ pub fn read_until(
 
 /// Reads from `sock`, waiting at most until `deadline`. `Ok(None)` means the
 /// deadline passed first.
-#[cfg(not(target_os = "linux"))]
+#[cfg(windows)]
+pub fn read_until(
+    mut sock: &TcpStream,
+    buf: &mut [u8],
+    deadline: Option<Instant>,
+) -> io::Result<Option<usize>> {
+    if let Some(deadline) = deadline
+        && !windows::wait_in(sock, deadline)?
+    {
+        return Ok(None);
+    }
+    sock.read(buf).map(Some)
+}
+
+/// Reads from `sock`, waiting at most until `deadline`. `Ok(None)` means the
+/// deadline passed first.
+#[cfg(not(any(target_os = "linux", windows)))]
 pub fn read_until(
     mut sock: &TcpStream,
     buf: &mut [u8],
@@ -273,7 +292,151 @@ mod linux {
     }
 }
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(windows)]
+mod windows {
+    use std::cell::RefCell;
+    use std::io;
+    use std::net::TcpStream;
+    use std::os::windows::io::AsRawSocket;
+    use std::time::Instant;
+
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, FALSE, HANDLE, TRUE, WAIT_FAILED, WAIT_OBJECT_0,
+    };
+    use windows_sys::Win32::Networking::WinSock::{
+        SOCKET, WSA_IO_PENDING, WSA_OPERATION_ABORTED, WSABUF, WSAGetLastError,
+        WSAGetOverlappedResult, WSARecv,
+    };
+    use windows_sys::Win32::System::IO::{CancelIoEx, OVERLAPPED};
+    use windows_sys::Win32::System::Threading::{
+        CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CreateEventW, CreateWaitableTimerExW, INFINITE,
+        ResetEvent, SetWaitableTimer, TIMER_ALL_ACCESS, WaitForMultipleObjects,
+    };
+
+    /// The event and timer one relay thread waits on.
+    struct Waiter {
+        event: HANDLE,
+        timer: HANDLE,
+    }
+
+    impl Waiter {
+        fn new() -> io::Result<Self> {
+            // SAFETY: plain calls with null attributes and names; results
+            // are checked before use.
+            let event = unsafe { CreateEventW(std::ptr::null(), TRUE, FALSE, std::ptr::null()) };
+            if event.is_null() {
+                return Err(io::Error::last_os_error());
+            }
+            let mut timer = unsafe {
+                CreateWaitableTimerExW(
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                    TIMER_ALL_ACCESS,
+                )
+            };
+            if timer.is_null() {
+                // Windows 10 before 1803 has no high resolution timers; an
+                // ordinary one follows the system timer.
+                timer = unsafe {
+                    CreateWaitableTimerExW(std::ptr::null(), std::ptr::null(), 0, TIMER_ALL_ACCESS)
+                };
+            }
+            if timer.is_null() {
+                let e = io::Error::last_os_error();
+                unsafe { CloseHandle(event) };
+                return Err(e);
+            }
+            Ok(Self { event, timer })
+        }
+
+        /// True when `s` has bytes, end of stream or an error to read
+        /// before `deadline`.
+        fn wait(&self, s: SOCKET, deadline: Instant) -> io::Result<bool> {
+            // SAFETY: OVERLAPPED is plain data; all zero is its idle state.
+            let mut ov: OVERLAPPED = unsafe { std::mem::zeroed() };
+            ov.hEvent = self.event;
+            let empty = WSABUF {
+                len: 0,
+                buf: std::ptr::null_mut(),
+            };
+            let (mut got, mut flags) = (0u32, 0u32);
+            // SAFETY: the event is ours; a zero-byte receive reads nothing.
+            // `ov` stays in place until the receive is finished below.
+            unsafe { ResetEvent(self.event) };
+            let r = unsafe { WSARecv(s, &empty, 1, &mut got, &mut flags, &mut ov, None) };
+            if r == 0 || unsafe { WSAGetLastError() } != WSA_IO_PENDING {
+                // Bytes or end of stream are there now, or the read reports
+                // the error.
+                return Ok(true);
+            }
+            let ready = self.wait_event(deadline);
+            if ready.as_ref().is_ok_and(|r| *r) {
+                // SAFETY: the receive has finished, so this does not block.
+                unsafe { WSAGetOverlappedResult(s, &ov, &mut got, FALSE, &mut flags) };
+                return Ok(true);
+            }
+            // SAFETY: cancels only this receive, then waits until it is
+            // finished so `ov` is no longer in use.
+            unsafe { CancelIoEx(s as HANDLE, &ov) };
+            let done = unsafe { WSAGetOverlappedResult(s, &ov, &mut got, TRUE, &mut flags) };
+            ready?;
+            // Finished before the cancel took: bytes are there.
+            Ok(done != 0 || unsafe { WSAGetLastError() } != WSA_OPERATION_ABORTED)
+        }
+
+        /// True when the event fired before `deadline`.
+        fn wait_event(&self, deadline: Instant) -> io::Result<bool> {
+            let now = Instant::now();
+            if deadline <= now {
+                return Ok(false);
+            }
+            // Relative due times are negative, in 100 ns units.
+            let due = -((deadline - now).as_nanos().div_ceil(100) as i64);
+            // SAFETY: the timer is ours; no completion routine.
+            if unsafe { SetWaitableTimer(self.timer, &due, 0, None, std::ptr::null(), FALSE) } == 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+            let handles = [self.event, self.timer];
+            // SAFETY: both handles stay open for the call.
+            let r = unsafe { WaitForMultipleObjects(2, handles.as_ptr(), FALSE, INFINITE) };
+            if r == WAIT_FAILED {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(r == WAIT_OBJECT_0)
+        }
+    }
+
+    impl Drop for Waiter {
+        fn drop(&mut self) {
+            // SAFETY: both handles are ours and not used after this.
+            unsafe {
+                CloseHandle(self.event);
+                CloseHandle(self.timer);
+            }
+        }
+    }
+
+    thread_local! {
+        static WAITER: RefCell<Option<Waiter>> = const { RefCell::new(None) };
+    }
+
+    /// True when `sock` has bytes (or end of stream, or an error) to read
+    /// before `deadline`.
+    pub fn wait_in(sock: &TcpStream, deadline: Instant) -> io::Result<bool> {
+        WAITER.with(|w| {
+            let mut w = w.borrow_mut();
+            if w.is_none() {
+                *w = Some(Waiter::new()?);
+            }
+            let waiter = w.as_ref().expect("set above");
+            waiter.wait(sock.as_raw_socket() as SOCKET, deadline)
+        })
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::io::Write;
@@ -289,13 +452,17 @@ mod tests {
 
     #[test]
     fn deadline_passes_without_data() {
-        let (_a, b) = pair();
+        let (mut a, b) = pair();
         let mut buf = [0u8; 8];
         let t0 = Instant::now();
         let due = t0 + Duration::from_micros(1500);
         assert_eq!(read_until(&b, &mut buf, Some(due)).unwrap(), None);
         let late = Instant::now().duration_since(due);
         assert!(late < Duration::from_micros(500), "woke {late:?} late");
+        a.write_all(b"xyz").unwrap();
+        let due = Instant::now() + Duration::from_secs(5);
+        assert_eq!(read_until(&b, &mut buf, Some(due)).unwrap(), Some(3));
+        assert_eq!(&buf[..3], b"xyz");
     }
 
     #[test]
@@ -312,6 +479,7 @@ mod tests {
         assert_eq!(read_until(&b, &mut buf, Some(past)).unwrap(), Some(1));
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn sees_bytes_the_client_has_not_read() {
         let (mut client, server_side) = pair();
@@ -326,6 +494,7 @@ mod tests {
         assert_eq!(q.unread(), 0);
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn a_socket_not_on_this_machine_is_unknown() {
         let req = linux::request(

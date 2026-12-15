@@ -165,3 +165,8 @@ max_polling_rate: 2000
 ```sh
 journalctl --user -u synergy-middle -f
 ```
+
+Windows 에서는 `%LOCALAPPDATA%\synergy-middle\synergy-middle.log` 에 남고, 1MB 를
+넘으면 `synergy-middle.log.1` 로 옮겨집니다. 명령 프롬프트에서 띄우면 `--help`,
+`--version`, 설정 에러가 그 창에 나옵니다(창 프로그램이라 프롬프트가 먼저 돌아올 수
+있습니다).

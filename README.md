@@ -177,3 +177,8 @@ Command line options override the file:
 ```sh
 journalctl --user -u synergy-middle -f
 ```
+
+On Windows the log is `%LOCALAPPDATA%\synergy-middle\synergy-middle.log`; past
+1 MB it moves to `synergy-middle.log.1`. Started from a console, `--help`,
+`--version` and setting errors print there; the prompt may come back before
+the output, as with any windowed program.

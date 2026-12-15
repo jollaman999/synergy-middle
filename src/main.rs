@@ -1,3 +1,5 @@
+#![cfg_attr(windows, windows_subsystem = "windows")]
+
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -78,6 +80,8 @@ fn parse_args(argv: impl IntoIterator<Item = String>) -> Result<Args, Exit> {
 }
 
 fn main() -> ExitCode {
+    #[cfg(windows)]
+    app::console::attach();
     let args = match parse_args(std::env::args().skip(1)) {
         Ok(a) => a,
         Err(Exit::Version) => {

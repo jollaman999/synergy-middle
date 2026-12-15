@@ -375,7 +375,9 @@ fn moves_leave_on_a_fixed_clock() {
     }
 }
 
+/// Holding moves needs the client's receive queue, which only Linux exposes.
 #[test]
+#[cfg(target_os = "linux")]
 fn moves_do_not_pile_up_while_the_client_is_not_reading() {
     let (mut client, mut server) = setup(1000);
     let click = encode(b"DMDN\x01");

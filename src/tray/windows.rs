@@ -1,9 +1,14 @@
 //! The Windows notification area icon. tray-icon needs a message loop on
 //! the thread that created the icon, so the icon lives on its own thread
 //! and updates are posted to it.
+//!
+//! tray-icon keeps the first click handler it is given for the life of the
+//! process, so that handler only forwards to `CLICKS`, which the tray thread
+//! empties when it ends; otherwise the action sender would never be dropped.
 
 use std::sync::mpsc::{self, Sender};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Once};
+use std::thread::JoinHandle;
 
 use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
@@ -23,9 +28,14 @@ const TOOLTIP_MAX: usize = 127;
 const SETTINGS_ID: &str = "synergy-middle-settings";
 const QUIT_ID: &str = "synergy-middle-quit";
 
+/// Where left clicks on the icon go while a tray thread runs.
+static CLICKS: Mutex<Option<Sender<TrayAction>>> = Mutex::new(None);
+static CLICK_HANDLER: Once = Once::new();
+
 pub struct Handle {
     thread_id: u32,
     pending: Arc<Mutex<Option<TrayStatus>>>,
+    thread: Option<JoinHandle<()>>,
 }
 
 impl Handle {
@@ -37,10 +47,15 @@ impl Handle {
     }
 }
 
+/// Removes the icon and waits for its thread, which drops the action
+/// senders it holds.
 impl Drop for Handle {
     fn drop(&mut self) {
         unsafe {
             PostThreadMessageW(self.thread_id, WM_TRAY_QUIT, 0, 0);
+        }
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
         }
     }
 }
@@ -144,16 +159,20 @@ fn run(
         };
         let _ = menu_actions.send(action);
     })));
-    TrayIconEvent::set_event_handler(Some(move |event: TrayIconEvent| {
-        if let TrayIconEvent::Click {
-            button: MouseButton::Left,
-            button_state: MouseButtonState::Up,
-            ..
-        } = event
-        {
-            let _ = actions.send(TrayAction::OpenSettings);
-        }
-    }));
+    *CLICKS.lock().unwrap_or_else(|e| e.into_inner()) = Some(actions);
+    CLICK_HANDLER.call_once(|| {
+        TrayIconEvent::set_event_handler(Some(|event: TrayIconEvent| {
+            if let TrayIconEvent::Click {
+                button: MouseButton::Left,
+                button_state: MouseButtonState::Up,
+                ..
+            } = event
+                && let Some(clicks) = CLICKS.lock().unwrap_or_else(|e| e.into_inner()).as_ref()
+            {
+                let _ = clicks.send(TrayAction::OpenSettings);
+            }
+        }));
+    });
     let _ = ready.send(Ok(unsafe { GetCurrentThreadId() }));
 
     loop {
@@ -176,6 +195,7 @@ fn run(
         }
     }
     MenuEvent::set_event_handler(None);
+    *CLICKS.lock().unwrap_or_else(|e| e.into_inner()) = None;
     drop(tray);
 }
 
@@ -183,14 +203,26 @@ pub fn spawn(initial: TrayStatus, actions: Sender<TrayAction>) -> Result<Handle,
     let pending = Arc::new(Mutex::new(None));
     let (ready_tx, ready_rx) = mpsc::channel();
     let thread_pending = pending.clone();
-    std::thread::Builder::new()
+    let thread = std::thread::Builder::new()
         .name("tray-windows".into())
         .spawn(move || run(initial, actions, thread_pending, ready_tx))
         .map_err(|e| e.to_string())?;
-    let thread_id = ready_rx
-        .recv()
-        .map_err(|_| "tray thread ended before the icon was created".to_string())??;
-    Ok(Handle { thread_id, pending })
+    let thread_id = match ready_rx.recv() {
+        Ok(Ok(id)) => id,
+        Ok(Err(e)) => {
+            let _ = thread.join();
+            return Err(e);
+        }
+        Err(_) => {
+            let _ = thread.join();
+            return Err("tray thread ended before the icon was created".to_string());
+        }
+    };
+    Ok(Handle {
+        thread_id,
+        pending,
+        thread: Some(thread),
+    })
 }
 
 #[cfg(test)]
@@ -198,6 +230,35 @@ mod tests {
     use super::*;
     use crate::config::Mode;
     use crate::tray::State;
+
+    fn status() -> TrayStatus {
+        TrayStatus {
+            state: State::WaitingForClient,
+            polling_rate_hz: 1000,
+            mode: Mode::Fixed,
+            adaptive_signal: None,
+            last_error: None,
+        }
+    }
+
+    #[test]
+    fn dropping_the_handle_ends_the_thread_and_drops_the_senders() {
+        for round in 0..2 {
+            let (tx, rx) = mpsc::channel();
+            let handle = spawn(status(), tx).unwrap();
+            handle.update(TrayStatus {
+                state: State::Connected,
+                ..status()
+            });
+            drop(handle);
+            assert_eq!(
+                rx.try_recv(),
+                Err(mpsc::TryRecvError::Disconnected),
+                "round {round}"
+            );
+            assert!(CLICKS.lock().unwrap().is_none(), "round {round}");
+        }
+    }
 
     #[test]
     fn ampersands_are_doubled() {
