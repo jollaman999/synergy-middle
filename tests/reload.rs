@@ -345,7 +345,7 @@ fn mode_switches_between_adaptive_and_fixed() {
     let (line, _) = relay.wait_line("settings applied", SECOND * 2);
     assert_eq!(
         line,
-        "settings applied: mode fixed -> adaptive, polling_rate 125 -> 500, max_polling_rate 2000 -> 1000"
+        "settings applied: mode fixed -> adaptive, polling_rate 125 -> 500, max_polling_rate 8000 -> 1000"
     );
     relay.wait_line("adaptive signal", SECOND * 2);
     assert_about(c.rate(SECOND), 500);

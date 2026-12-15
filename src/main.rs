@@ -23,7 +23,7 @@ Rates are in Hz: 125, 250, 500, 1000, 2000, 4000 or 8000.
   --polling-rate HZ          most cursor moves per second sent to the client;
                              the starting rate in adaptive mode (default 1000)
   --min-polling-rate HZ      lowest rate adaptive mode may pick (default 250)
-  --max-polling-rate HZ      highest rate adaptive mode may pick (default 2000)
+  --max-polling-rate HZ      highest rate adaptive mode may pick (default 8000)
   --smoothing true|false     spread moves the network bunched up over the
                              ticks, one tick later (default true)
   --trace FILE               record cursor timing to FILE (no positions or

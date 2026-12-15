@@ -61,7 +61,7 @@ Turning it off made the pointer speed the same at every polling rate.
 - Client to server: copied unchanged.
 - A burst that arrives after a network stall collapses to its newest move, so
   the cursor jumps to where it should be instead of replaying the backlog.
-- Adaptive mode (default on Linux): every 100 ms the relay reads the unread
+- Adaptive mode (default on Linux): every 25 ms the relay reads the unread
   bytes (Recv-Q) on the desktop's end of the client's input socket: the Wayland
   compositor's end of the libei socket, or without libei the X server's end of
   the client's X connection. Nothing has to be configured: the client is found
@@ -69,15 +69,21 @@ Turning it off made the pointer speed the same at every polling rate.
   listening on `$XDG_RUNTIME_DIR/wayland-N` or `/tmp/.X11-unix/XN`, through
   NETLINK_SOCK_DIAG and /proc (no `ss`, no extra privileges). After that only
   those sockets are queried, so polling stays cheap.
-  A changing rate is itself visible as uneven motion, so the rate changes
-  rarely and in fixed steps (125, 250, 500, 1000, 2000, 4000, 8000 Hz, limited
-  by `min_polling_rate` and `max_polling_rate`). Once per 5 s window, and only
-  if the cursor moved in at least 30 samples (3 s) of it: a window is busy
-  when 10% or more of the moving samples saw a backlog. Two busy windows in a
-  row move one step lower, three windows in a row with no backlog move one
-  step higher, and after a change the rate holds for 30 s. Windows with little
-  movement change nothing. Each change, and each change of the watched client
-  or desktop, is logged.
+  The rate may be any whole number of Hz between `min_polling_rate` and
+  `max_polling_rate` (for example 1370 Hz), so it settles on the highest rate
+  the desktop takes rather than on the step below it. Samples count only while
+  the cursor moves: every 40 of them (1 s of steady motion) are judged, so
+  steady motion is judged about once a second and a resting cursor not at all.
+  A verdict is busy when 10% or more of its samples saw a backlog. A busy
+  verdict lowers the rate by 10% to 25%, more when more samples saw a backlog;
+  below 30% it takes two busy verdicts in a row, so one short stall costs
+  nothing. A verdict without any backlog raises the rate by 10%. Small steps
+  keep a change from showing as a sudden change of pace. After a drop the rate
+  rises again only after 3 clean verdicts and stays below the rate that was
+  busy for the next 10 verdicts, so it does not swing around the limit. The
+  tray shows the rate in use. Rate changes are logged at most once per 5 s;
+  the changes in between are summed up in the next line, with the range they
+  covered. Each change of the watched client or desktop is logged too.
 - The thread that sends to the client asks for a higher priority so ticks
   stay on time while the CPU is busy: on Linux SCHED_RR through rtkit, or a
   lower nice value if realtime is refused; on Windows the MMCSS "Games" task.
@@ -160,7 +166,7 @@ mode: adaptive                 # adaptive | fixed
 polling_rate: 1000             # most cursor moves per second sent to the client;
                                # the starting rate in adaptive mode
 min_polling_rate: 250          # range for adaptive mode (adaptive only)
-max_polling_rate: 2000
+max_polling_rate: 8000
 smoothing: true                # true | false, spread bunched up moves evenly
 ```
 
@@ -168,7 +174,8 @@ Rates are in Hz and must be one of 125, 250, 500, 1000, 2000, 4000, 8000.
 Like a mouse polling rate, `polling_rate: 1000` passes at most 1000 cursor
 moves a second; of the moves that arrive in between only the newest is sent.
 In adaptive mode `min_polling_rate <= polling_rate <= max_polling_rate` must
-hold; in fixed mode the range keys are not allowed.
+hold, and the rate in use moves to any whole number of Hz in that range; in
+fixed mode the range keys are not allowed.
 
 `smoothing: true` (the default) spreads moves that the network delivers
 bunched up evenly over the ticks they belong to, so the cursor keeps an even
@@ -190,7 +197,7 @@ Command line options override the file:
 --polling-rate HZ          most cursor moves per second sent to the client;
                            the starting rate in adaptive mode (default 1000)
 --min-polling-rate HZ      lowest rate adaptive mode may pick (default 250)
---max-polling-rate HZ      highest rate adaptive mode may pick (default 2000)
+--max-polling-rate HZ      highest rate adaptive mode may pick (default 8000)
 --smoothing true|false     spread bunched up moves evenly, one tick later (default true)
 --trace FILE               record a timing trace to FILE (see Trace below)
 --version                  print the version

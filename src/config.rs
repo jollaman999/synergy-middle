@@ -21,7 +21,7 @@ pub const RATES_HZ: [u32; 7] = [125, 250, 500, 1000, 2000, 4000, 8000];
 pub const DEFAULT_LISTEN: &str = "127.0.0.1:24800";
 pub const DEFAULT_POLLING_RATE: u32 = 1000;
 pub const DEFAULT_MIN_POLLING_RATE: u32 = 250;
-pub const DEFAULT_MAX_POLLING_RATE: u32 = 2000;
+pub const DEFAULT_MAX_POLLING_RATE: u32 = 8000;
 pub const DEFAULT_SMOOTHING: bool = true;
 
 pub const KEYS: [&str; 7] = [
@@ -519,11 +519,13 @@ polling_rate: {rate}
 # adaptive: follow how well the desktop keeps up (Linux only). The Synergy
 #   client and the Wayland compositor or X server it talks to are found
 #   automatically. Moves the desktop has not taken yet are counted every
-#   {tick_ms} ms and judged every {window_s} s, if the cursor moved in at least {min_active} of those
-#   samples ({min_active_s} s). A window is busy when moves piled up in {down_pct}% or more of
-#   them; {busy_windows} busy windows in a row drop the rate one step, {clean_windows} windows in a row
-#   without any backlog raise it one step. After a change the rate stays for
-#   at least {hold_s} s.
+#   {tick_ms} ms, and every {samples} samples taken while the cursor moves ({verdict_s} s of
+#   steady motion) are judged; a resting cursor changes nothing. The rate may
+#   be any whole number of Hz between min_polling_rate and max_polling_rate.
+#   Moves piled up in {down_pct}% or more of the samples: the rate drops by {min_drop}% to
+#   {max_drop}%, more for a larger share (below {strong_pct}% only {busy_run} times in a row).
+#   No backlog at all: the rate rises by {raise_pct}%. After a drop it rises again
+#   only after {clean_after} clean verdicts and stays below the busy rate for {ceiling} verdicts.
 # fixed: always use polling_rate (the only mode on Windows).
 mode: {mode}
 
@@ -542,13 +544,16 @@ smoothing: {smoothing}
         listen = yaml_text(&s.listen.to_string()),
         rates = rates_list(),
         tick_ms = adapt::TICK.as_millis(),
-        window_s = adapt::WINDOW.as_secs(),
-        min_active = adapt::MIN_ACTIVE_TICKS,
-        min_active_s = adapt::MIN_ACTIVE.as_secs(),
+        samples = adapt::VERDICT_SAMPLES,
+        verdict_s = adapt::VERDICT_EVERY.as_secs_f64(),
         down_pct = (adapt::DOWN_RATIO * 100.0).round(),
-        busy_windows = adapt::BUSY_WINDOWS_DOWN,
-        clean_windows = adapt::CLEAN_WINDOWS_UP,
-        hold_s = adapt::HOLD.as_secs(),
+        min_drop = (adapt::MIN_DROP * 100.0).round(),
+        max_drop = (adapt::MAX_DROP * 100.0).round(),
+        strong_pct = (adapt::STRONG_RATIO * 100.0).round(),
+        busy_run = adapt::BUSY_RUN_DOWN,
+        raise_pct = (adapt::RAISE * 100.0).round(),
+        clean_after = adapt::CLEAN_AFTER_DROP,
+        ceiling = adapt::CEILING_VERDICTS,
         rate = s.polling_rate,
         mode = s.mode.as_str(),
         min = s.min_polling_rate,
@@ -647,7 +652,7 @@ mod tests {
                 mode: Mode::Adaptive,
                 polling_rate: 1000,
                 min_polling_rate: 250,
-                max_polling_rate: 2000,
+                max_polling_rate: 8000,
                 smoothing: true,
             }
         );
@@ -809,7 +814,7 @@ mod tests {
 
     #[test]
     fn adaptive_range_is_checked_not_clamped() {
-        let e = with("polling_rate: 4000\n").unwrap_err();
+        let e = with("polling_rate: 4000\nmax_polling_rate: 2000\n").unwrap_err();
         assert!(
             e.contains("outside min_polling_rate..max_polling_rate (250..2000)"),
             "{e}"
@@ -966,13 +971,13 @@ mod tests {
         let mut s = load_str(UP).unwrap();
         let text = render(&s);
         assert!(
-            text.contains("\nmin_polling_rate: 250\nmax_polling_rate: 2000\n"),
+            text.contains("\nmin_polling_rate: 250\nmax_polling_rate: 8000\n"),
             "{text}"
         );
         s.mode = Mode::Fixed;
         let text = render(&s);
         assert!(
-            text.contains("\n# min_polling_rate: 250\n# max_polling_rate: 2000\n"),
+            text.contains("\n# min_polling_rate: 250\n# max_polling_rate: 8000\n"),
             "{text}"
         );
         assert!(text.contains("\nmode: fixed\n"), "{text}");

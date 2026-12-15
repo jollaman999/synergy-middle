@@ -785,14 +785,13 @@ impl Relay {
 
     fn status(&self) -> TrayStatus {
         let s = self.settings();
-        let us = self.shared.interval_us.load(Ordering::Relaxed).max(1);
         TrayStatus {
             state: state_of(
                 self.error.is_some(),
                 self.shared.sessions.load(Ordering::Relaxed),
                 self.shared.unreachable.load(Ordering::Relaxed),
             ),
-            polling_rate_hz: (1_000_000 / us) as u32,
+            polling_rate_hz: self.rates.hz(),
             mode: s.mode,
             adaptive_signal: match s.mode {
                 Mode::Adaptive => self.rates.signal(),
@@ -963,7 +962,7 @@ pub fn run(opts: Options) -> ExitCode {
     );
     if cfg.mode == Mode::Adaptive {
         eprintln!(
-            "adapting in steps between {}Hz and {}Hz",
+            "adapting to any rate between {}Hz and {}Hz",
             cfg.min_polling_rate, cfg.max_polling_rate
         );
     }

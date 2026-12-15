@@ -23,18 +23,20 @@ polling_rate: 1000
 # adaptive: follow how well the desktop keeps up (Linux only). The Synergy
 #   client and the Wayland compositor or X server it talks to are found
 #   automatically. Moves the desktop has not taken yet are counted every
-#   100 ms and judged every 5 s, if the cursor moved in at least 30 of those
-#   samples (3 s). A window is busy when moves piled up in 10% or more of
-#   them; 2 busy windows in a row drop the rate one step, 3 windows in a row
-#   without any backlog raise it one step. After a change the rate stays for
-#   at least 30 s.
+#   25 ms, and every 40 samples taken while the cursor moves (1 s of
+#   steady motion) are judged; a resting cursor changes nothing. The rate may
+#   be any whole number of Hz between min_polling_rate and max_polling_rate.
+#   Moves piled up in 10% or more of the samples: the rate drops by 10% to
+#   25%, more for a larger share (below 30% only 2 times in a row).
+#   No backlog at all: the rate rises by 10%. After a drop it rises again
+#   only after 3 clean verdicts and stays below the busy rate for 10 verdicts.
 # fixed: always use polling_rate (the only mode on Windows).
 mode: adaptive
 
 # The range adaptive mode moves within. min_polling_rate <= polling_rate <=
 # max_polling_rate must hold. Only allowed in adaptive mode.
 min_polling_rate: 250
-max_polling_rate: 2000
+max_polling_rate: 8000
 
 # smoothing: true or false. Moves the network delivers bunched up are spread
 # out again over the ticks they belong to, instead of only the newest one

@@ -23,22 +23,20 @@ pub const POLLING_RATE_HELP: &str = "Most cursor moves per second passed to the 
      Of the moves in between only the newest is sent.";
 /// Describes adaptive mode with the numbers `adapt` actually uses.
 pub fn adaptive_help() -> String {
-    use crate::adapt::{BUSY_WINDOWS_DOWN, CLEAN_WINDOWS_UP, HOLD, MIN_ACTIVE, TICK, WINDOW};
+    use crate::adapt::{MAX_DROP, MIN_DROP, RAISE, TICK, VERDICT_EVERY};
     format!(
         "Finds the Synergy client and the desktop it feeds by itself (Linux). Measures the \
-         backlog every {} ms and decides every {} s once the cursor moved for {} s: {} busy \
-         decisions in a row drop one step, {} quiet ones raise one step, and a new rate stays \
-         for at least {} s.",
+         backlog every {} ms and decides after every {} s of cursor motion: a backlog lowers the \
+         rate by {}-{}%, none raises it by {}%. Any whole Hz between min and max can be used.",
         TICK.as_millis(),
-        WINDOW.as_secs(),
-        MIN_ACTIVE.as_secs(),
-        BUSY_WINDOWS_DOWN,
-        CLEAN_WINDOWS_UP,
-        HOLD.as_secs()
+        VERDICT_EVERY.as_secs_f64(),
+        (MIN_DROP * 100.0).round(),
+        (MAX_DROP * 100.0).round(),
+        (RAISE * 100.0).round()
     )
 }
 pub const FIXED_HELP: &str = "Always uses polling_rate.";
-pub const RANGE_HELP: &str = "The range adaptive mode moves within.";
+pub const RANGE_HELP: &str = "The range adaptive mode moves within, in whole Hz.";
 pub const SMOOTHING_LABEL: &str = "Smooth out network jitter";
 pub const SMOOTHING_HELP: &str = "Spreads moves the network delivers bunched up evenly over the \
      ticks instead of sending only the newest. The cursor keeps an even pace one tick later \
@@ -617,7 +615,7 @@ mod tests {
 
         std::fs::write(
             &path,
-            "upstream: 192.0.2.10:24800\npolling_rate: 4000\nsmoothing: false\n",
+            "upstream: 192.0.2.10:24800\npolling_rate: 125\nsmoothing: false\n",
         )
         .unwrap();
         let (f, e) = load_form(&path);

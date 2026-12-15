@@ -23,6 +23,8 @@ PAUSE_US = 100_000
 
 GAP_BUCKETS_MS = [0.25, 0.5, 1, 2, 4, 8, 16, 50, 100]
 MOVE_BUCKETS = [(1, 1), (2, 2), (3, 3), (4, 4), (5, 8), (9, None)]
+# Rate changes listed one by one; the rest are only counted.
+RATE_LINES = 30
 
 
 def pct(values, p):
@@ -237,9 +239,14 @@ def summarise(path):
             w = ", ".join(f"{k} {v}" for k, v in s["windows"].most_common())
             print(f"  windows: {w}")
     if s["rates"]:
-        print("rate changes")
-        for t, a_hz, b_hz, why in s["rates"]:
+        rates = s["rates"]
+        hz = [r[2] for r in rates]
+        print(f"rate changes: {len(rates)}, set between {min(hz)} and {max(hz)} Hz")
+        for t, a_hz, b_hz, why in rates[:RATE_LINES]:
             print(f"  {t / 1e6:9.3f} s  {a_hz} -> {b_hz} Hz  ({why})")
+        if len(rates) > RATE_LINES:
+            t, _, b_hz, _ = rates[-1]
+            print(f"  ... {len(rates) - RATE_LINES} more, the last at {t / 1e6:.3f} s to {b_hz} Hz")
 
 
 if __name__ == "__main__":
