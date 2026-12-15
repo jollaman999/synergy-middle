@@ -6,6 +6,7 @@ use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 
 use x11rb::connection::Connection;
+use x11rb::properties::WmSizeHints;
 use x11rb::protocol::Event;
 use x11rb::protocol::xproto::{
     AtomEnum, BackPixmap, ChangeWindowAttributesAux, ClientMessageEvent, ColormapAlloc,
@@ -457,6 +458,12 @@ pub fn spawn(
         &aux,
     )
     .map_err(|e| err(&e))?;
+    let mut hints = WmSizeHints::new();
+    hints.min_size = Some((INITIAL_SIZE.into(), INITIAL_SIZE.into()));
+    hints.base_size = Some((INITIAL_SIZE.into(), INITIAL_SIZE.into()));
+    hints
+        .set_normal_hints(&*conn, window)
+        .map_err(|e| err(&e))?;
     conn.change_property32(
         PropMode::REPLACE,
         window,

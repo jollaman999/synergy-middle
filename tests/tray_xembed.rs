@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 use synergy_middle::config::Mode;
 use synergy_middle::tray::{State, TrayAction, TrayStatus, xembed};
 use x11rb::connection::Connection;
+use x11rb::properties::WmSizeHints;
 use x11rb::protocol::Event;
 use x11rb::protocol::xproto::{
     AtomEnum, ButtonPressEvent, ConfigureWindowAux, ConnectionExt, CreateWindowAux, EventMask,
@@ -222,6 +223,13 @@ fn docks_draws_updates_and_reports_clicks() {
         .reply()
         .unwrap();
     assert_eq!(reply.value32().unwrap().collect::<Vec<_>>(), [0, 1]);
+    let hints = WmSizeHints::get_normal_hints(&t.conn, icon)
+        .unwrap()
+        .reply()
+        .unwrap()
+        .expect("WM_NORMAL_HINTS on the icon window");
+    assert_eq!(hints.min_size, Some((32, 32)));
+    assert_eq!(hints.base_size, Some((32, 32)));
 
     t.embed(icon);
     // Pixel (6, 16) of the icon is the disc, (13, 14) the pointer, (0, 0)
