@@ -61,14 +61,6 @@ impl State {
         }
         .text(lang)
     }
-
-    pub fn color(self) -> icon::Rgb {
-        match self {
-            State::Connected => icon::GREEN,
-            State::WaitingForClient => icon::AMBER,
-            State::UpstreamUnreachable | State::ConfigError => icon::RED,
-        }
-    }
 }
 
 /// A snapshot of what the tray shows. The relay sends a new one with
@@ -690,13 +682,5 @@ mod tests {
         assert_eq!(r.next(), at(91));
         assert!(!r.due(at(90)));
         assert_eq!(r.waited(at(91)), Duration::from_secs(91));
-    }
-
-    #[test]
-    fn errors_are_red_waiting_amber_connected_green() {
-        assert_eq!(State::Connected.color(), icon::GREEN);
-        assert_eq!(State::WaitingForClient.color(), icon::AMBER);
-        assert_eq!(State::UpstreamUnreachable.color(), icon::RED);
-        assert_eq!(State::ConfigError.color(), icon::RED);
     }
 }

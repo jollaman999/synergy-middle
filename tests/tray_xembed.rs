@@ -25,7 +25,7 @@ use x11rb::{COPY_DEPTH_FROM_PARENT, COPY_FROM_PARENT, CURRENT_TIME};
 
 const PANEL_BG: u32 = 0x404040;
 const AMBER: u32 = 0xd29922;
-const GREEN: u32 = 0x2ea043;
+const GRAY: u32 = 0x8c959f;
 const WHITE: u32 = 0xffffff;
 const ICON_X: i16 = 8;
 const ICON_Y: i16 = 8;
@@ -236,15 +236,18 @@ fn docks_draws_updates_and_reports_clicks() {
     assert_eq!(hints.base_size, Some((32, 32)));
 
     t.embed(icon);
-    // Pixel (6, 16) of the icon is the disc, (13, 14) the pointer, (0, 0)
-    // outside the disc where the panel shows through.
+    // Pixel (12, 17) of the icon is in the pointer, (26, 26) the state dot
+    // at the lower right, (0, 0) clear where the panel shows through.
     let px = |dx: i16, dy: i16, want: u32| t.wait_pixel(t.panel, ICON_X + dx, ICON_Y + dy, want);
-    assert_eq!(px(6, 16, AMBER), AMBER);
-    assert_eq!(px(13, 14, WHITE), WHITE);
+    assert_eq!(px(26, 26, GRAY), GRAY);
+    assert_eq!(px(12, 17, WHITE), WHITE);
     assert_eq!(px(0, 0, PANEL_BG), PANEL_BG);
 
+    handle.update(status(State::UpstreamUnreachable));
+    assert_eq!(px(26, 26, AMBER), AMBER);
     handle.update(status(State::Connected));
-    assert_eq!(px(6, 16, GREEN), GREEN);
+    assert_eq!(px(26, 26, PANEL_BG), PANEL_BG, "no dot once connected");
+    assert_eq!(px(12, 17, WHITE), WHITE);
 
     if let Ok(out) = std::env::var("TRAY_XWD_OUT") {
         let ok = Command::new("xwd")
@@ -374,8 +377,9 @@ fn uses_the_argb_visual_the_tray_asks_for() {
     let geometry = t.conn.get_geometry(icon).unwrap().reply().unwrap();
     assert_eq!(geometry.depth, 32);
     t.embed(icon);
-    // Premultiplied ARGB: opaque red disc, fully clear corner.
-    assert_eq!(t.wait_pixel(icon, 6, 16, 0xffcf222e), 0xffcf222e);
+    // Premultiplied ARGB: opaque red dot and white pointer, clear corner.
+    assert_eq!(t.wait_pixel(icon, 26, 26, 0xffcf222e), 0xffcf222e);
+    assert_eq!(t.pixel(icon, 12, 17), 0xffffffff);
     assert_eq!(t.pixel(icon, 0, 0), 0);
     drop(handle);
 }

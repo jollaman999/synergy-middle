@@ -133,7 +133,8 @@ cd synergy-middle-v*-x86_64-linux
 `install.sh` 는 바이너리를 `~/.local/bin` 에 복사하고,
 `~/.config/synergy-middle/config.yaml` 이 없으면 예시로 만들고,
 `~/.config/autostart/synergy-middle.desktop` 으로 로그인할 때 자동으로 띄우고,
-앱 메뉴에 "synergy-middle settings" 항목을 넣습니다. 그다음:
+앱 메뉴에 "synergy-middle settings" 항목을 넣습니다. 아이콘은
+`~/.local/share/icons/hicolor/scalable/apps/synergy-middle.svg` 에 둡니다. 그다음:
 
 1. 로그아웃하지 않고 한 번 띄웁니다: `~/.local/bin/synergy-middle &`
 2. 트레이 아이콘(또는 앱 메뉴)에서 설정을 열고 `upstream` 을 Synergy 서버
@@ -144,7 +145,9 @@ cd synergy-middle-v*-x86_64-linux
 트레이 아이콘은 StatusNotifierItem(KDE, XFCE, Cinnamon, MATE, LXQt, 그리고
 AppIndicator 확장이 켜진 GNOME. Ubuntu 는 기본으로 켜져 있음)으로 띄우고, X11 에서는
 XEmbed 트레이로도 띄웁니다. 확장이 없는 순정 GNOME 에는 트레이가 없으니 앱 메뉴
-항목을 씁니다.
+항목을 씁니다. 아이콘은 흰 커서이고, 연결되지 않았을 때만 오른쪽 아래에 점이
+붙습니다: Synergy 클라이언트를 기다리는 동안 회색, 서버에 닿지 못하면 호박색,
+설정 파일에 오류가 있으면 빨간색입니다.
 
 `./install.sh --systemd` 는 트레이 없이 systemd 사용자 서비스로 돌립니다
 (`systemctl --user enable --now synergy-middle`). `./install.sh --uninstall` 은
@@ -157,7 +160,8 @@ XEmbed 트레이로도 띄웁니다. 확장이 없는 순정 GNOME 에는 트레
 `install.ps1` 을 실행합니다(`powershell -ExecutionPolicy Bypass -File install.ps1`).
 프로그램을 `%LOCALAPPDATA%\Programs\synergy-middle` 에 복사하고,
 `%APPDATA%\synergy-middle\config.yaml` 을 fixed 모드로 만들고, 로그인할 때 자동으로
-띄우고, 시작 메뉴에 "synergy-middle settings" 를 넣습니다. `install.ps1 -Uninstall`
+띄우고, 시작 메뉴에 "synergy-middle settings" 를 `synergy-middle.ico` 아이콘으로
+넣습니다. `install.ps1 -Uninstall`
 로 지웁니다. Windows 는 fixed 모드만 됩니다. 맞춰 조절할 컴포지터 대기열이 없기
 때문입니다.
 

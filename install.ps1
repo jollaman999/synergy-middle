@@ -51,6 +51,7 @@ if ($MyInvocation.InvocationName -eq '.') {
 
 $InstallDir = Join-Path $env:LOCALAPPDATA 'Programs\synergy-middle'
 $Exe = Join-Path $InstallDir 'synergy-middle.exe'
+$Ico = Join-Path $InstallDir 'synergy-middle.ico'
 $ConfDir = Join-Path $env:APPDATA 'synergy-middle'
 $Conf = Join-Path $ConfDir 'config.yaml'
 $RunKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
@@ -65,7 +66,7 @@ if (Test-Running) {
 
 if ($Uninstall) {
     Remove-ItemProperty -Path $RunKey -Name $RunName -ErrorAction SilentlyContinue
-    foreach ($path in @($Shortcut, $Exe)) {
+    foreach ($path in @($Shortcut, $Exe, $Ico)) {
         if (Test-Path -LiteralPath $path) {
             Remove-Item -LiteralPath $path
             Write-Host "removed $path"
@@ -86,10 +87,16 @@ $example = Find-Source @('config.example.yaml', 'contrib\config.example.yaml')
 if (-not $example) {
     Write-Error 'config.example.yaml not found next to install.ps1'
 }
+$iconSrc = Find-Source @('synergy-middle.ico', 'contrib\synergy-middle.ico')
+if (-not $iconSrc) {
+    Write-Error 'synergy-middle.ico not found next to install.ps1'
+}
 
 New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
 Copy-Item -LiteralPath $src -Destination $Exe -Force
 Write-Host "installed $Exe"
+Copy-Item -LiteralPath $iconSrc -Destination $Ico -Force
+Write-Host "installed $Ico"
 
 if (Test-Path -LiteralPath $Conf) {
     Write-Host "kept existing $Conf"
@@ -111,6 +118,7 @@ $lnk = $shell.CreateShortcut($Shortcut)
 $lnk.TargetPath = $Exe
 $lnk.Arguments = '--settings'
 $lnk.WorkingDirectory = $InstallDir
+$lnk.IconLocation = "$Ico,0"
 $lnk.Description = 'Set the Synergy server and polling rate for synergy-middle'
 $lnk.Save()
 Write-Host "installed $Shortcut"

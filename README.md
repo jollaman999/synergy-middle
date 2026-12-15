@@ -148,7 +148,8 @@ cd synergy-middle-v*-x86_64-linux
 `~/.config/synergy-middle/config.yaml` from the example if it does not exist
 yet, starts synergy-middle at login through
 `~/.config/autostart/synergy-middle.desktop`, and adds a "synergy-middle
-settings" entry to the application menu. Then:
+settings" entry to the application menu with its icon in
+`~/.local/share/icons/hicolor/scalable/apps/synergy-middle.svg`. Then:
 
 1. Start it once without logging out: `~/.local/bin/synergy-middle &`
 2. Open the settings from the tray icon (or the application menu), set
@@ -160,7 +161,10 @@ settings" entry to the application menu. Then:
 The tray icon uses StatusNotifierItem (KDE, XFCE, Cinnamon, MATE, LXQt, and
 GNOME with the AppIndicator extension, which Ubuntu enables by default) and
 falls back to an XEmbed tray on X11. Plain GNOME without the extension has no
-tray; use the application menu entry there.
+tray; use the application menu entry there. The icon is a white pointer; a dot
+at its lower right shows the relay is not connected: grey while it waits for
+the Synergy client, amber when the server cannot be reached, red for an error
+in the config file.
 
 `./install.sh --systemd` runs it as a systemd user service without a tray
 instead (`systemctl --user enable --now synergy-middle`).
@@ -175,7 +179,8 @@ Download `synergy-middle-vX.Y.Z-x86_64-windows.zip`, unpack it and run
 (`powershell -ExecutionPolicy Bypass -File install.ps1`). It copies the
 program to `%LOCALAPPDATA%\Programs\synergy-middle`, creates
 `%APPDATA%\synergy-middle\config.yaml` in fixed mode, starts it at login and
-adds a "synergy-middle settings" Start menu entry. `install.ps1 -Uninstall`
+adds a "synergy-middle settings" Start menu entry with the icon from
+`synergy-middle.ico`. `install.ps1 -Uninstall`
 removes it. Windows has fixed mode only: there is no compositor queue to
 adapt to.
 

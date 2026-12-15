@@ -80,7 +80,8 @@ if [ "$build_linux" = 1 ]; then
     mkdir -p "$stage/$name"
     cp "$bin" install.sh contrib/config.example.yaml contrib/synergy-middle.service \
         contrib/synergy-middle.desktop contrib/synergy-middle-settings.desktop \
-        scripts/trace-summary.py README.md README.ko.md LICENSE "$stage/$name/"
+        contrib/synergy-middle.svg scripts/trace-summary.py README.md README.ko.md LICENSE \
+        "$stage/$name/"
     tar -C "$stage" --owner=0 --group=0 --numeric-owner \
         -czf "dist/$name.tar.gz" "$name"
     archives="$archives $name.tar.gz"
@@ -101,8 +102,8 @@ if [ "$build_windows" = 1 ]; then
             cargo build --release --locked --target "$win_target" >"$log" 2>&1; then
             mkdir -p "$stage/$name"
             cp "$target_dir/$win_target/release/synergy-middle.exe" install.ps1 \
-                contrib/config.example.yaml scripts/trace-summary.py README.md README.ko.md \
-                LICENSE "$stage/$name/"
+                contrib/config.example.yaml contrib/synergy-middle.ico scripts/trace-summary.py \
+                README.md README.ko.md LICENSE "$stage/$name/"
             rm -f "dist/$name.zip"
             # shellcheck disable=SC2016
             in_docker "$win_image" sh -c 'cd "$1" && zip -q -r -X "/src/dist/$2.zip" "$2"' \

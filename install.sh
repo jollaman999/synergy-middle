@@ -45,6 +45,7 @@ installed_bin="$bin_dir/synergy-middle"
 conf="$conf_home/synergy-middle/config.yaml"
 autostart="$conf_home/autostart/synergy-middle.desktop"
 menu="$data_home/applications/synergy-middle-settings.desktop"
+icon="$data_home/icons/hicolor/scalable/apps/synergy-middle.svg"
 unit="$conf_home/systemd/user/synergy-middle.service"
 
 pick() {
@@ -104,6 +105,7 @@ if [ "$action" = uninstall ]; then
     retire_unit || unit_left=1
     remove "$autostart"
     remove "$menu"
+    remove "$icon"
     remove "$installed_bin"
     echo "kept $conf"
     if [ "$unit_left" = 1 ]; then
@@ -139,6 +141,9 @@ else
     echo "created $conf"
 fi
 
+mkdir -p "$(dirname "$icon")"
+install -m 644 "$(source_file synergy-middle.svg)" "$icon"
+echo "installed $icon"
 install_desktop "$(source_file synergy-middle-settings.desktop)" "$menu"
 
 if [ "$action" = systemd ]; then

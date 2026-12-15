@@ -14,8 +14,8 @@ use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuIt
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 use windows_sys::Win32::System::Threading::GetCurrentThreadId;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    DispatchMessageW, GetMessageW, MSG, PM_NOREMOVE, PeekMessageW, PostThreadMessageW,
-    TranslateMessage, WM_APP, WM_USER,
+    DispatchMessageW, GetMessageW, GetSystemMetrics, MSG, PM_NOREMOVE, PeekMessageW,
+    PostThreadMessageW, SM_CXSMICON, TranslateMessage, WM_APP, WM_USER,
 };
 
 use super::{APP_NAME, MenuEntry, TrayAction, TrayStatus, icon};
@@ -23,7 +23,8 @@ use crate::i18n::Key;
 
 const WM_TRAY_UPDATE: u32 = WM_APP + 1;
 const WM_TRAY_QUIT: u32 = WM_APP + 2;
-const ICON_SIZE: u32 = 32;
+/// Used when Windows does not tell the small icon size.
+const ICON_SIZE: u32 = 16;
 /// NOTIFYICONDATAW.szTip holds 128 UTF-16 units including the terminator.
 const TOOLTIP_MAX: usize = 127;
 const SETTINGS_ID: &str = "synergy-middle-settings";
@@ -78,9 +79,20 @@ fn tooltip(status: &TrayStatus) -> String {
         .collect()
 }
 
+/// The notification area shows small icons; one drawn at that size is not
+/// scaled. The size follows the display scaling the process is aware of: a
+/// process that is not DPI aware gets 16 and Windows scales the icon up.
+fn icon_size() -> u32 {
+    match unsafe { GetSystemMetrics(SM_CXSMICON) } {
+        n if n > 0 => n as u32,
+        _ => ICON_SIZE,
+    }
+}
+
 fn make_icon(status: &TrayStatus) -> Result<Icon, String> {
-    let image = icon::render(ICON_SIZE, status.state.color());
-    Icon::from_rgba(image.rgba_bytes(), ICON_SIZE, ICON_SIZE).map_err(|e| e.to_string())
+    let size = icon_size();
+    let image = icon::render(size, icon::dot(status.state));
+    Icon::from_rgba(image.rgba_bytes(), size, size).map_err(|e| e.to_string())
 }
 
 /// Win32 menus read a single ampersand as an access key marker.

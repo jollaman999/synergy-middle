@@ -13,7 +13,7 @@ stub="$tmp/stub"
 mkdir -p "$pkg" "$stub"
 cp "$repo/install.sh" "$repo/contrib/config.example.yaml" \
     "$repo/contrib/synergy-middle.service" "$repo/contrib/synergy-middle.desktop" \
-    "$repo/contrib/synergy-middle-settings.desktop" "$pkg/"
+    "$repo/contrib/synergy-middle-settings.desktop" "$repo/contrib/synergy-middle.svg" "$pkg/"
 printf '#!/bin/sh\necho fake\n' >"$pkg/synergy-middle"
 chmod 755 "$pkg/synergy-middle"
 
@@ -38,6 +38,7 @@ bin="$home/.local/bin/synergy-middle"
 conf="$home/.config/synergy-middle/config.yaml"
 autostart="$home/.config/autostart/synergy-middle.desktop"
 menu="$home/.local/share/applications/synergy-middle-settings.desktop"
+icon="$home/.local/share/icons/hicolor/scalable/apps/synergy-middle.svg"
 unit="$home/.config/systemd/user/synergy-middle.service"
 
 failed=0
@@ -74,6 +75,9 @@ check "autostart runs the installed binary" \
     grep -qx "Exec=\"$bin\"" "$autostart"
 check "menu entry opens the settings window" \
     grep -qx "Exec=\"$bin\" --settings" "$menu"
+check "icon installed for the menu entries" cmp -s "$icon" "$pkg/synergy-middle.svg"
+check "autostart names the icon" grep -qx "Icon=synergy-middle" "$autostart"
+check "menu entry names the icon" grep -qx "Icon=synergy-middle" "$menu"
 check "no unit without --systemd" test ! -e "$unit"
 check "systemctl not called without a unit" test ! -s "$log"
 
@@ -87,6 +91,7 @@ check "unit runs without a tray" \
     grep -qx 'ExecStart=%h/.local/bin/synergy-middle --no-tray' "$unit"
 check "--systemd removes autostart" test ! -e "$autostart"
 check "--systemd keeps the menu entry" test -f "$menu"
+check "--systemd keeps the icon" test -f "$icon"
 check "--systemd reloads systemd" grep -qx -- "--user daemon-reload" "$log"
 
 STUB_ENABLED=1 STUB_ACTIVE=1 run
@@ -107,6 +112,7 @@ check "uninstall exits 0" test "$rc" = 0
 check "uninstall removes the binary" test ! -e "$bin"
 check "uninstall removes autostart" test ! -e "$autostart"
 check "uninstall removes the menu entry" test ! -e "$menu"
+check "uninstall removes the icon" test ! -e "$icon"
 check "uninstall removes the unit" test ! -e "$unit"
 check "uninstall keeps the config" test -f "$conf"
 

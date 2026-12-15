@@ -9,7 +9,7 @@ use ksni::menu::{CheckmarkItem, MenuItem, StandardItem};
 use super::{APP_NAME, MenuEntry, State, TrayAction, TrayStatus, icon};
 use crate::i18n::Key;
 
-const ICON_SIZES: [u32; 3] = [22, 32, 48];
+const ICON_SIZES: [u32; 6] = [16, 22, 24, 32, 48, 64];
 
 struct Item {
     status: TrayStatus,
@@ -56,13 +56,13 @@ impl ksni::Tray for Item {
     }
 
     fn icon_pixmap(&self) -> Vec<ksni::Icon> {
-        let color = self.status.state.color();
+        let dot = icon::dot(self.status.state);
         ICON_SIZES
             .iter()
             .map(|&size| ksni::Icon {
                 width: size as i32,
                 height: size as i32,
-                data: icon::render(size, color).argb_be(),
+                data: icon::render(size, dot).argb_be(),
             })
             .collect()
     }

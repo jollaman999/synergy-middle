@@ -1019,11 +1019,12 @@ pub const LOG_HEIGHT: f32 = 240.0;
 /// log more.
 pub const WINDOW_SIZE: [f32; 2] = [600.0, 560.0 + LOG_HEIGHT];
 
-const WINDOW_ICON_SIZE: u32 = 64;
+const WINDOW_ICON_SIZE: u32 = 256;
 
-/// The tray icon in its connected colour, for the title bar and taskbar.
+/// The tray icon without a state dot, for the title bar and taskbar. Large,
+/// so the desktop scales it down for each place it is shown.
 pub fn window_icon() -> egui::IconData {
-    let image = icon::render(WINDOW_ICON_SIZE, icon::GREEN);
+    let image = icon::render(WINDOW_ICON_SIZE, None);
     egui::IconData {
         rgba: image.rgba_bytes(),
         width: image.size,
@@ -1144,14 +1145,11 @@ mod tests {
     #[test]
     fn window_icon_is_the_tray_icon() {
         let icon = native_options().viewport.icon.expect("window icon");
-        assert_eq!((icon.width, icon.height), (64, 64));
-        assert_eq!(icon.rgba.len(), 64 * 64 * 4);
+        assert_eq!((icon.width, icon.height), (256, 256));
+        assert_eq!(icon.rgba, icon::render(256, None).rgba_bytes());
         assert_eq!(&icon.rgba[..4], [0, 0, 0, 0]);
-        let left_of_pointer = ((32 * 64 + 12) * 4) as usize;
-        assert_eq!(
-            &icon.rgba[left_of_pointer..left_of_pointer + 4],
-            [0x2e, 0xa0, 0x43, 255]
-        );
+        let in_pointer = ((140 * 256 + 100) * 4) as usize;
+        assert_eq!(&icon.rgba[in_pointer..in_pointer + 4], [255; 4]);
     }
 
     #[cfg(not(windows))]

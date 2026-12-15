@@ -254,7 +254,7 @@ fn draw(
     status: &TrayStatus,
 ) {
     let size = w.min(h).max(1);
-    let image = icon::render(size as u32, status.state.color());
+    let image = icon::render(size as u32, icon::dot(status.state));
     let (x0, y0) = (((w - size) / 2) as i16, ((h - size) / 2) as i16);
     let _ = conn.clear_area(false, window, 0, 0, 0, 0);
     for y in 0..size {
