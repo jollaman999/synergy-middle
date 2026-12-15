@@ -123,6 +123,7 @@ impl Relay {
             .arg("--no-tray")
             .arg("--config")
             .arg(&path)
+            .args(["--clipboard", "false"])
             .args(args)
             .env("XDG_CONFIG_HOME", &dir)
             .env("XDG_STATE_HOME", dir.join("state"))

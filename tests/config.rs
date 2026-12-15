@@ -1,8 +1,8 @@
 use std::path::PathBuf;
 
 use synergy_middle::config::{
-    DEFAULT_LISTEN, DEFAULT_MAX_POLLING_RATE, DEFAULT_MIN_POLLING_RATE, Mode, RawConfig, Settings,
-    load, resolve, save,
+    DEFAULT_CLIPBOARD, DEFAULT_LISTEN, DEFAULT_MAX_POLLING_RATE, DEFAULT_MIN_POLLING_RATE, Mode,
+    RawConfig, Settings, load, resolve, save,
 };
 
 fn scratch_dir(name: &str) -> PathBuf {
@@ -23,6 +23,7 @@ fn save_then_load_round_trips() {
         min_polling_rate: DEFAULT_MIN_POLLING_RATE,
         max_polling_rate: DEFAULT_MAX_POLLING_RATE,
         smoothing: false,
+        clipboard: false,
     }];
     if cfg!(not(windows)) {
         cases.push(Settings {
@@ -33,6 +34,7 @@ fn save_then_load_round_trips() {
             min_polling_rate: 250,
             max_polling_rate: 4000,
             smoothing: true,
+            clipboard: true,
         });
     }
     for s in cases {
@@ -59,6 +61,7 @@ fn save_refuses_a_range_fixed_mode_would_drop() {
         min_polling_rate: 125,
         max_polling_rate: 4000,
         smoothing: true,
+        clipboard: DEFAULT_CLIPBOARD,
     };
     let e = save(&path, &s).unwrap_err();
     assert!(
@@ -89,6 +92,7 @@ fn save_refuses_invalid_settings() {
         min_polling_rate: DEFAULT_MIN_POLLING_RATE,
         max_polling_rate: DEFAULT_MAX_POLLING_RATE,
         smoothing: true,
+        clipboard: DEFAULT_CLIPBOARD,
     };
     let e = save(&path, &s).unwrap_err();
     assert!(e.contains("polling_rate must be one of"), "{e}");
@@ -109,6 +113,7 @@ fn example_file_matches_render() {
         min_polling_rate: DEFAULT_MIN_POLLING_RATE,
         max_polling_rate: DEFAULT_MAX_POLLING_RATE,
         smoothing: DEFAULT_SMOOTHING,
+        clipboard: DEFAULT_CLIPBOARD,
     };
     let example = include_str!("../contrib/config.example.yaml");
     assert_eq!(render(&s), example);

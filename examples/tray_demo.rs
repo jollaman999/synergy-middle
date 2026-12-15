@@ -46,6 +46,7 @@ fn main() {
         adaptive_signal: None,
         last_error: None,
         trace: None,
+        clipboard: None,
     };
     let (tx, rx) = mpsc::channel();
     let Some(handle) = tray::spawn(status.clone(), tx) else {

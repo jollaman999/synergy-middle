@@ -189,8 +189,11 @@ fn relay_thread_runs_realtime_and_survives_moves() {
                     assert_eq!(others.len(), 1, "realtime threads {others:?}");
                     break others[0];
                 }
+                // rtkit refuses past its per-user burst limit, which the
+                // tests before this one may have used up; the relay asks
+                // again 21 s later (rt::RETRY_AFTER).
                 assert!(
-                    t0.elapsed() < Duration::from_secs(3),
+                    t0.elapsed() < Duration::from_secs(25),
                     "relay {tid} and one more thread should be realtime: {:?}",
                     realtime_threads()
                 );

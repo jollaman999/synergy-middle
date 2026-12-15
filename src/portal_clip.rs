@@ -168,6 +168,13 @@ impl Portal {
         &self.events
     }
 
+    /// Hands the events to the caller, for a thread of its own; after this
+    /// [`Portal::events`] is a closed channel.
+    pub fn take_events(&mut self) -> Receiver<Event> {
+        let (_, closed) = mpsc::channel();
+        std::mem::replace(&mut self.events, closed)
+    }
+
     /// Closes the session and waits for the thread to end.
     pub fn shutdown(mut self) {
         let _ = self.tx.send(Msg::Cmd(Command::Shutdown));
@@ -359,15 +366,17 @@ fn backoff(failures: u32) -> Duration {
 
 /// What follows `f`. `with_token` is whether the attempt used a restore
 /// token; `failures` counts the attempts that failed since the last session
-/// that ran. A choice of the user (Cancel, no clipboard, no answer) is not
-/// asked again until [`Portal::reopen`].
+/// that ran. A choice of the user (Cancel, no clipboard, no answer, closing
+/// the running session from the top bar) is not acted against until
+/// [`Portal::reopen`].
 fn plan(f: &Failure, with_token: bool, failures: u32) -> Next {
     match f {
         Failure::Shutdown => Next::Exit,
-        Failure::Bus(_) | Failure::Call(_) | Failure::Ended | Failure::Closed => Next::Retry {
+        Failure::Bus(_) | Failure::Call(_) | Failure::Ended => Next::Retry {
             after: backoff(failures),
             drop_token: false,
         },
+        Failure::Closed => Next::Stop { drop_token: false },
         // A restored session can lack the clipboard when the token was
         // saved without it; ask the user once.
         Failure::NoClipboard if with_token => Next::Retry {
@@ -1351,7 +1360,10 @@ mod tests {
         assert_eq!(plan(&Failure::Bus("x".into()), true, 0), retry(1, false));
         assert_eq!(plan(&Failure::Call("x".into()), false, 2), retry(4, false));
         assert_eq!(plan(&Failure::Ended, true, 1), retry(2, false));
-        assert_eq!(plan(&Failure::Closed, true, 0), retry(1, false));
+        assert_eq!(
+            plan(&Failure::Closed, true, 0),
+            Next::Stop { drop_token: false }
+        );
         assert_eq!(plan(&Failure::NoClipboard, true, 5), retry(1, true));
         assert_eq!(
             plan(&Failure::NoClipboard, false, 0),

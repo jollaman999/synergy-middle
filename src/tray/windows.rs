@@ -250,6 +250,7 @@ mod tests {
             adaptive_signal: None,
             last_error: None,
             trace: None,
+            clipboard: None,
         }
     }
 
@@ -286,6 +287,7 @@ mod tests {
             adaptive_signal: None,
             last_error: Some("x".repeat(500)),
             trace: None,
+            clipboard: None,
         };
         let text = tooltip(&status);
         assert_eq!(text.encode_utf16().count(), TOOLTIP_MAX);

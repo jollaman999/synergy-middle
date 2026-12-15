@@ -17,6 +17,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime};
 
 use crate::adapt::{self, Controller, Rates};
+use crate::clipboard::Hub;
 use crate::config::{self, Mode, RawConfig, Settings};
 use crate::relay;
 use crate::settings_ui;
@@ -133,6 +134,8 @@ struct Shared {
     unreachable: AtomicBool,
     attempts: Mutex<Attempts>,
     events: Sender<Event>,
+    /// The clipboard thread; none on Windows.
+    clip: Option<Hub>,
 }
 
 impl Shared {
@@ -176,13 +179,14 @@ fn serve_client(shared: &Shared, client: TcpStream, listen: SocketAddr) {
     shared.changed();
     eprintln!("client {peer} connected to upstream {upstream} ({addr})");
     let _priority = crate::client_priority::watch(&client);
-    match relay::serve(
+    match relay::serve_with(
         client,
         server,
         Arc::clone(&shared.interval_us),
         Arc::clone(&shared.rate_hz),
         Arc::clone(&shared.moves_in),
         Arc::clone(&shared.smoothing),
+        shared.clip.as_ref(),
     ) {
         Ok(s) => eprintln!(
             "client {peer} closed: moves received {} sent {}",
@@ -429,6 +433,11 @@ fn differences(old: &Settings, new: &Settings) -> Vec<String> {
         old.smoothing.to_string(),
         new.smoothing.to_string(),
     );
+    add(
+        "clipboard",
+        old.clipboard.to_string(),
+        new.clipboard.to_string(),
+    );
     out
 }
 
@@ -474,6 +483,7 @@ fn ignored_keys(cli: &RawConfig, old: &RawConfig, new: &RawConfig) -> Vec<&'stat
         .map(|(key, ..)| key),
     )
     .chain((cli.smoothing.is_some() && old.smoothing != new.smoothing).then_some("smoothing"))
+    .chain((cli.clipboard.is_some() && old.clipboard != new.clipboard).then_some("clipboard"))
     .collect()
 }
 
@@ -676,6 +686,11 @@ impl Relay {
         self.shared
             .smoothing
             .store(new.smoothing, Ordering::Relaxed);
+        if new.clipboard != old.clipboard
+            && let Some(h) = &self.shared.clip
+        {
+            h.set_enabled(new.clipboard);
+        }
         let diff = differences(&old, &new);
         *self
             .shared
@@ -751,6 +766,7 @@ impl Relay {
             },
             last_error: self.error.clone(),
             trace: TRACE.path().map(|p| p.display().to_string()),
+            clipboard: self.shared.clip.as_ref().map(Hub::state),
         }
     }
 }
@@ -781,6 +797,29 @@ fn start_trace(path: &Path) -> bool {
             false
         }
     }
+}
+
+/// Starts the clipboard thread, which opens the portal session right away
+/// when `on`. Its state changes wake the main loop for the tray.
+#[cfg(target_os = "linux")]
+fn start_clipboard(on: bool, events: &Sender<Event>) -> Option<Hub> {
+    let events = events.clone();
+    let opener = crate::clipboard::portal::opener(crate::portal_clip::default_token_file());
+    let notify = Box::new(move || {
+        let _ = events.send(Event::Connections);
+    });
+    match Hub::start(opener, on, notify) {
+        Ok(h) => Some(h),
+        Err(e) => {
+            eprintln!("clipboard: cannot start its thread: {e}");
+            None
+        }
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn start_clipboard(_on: bool, _events: &Sender<Event>) -> Option<Hub> {
+    None
 }
 
 /// Shows the tray and passes what is chosen in it to the main loop.
@@ -907,12 +946,13 @@ pub fn run(opts: Options) -> ExitCode {
         source
     );
     eprintln!(
-        "listening on {} -> {} mode {} polling rate {}Hz smoothing {}",
+        "listening on {} -> {} mode {} polling rate {}Hz smoothing {} clipboard {}",
         cfg.listen,
         cfg.upstream,
         cfg.mode.as_str(),
         cfg.polling_rate,
-        cfg.smoothing
+        cfg.smoothing,
+        cfg.clipboard
     );
     if cfg.mode == Mode::Adaptive {
         eprintln!(
@@ -943,6 +983,7 @@ pub fn run(opts: Options) -> ExitCode {
         rate_command(&cfg),
     );
     let (events, rx) = mpsc::channel();
+    let clip = start_clipboard(cfg.clipboard, &events);
     let shared = Arc::new(Shared {
         settings: Mutex::new(cfg),
         interval_us,
@@ -953,6 +994,7 @@ pub fn run(opts: Options) -> ExitCode {
         unreachable: AtomicBool::new(false),
         attempts: Mutex::new(Attempts::default()),
         events: events.clone(),
+        clip,
     });
     let listening = match Listening::start(socket, &shared) {
         Ok(l) => l,
@@ -983,6 +1025,11 @@ pub fn run(opts: Options) -> ExitCode {
         match rx.recv_timeout(next_poll.saturating_duration_since(Instant::now())) {
             Ok(Event::Tray(TrayAction::OpenSettings)) => window.open(),
             Ok(Event::Tray(TrayAction::ToggleTrace)) => toggle_trace(),
+            Ok(Event::Tray(TrayAction::ReconnectClipboard)) => {
+                if let Some(h) = &relay.shared.clip {
+                    h.reconnect();
+                }
+            }
             Ok(Event::Tray(TrayAction::Quit)) => {
                 eprintln!("quit from the tray");
                 break;
@@ -1041,6 +1088,7 @@ mod tests {
             min_polling_rate: min,
             max_polling_rate: max,
             smoothing: true,
+            clipboard: true,
         }
     }
 
@@ -1115,6 +1163,9 @@ mod tests {
         let mut rough = fixed.clone();
         rough.smoothing = false;
         assert_eq!(differences(&fixed, &rough), ["smoothing true -> false"]);
+        let mut bare = fixed.clone();
+        bare.clipboard = false;
+        assert_eq!(differences(&fixed, &bare), ["clipboard true -> false"]);
         assert!(!rate_changed(&fixed, &rough));
     }
 
@@ -1162,6 +1213,12 @@ mod tests {
         new.smoothing = Some(true);
         assert_eq!(ignored_keys(&cli, &old, &new), ["smoothing"]);
         assert!(ignored_keys(&cli, &new, &new).is_empty());
+        let cli = RawConfig {
+            clipboard: Some(false),
+            ..Default::default()
+        };
+        new.clipboard = Some(true);
+        assert_eq!(ignored_keys(&cli, &old, &new), ["clipboard"]);
     }
 
     #[test]

@@ -26,6 +26,8 @@ Rates are in Hz: 125, 250, 500, 1000, 2000, 4000 or 8000.
   --max-polling-rate HZ      highest rate adaptive mode may pick (default 8000)
   --smoothing true|false     spread moves the network bunched up over the
                              ticks, up to two ticks later (default true)
+  --clipboard true|false     share the clipboard through the desktop portal
+                             (default true; Windows has false only)
   --trace FILE               record cursor timing to FILE (no positions or
                              key data); the tray can also start and stop it
   --no-tray                  run without a tray icon
@@ -76,6 +78,10 @@ fn parse_args(argv: impl IntoIterator<Item = String>) -> Result<Args, Exit> {
             "--max-polling-rate" => out.cli.max_polling_rate = Some(rate(&flag, value()?)?),
             "--smoothing" => {
                 out.cli.smoothing =
+                    Some(config::parse_smoothing(&flag, &value()?).map_err(Exit::Usage)?)
+            }
+            "--clipboard" => {
+                out.cli.clipboard =
                     Some(config::parse_smoothing(&flag, &value()?).map_err(Exit::Usage)?)
             }
             "--trace" => out.trace = Some(PathBuf::from(value()?)),
@@ -151,6 +157,8 @@ mod tests {
             "2000",
             "--smoothing",
             "false",
+            "--clipboard",
+            "false",
             "--no-tray",
             "--trace",
             "t.tsv",
@@ -167,6 +175,7 @@ mod tests {
                     min_polling_rate: Some(250),
                     max_polling_rate: Some(2000),
                     smoothing: Some(false),
+                    clipboard: Some(false),
                 },
                 config: Some(PathBuf::from("c.yaml")),
                 settings: false,
@@ -186,6 +195,7 @@ mod tests {
             &["--upstream", "a:1", "--upstream", "a:1"],
             &["--trace", "a", "--trace", "b"],
             &["--smoothing", "true", "--smoothing", "true"],
+            &["--clipboard", "false", "--clipboard", "false"],
         ] {
             match parse(args) {
                 Err(Exit::Usage(e)) => assert!(e.contains("more than once"), "{e}"),
@@ -219,6 +229,14 @@ mod tests {
             }
         }
         assert!(matches!(parse(&["--smoothing"]), Err(Exit::Usage(_))));
+        match parse(&["--clipboard", "yes"]) {
+            Err(Exit::Usage(e)) => assert!(e.contains("--clipboard must be true or false"), "{e}"),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(
+            parse(&["--clipboard", "true"]).unwrap().cli.clipboard,
+            Some(true)
+        );
         assert_eq!(parse(&["--help"]), Err(Exit::Help));
         assert_eq!(parse(&["-V"]), Err(Exit::Version));
     }

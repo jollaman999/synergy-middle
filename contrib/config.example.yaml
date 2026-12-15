@@ -44,3 +44,10 @@ max_polling_rate: 8000
 # is the cursor held back, by up to two ticks (2 ms at 1000 Hz); while they
 # come evenly there is no delay.
 smoothing: true
+
+# clipboard: true or false (Linux only; on Windows the Synergy client shares
+# the clipboard itself, so it must be false there). Shares text, HTML and
+# images with the server through the desktop portal, both ways; the server's
+# clipboard size limit applies. The desktop asks once for permission when the
+# relay starts. Files are not shared. Off, clipboard messages pass unchanged.
+clipboard: true

@@ -79,6 +79,7 @@ fn status(state: State) -> TrayStatus {
         adaptive_signal: None,
         last_error: None,
         trace: None,
+        clipboard: None,
     }
 }
 

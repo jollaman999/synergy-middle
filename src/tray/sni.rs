@@ -7,7 +7,8 @@ use ksni::blocking::TrayMethods;
 use ksni::menu::{CheckmarkItem, MenuItem, StandardItem};
 
 use super::{
-    APP_NAME, QUIT_LABEL, SETTINGS_LABEL, State, TRACE_LABEL, TrayAction, TrayStatus, icon,
+    APP_NAME, QUIT_LABEL, RECONNECT_CLIPBOARD_LABEL, SETTINGS_LABEL, State, TRACE_LABEL,
+    TrayAction, TrayStatus, icon,
 };
 
 const ICON_SIZES: [u32; 3] = [22, 32, 48];
@@ -91,6 +92,16 @@ impl ksni::Tray for Item {
             }
             .into(),
         ];
+        if let Some(clip) = &self.status.clipboard {
+            items.push(
+                StandardItem {
+                    label: escape_label(&clip.line()),
+                    enabled: false,
+                    ..Default::default()
+                }
+                .into(),
+            );
+        }
         if let Some(trace) = &self.status.trace {
             items.push(
                 StandardItem {
@@ -112,6 +123,23 @@ impl ksni::Tray for Item {
             );
         }
         items.push(MenuItem::Separator);
+        if self
+            .status
+            .clipboard
+            .as_ref()
+            .is_some_and(|c| c.can_reconnect())
+        {
+            items.push(
+                StandardItem {
+                    label: RECONNECT_CLIPBOARD_LABEL.into(),
+                    activate: Box::new(|this: &mut Self| {
+                        let _ = this.actions.send(TrayAction::ReconnectClipboard);
+                    }),
+                    ..Default::default()
+                }
+                .into(),
+            );
+        }
         items.push(
             StandardItem {
                 label: SETTINGS_LABEL.into(),

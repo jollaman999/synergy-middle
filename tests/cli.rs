@@ -146,6 +146,8 @@ fn upstream_name_resolving_to_listen_is_not_connected() {
     let mut child = Command::new(env!("CARGO_BIN_EXE_synergy-middle"))
         .args([
             "--no-tray",
+            "--clipboard",
+            "false",
             "--mode",
             "fixed",
             "--listen",

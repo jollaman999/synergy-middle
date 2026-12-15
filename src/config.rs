@@ -23,8 +23,11 @@ pub const DEFAULT_POLLING_RATE: u32 = 1000;
 pub const DEFAULT_MIN_POLLING_RATE: u32 = 250;
 pub const DEFAULT_MAX_POLLING_RATE: u32 = 8000;
 pub const DEFAULT_SMOOTHING: bool = true;
+/// Clipboard sharing is on by default on Linux; on Windows the Synergy
+/// client shares the clipboard itself and the relay has none.
+pub const DEFAULT_CLIPBOARD: bool = !ON_WINDOWS;
 
-pub const KEYS: [&str; 7] = [
+pub const KEYS: [&str; 8] = [
     "listen",
     "upstream",
     "mode",
@@ -32,6 +35,7 @@ pub const KEYS: [&str; 7] = [
     "min_polling_rate",
     "max_polling_rate",
     "smoothing",
+    "clipboard",
 ];
 
 const ON_WINDOWS: bool = cfg!(windows);
@@ -73,6 +77,8 @@ pub struct Settings {
     pub max_polling_rate: u32,
     /// Spread moves that came in bunched up over the ticks.
     pub smoothing: bool,
+    /// Share the clipboard through the desktop portal (Linux).
+    pub clipboard: bool,
 }
 
 /// Values as given in one place (file or command line), before merging.
@@ -86,6 +92,7 @@ pub struct RawConfig {
     pub min_polling_rate: Option<u32>,
     pub max_polling_rate: Option<u32>,
     pub smoothing: Option<bool>,
+    pub clipboard: Option<bool>,
 }
 
 /// Microseconds between moves at `hz`.
@@ -273,6 +280,7 @@ pub fn parse(text: &str) -> Result<RawConfig, String> {
                 cfg.max_polling_rate = Some(rate_value(&key, &value).map_err(at)?)
             }
             "smoothing" => cfg.smoothing = Some(bool_value(&key, &value).map_err(at)?),
+            "clipboard" => cfg.clipboard = Some(bool_value(&key, &value).map_err(at)?),
             _ => {
                 return Err(at(format!(
                     "unknown key \"{key}\" (known keys: {})",
@@ -423,6 +431,14 @@ fn resolve_on(cli: RawConfig, file: RawConfig, windows: bool) -> Result<Settings
         .smoothing
         .or(file.smoothing)
         .unwrap_or(DEFAULT_SMOOTHING);
+    let clipboard = cli.clipboard.or(file.clipboard).unwrap_or(!windows);
+    if windows && clipboard {
+        return Err(
+            "clipboard is not available on Windows, where the Synergy client shares the \
+             clipboard itself: set it to false"
+                .into(),
+        );
+    }
     let min = cli.min_polling_rate.or(file.min_polling_rate);
     let max = cli.max_polling_rate.or(file.max_polling_rate);
 
@@ -442,6 +458,7 @@ fn resolve_on(cli: RawConfig, file: RawConfig, windows: bool) -> Result<Settings
             min_polling_rate: DEFAULT_MIN_POLLING_RATE,
             max_polling_rate: DEFAULT_MAX_POLLING_RATE,
             smoothing,
+            clipboard,
         });
     }
 
@@ -465,6 +482,7 @@ fn resolve_on(cli: RawConfig, file: RawConfig, windows: bool) -> Result<Settings
         min_polling_rate: min,
         max_polling_rate: max,
         smoothing,
+        clipboard,
     })
 }
 
@@ -540,6 +558,13 @@ mode: {mode}
 # is the cursor held back, by up to two ticks (2 ms at 1000 Hz); while they
 # come evenly there is no delay.
 smoothing: {smoothing}
+
+# clipboard: true or false (Linux only; on Windows the Synergy client shares
+# the clipboard itself, so it must be false there). Shares text, HTML and
+# images with the server through the desktop portal, both ways; the server's
+# clipboard size limit applies. The desktop asks once for permission when the
+# relay starts. Files are not shared. Off, clipboard messages pass unchanged.
+clipboard: {clipboard}
 ",
         upstream = yaml_text(&s.upstream),
         listen = yaml_text(&s.listen.to_string()),
@@ -560,6 +585,7 @@ smoothing: {smoothing}
         min = s.min_polling_rate,
         max = s.max_polling_rate,
         smoothing = s.smoothing,
+        clipboard = s.clipboard,
     )
 }
 
@@ -625,7 +651,8 @@ mod tests {
              polling_rate: 500\n\
              min_polling_rate: 250\n\
              max_polling_rate: 2000\n\
-             smoothing: false\n",
+             smoothing: false\n\
+             clipboard: false\n",
         )
         .unwrap();
         assert_eq!(
@@ -638,6 +665,7 @@ mod tests {
                 min_polling_rate: Some(250),
                 max_polling_rate: Some(2000),
                 smoothing: Some(false),
+                clipboard: Some(false),
             }
         );
     }
@@ -655,6 +683,7 @@ mod tests {
                 min_polling_rate: 250,
                 max_polling_rate: 8000,
                 smoothing: true,
+                clipboard: true,
             }
         );
     }
@@ -746,6 +775,37 @@ mod tests {
         };
         let file = parse(&format!("{UP}smoothing: false\n")).unwrap();
         assert!(resolve_on(cli, file, false).unwrap().smoothing);
+    }
+
+    #[test]
+    fn clipboard_is_true_or_false_and_off_on_windows() {
+        assert!(with("").unwrap().clipboard);
+        assert!(!with("clipboard: false\n").unwrap().clipboard);
+        assert!(with("clipboard:\n").unwrap().clipboard);
+        for bad in ["yes", "1", "\"true\"", "on"] {
+            let e = with(&format!("clipboard: {bad}\n")).unwrap_err();
+            assert!(
+                e.contains("clipboard must be true or false"),
+                "{bad} -> {e}"
+            );
+        }
+        let cli = RawConfig {
+            clipboard: Some(false),
+            ..Default::default()
+        };
+        let file = parse(&format!("{UP}clipboard: true\n")).unwrap();
+        assert!(!resolve_on(cli, file, false).unwrap().clipboard);
+
+        let win = |text: &str| resolve_on(RawConfig::default(), parse(text).unwrap(), true);
+        assert!(!win(UP).unwrap().clipboard);
+        assert!(!win(&format!("{UP}clipboard: false\n")).unwrap().clipboard);
+        let e = win(&format!("{UP}clipboard: true\n")).unwrap_err();
+        assert!(e.contains("clipboard is not available on Windows"), "{e}");
+        let cli = RawConfig {
+            clipboard: Some(true),
+            ..Default::default()
+        };
+        assert!(resolve_on(cli, parse(UP).unwrap(), true).is_err());
     }
 
     #[test]
@@ -982,9 +1042,12 @@ mod tests {
             "{text}"
         );
         assert!(text.contains("\nmode: fixed\n"), "{text}");
-        assert!(text.ends_with("\nsmoothing: true\n"), "{text}");
+        assert!(text.contains("\nsmoothing: true\n"), "{text}");
+        assert!(text.ends_with("\nclipboard: true\n"), "{text}");
         s.smoothing = false;
-        assert!(render(&s).ends_with("\nsmoothing: false\n"));
+        s.clipboard = false;
+        assert!(render(&s).contains("\nsmoothing: false\n"));
+        assert!(render(&s).ends_with("\nclipboard: false\n"));
         assert_eq!(
             resolve_on(RawConfig::default(), parse(&render(&s)).unwrap(), false).unwrap(),
             s

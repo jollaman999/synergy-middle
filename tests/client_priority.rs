@@ -190,6 +190,7 @@ fn the_client_threads_get_rtkits_nice() {
     let mut relay = Proc(
         Command::new(env!("CARGO_BIN_EXE_synergy-middle"))
             .arg("--no-tray")
+            .args(["--clipboard", "false"])
             .arg("--config")
             .arg(&config)
             .env("XDG_CONFIG_HOME", &dir)

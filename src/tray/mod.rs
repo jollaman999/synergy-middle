@@ -1,5 +1,5 @@
 //! The tray icon: shows how the relay is doing and offers the settings
-//! window, the trace and Quit.
+//! window, the trace, reconnecting the clipboard and Quit.
 //!
 //! Linux tries a StatusNotifierItem first (KDE, GNOME with the AppIndicator
 //! extension, XFCE and others with an SNI host), then the older XEmbed
@@ -10,6 +10,7 @@
 use std::sync::mpsc::Sender;
 use std::time::{Duration, Instant};
 
+use crate::clipboard::ClipState;
 use crate::config::Mode;
 
 pub mod icon;
@@ -23,6 +24,7 @@ pub mod xembed;
 pub const APP_NAME: &str = "synergy-middle";
 pub const SETTINGS_LABEL: &str = "Settings...";
 pub const TRACE_LABEL: &str = "Record trace";
+pub const RECONNECT_CLIPBOARD_LABEL: &str = "Reconnect clipboard";
 pub const QUIT_LABEL: &str = "Quit";
 
 /// Where the relay stands, as far as the tray shows it.
@@ -69,6 +71,8 @@ pub struct TrayStatus {
     pub last_error: Option<String>,
     /// The trace file while one is being recorded.
     pub trace: Option<String>,
+    /// The desktop clipboard; `None` where the relay has none (Windows).
+    pub clipboard: Option<ClipState>,
 }
 
 impl TrayStatus {
@@ -97,6 +101,9 @@ impl TrayStatus {
         if let Some(signal) = &self.adaptive_signal {
             lines.push(format!("Signal: {signal}"));
         }
+        if let Some(clip) = &self.clipboard {
+            lines.push(clip.line());
+        }
         if let Some(trace) = &self.trace {
             lines.push(format!("Trace: {trace}"));
         }
@@ -113,6 +120,8 @@ pub enum TrayAction {
     OpenSettings,
     /// Start recording a trace, or stop the one being recorded.
     ToggleTrace,
+    /// Open the desktop clipboard again after it stopped.
+    ReconnectClipboard,
     Quit,
 }
 
@@ -329,6 +338,7 @@ mod tests {
             adaptive_signal: None,
             last_error: None,
             trace: None,
+            clipboard: None,
         }
     }
 
@@ -364,6 +374,24 @@ mod tests {
                 "Signal: wayland backlog",
                 "Trace: /tmp/trace.tsv",
                 "Error: polling_rate: 300 is not allowed"
+            ]
+        );
+    }
+
+    #[test]
+    fn the_clipboard_line_follows_the_signal() {
+        let s = TrayStatus {
+            adaptive_signal: Some("wayland backlog".into()),
+            clipboard: Some(ClipState::WaitingForPermission),
+            last_error: Some("x".into()),
+            ..status()
+        };
+        assert_eq!(
+            s.details(),
+            [
+                "Signal: wayland backlog",
+                "Clipboard: waiting for permission",
+                "Error: x"
             ]
         );
     }

@@ -66,7 +66,7 @@ Turning it off made the pointer speed the same at every polling rate.
   Entering or leaving the screen also forgets the moves so far: the client
   puts the cursor where the server says, so the first move after it goes out
   as itself and at once, not on the line from where the cursor left.
-- Client to server: copied unchanged.
+- Client to server: copied unchanged, apart from the clipboard (below).
 - A burst that arrives after a network stall collapses to its newest move, so
   the cursor jumps to where it should be instead of replaying the backlog.
 - Adaptive mode (default on Linux): every 25 ms the relay reads the unread
@@ -195,6 +195,7 @@ polling_rate: 1000             # most cursor moves per second sent to the client
 min_polling_rate: 250          # range for adaptive mode (adaptive only)
 max_polling_rate: 8000
 smoothing: true                # true | false, spread moves evenly when they come bunched
+clipboard: true                # true | false, share the clipboard (Linux only)
 ```
 
 Rates are in Hz and must be one of 125, 250, 500, 1000, 2000, 4000, 8000.
@@ -210,6 +211,10 @@ pace. Only while moves come bunched does it hold the cursor back, by up to
 two ticks (2 ms at 1000 Hz); while they come evenly there is no delay.
 `smoothing: false` sends only the newest move on each tick. Only `true` and
 `false` are accepted.
+
+`clipboard: true` (the default on Linux) shares the clipboard; see Clipboard
+below. On Windows the Synergy client shares the clipboard itself, so there
+the key may only be `false` and is `false` by default.
 
 Every key except `upstream` is optional. Changes are applied as soon as the
 file is saved. An unknown key or a value outside the allowed lists stops the
@@ -228,9 +233,43 @@ Command line options override the file:
 --min-polling-rate HZ      lowest rate adaptive mode may pick (default 250)
 --max-polling-rate HZ      highest rate adaptive mode may pick (default 8000)
 --smoothing true|false     spread bunched up moves evenly, up to two ticks later (default true)
+--clipboard true|false     share the clipboard through the desktop portal (default true; Windows: false only)
 --trace FILE               record a timing trace to FILE (see Trace below)
 --version                  print the version
 ```
+
+## Clipboard
+
+On GNOME Wayland a program without a window cannot reach the clipboard, and
+the Synergy client there cannot either, so copy and paste between the server
+and this computer does not work on its own. With `clipboard: true` (the
+default on Linux) the relay does it through the desktop portal (the
+RemoteDesktop session's Clipboard, the way remote desktop tools do):
+
+- Text, HTML and images, both ways. Images travel as BMP between Synergy
+  computers and are offered as PNG on this desktop.
+- Only the clipboard pasted with Ctrl+V; the portal does not offer the primary
+  selection pasted with the middle button.
+- The server's clipboard size limit applies (Synergy's default is 3 MB);
+  anything larger is not sent and the log says so.
+- The first time the relay starts, GNOME asks for permission to share the
+  clipboard (a remote desktop dialog; allow it once). The permission is kept
+  in `~/.local/state/synergy-middle/portal-token`, so later starts ask
+  nothing. Stopping the session from GNOME's top bar is respected: it stays
+  off until "Reconnect clipboard" is chosen in the tray menu.
+- Files are not shared: the Synergy server does not send files through the
+  clipboard, which needs Synergy's own file transfer on both sides.
+
+While the desktop clipboard is ready, the relay takes the clipboard over both
+ways: the server's clipboard goes to the desktop instead of the Synergy client,
+and the client's own clipboard messages, which could only carry an empty or
+old clipboard on such a desktop, are dropped. A copy made here is announced to
+the server at once and sent when the cursor leaves this screen, as a Synergy
+client does. What the server sent is not sent back when another program (a
+remote desktop tool, for instance) copies it on this desktop. The tray menu
+and tooltip show the state: `Clipboard: ready`, `waiting for permission`,
+`off`, or `stopped: ...` with the reason. With `clipboard: false`, or while
+the desktop clipboard is not ready, every byte passes unchanged as before.
 
 ## Logs
 

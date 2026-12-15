@@ -1,15 +1,18 @@
 //! One client connection: relays it to the upstream server.
 //!
 //! Server to client goes through the coalescer, which smooths the moves
-//! while `smoothing` is set. Client to server is copied unchanged.
+//! while `smoothing` is set. Client to server is copied unchanged, except
+//! that with a clipboard hub the clipboard frames are sorted out as
+//! `clipboard` describes.
 
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpStream};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use crate::clipboard::{ClipLink, Down, DownRoute, Hub, UpFilter};
 use crate::coalesce::Coalescer;
 use crate::frame::{FrameBuf, is_abs_move, trim};
 use crate::rt::Breather;
@@ -39,24 +42,65 @@ pub fn serve(
     moves_in: Arc<AtomicU64>,
     smoothing: Arc<AtomicBool>,
 ) -> io::Result<Stats> {
+    serve_with(client, server, interval_us, rate_hz, moves_in, smoothing, None)
+}
+
+/// Like `serve`, sharing the clipboard through `clip` when given.
+pub fn serve_with(
+    client: TcpStream,
+    server: TcpStream,
+    interval_us: Arc<AtomicU64>,
+    rate_hz: Arc<AtomicU32>,
+    moves_in: Arc<AtomicU64>,
+    smoothing: Arc<AtomicBool>,
+    clip: Option<&Hub>,
+) -> io::Result<Stats> {
     client.set_nodelay(true)?;
     server.set_nodelay(true)?;
 
     let up_client = client.try_clone()?;
     let up_server = server.try_clone()?;
-    let upward = thread::spawn(move || {
-        crate::rt::raise_this_thread();
-        let (mut from, mut to) = (up_client, up_server);
-        let _ = copy(&mut from, &mut to);
-        let _ = to.shutdown(Shutdown::Both);
-        let _ = from.shutdown(Shutdown::Both);
-    });
+    let (upward, link) = match clip {
+        None => (
+            thread::spawn(move || {
+                crate::rt::raise_this_thread();
+                let (mut from, mut to) = (up_client, up_server);
+                let _ = copy(&mut from, &mut to);
+                let _ = to.shutdown(Shutdown::Both);
+                let _ = from.shutdown(Shutdown::Both);
+            }),
+            None,
+        ),
+        Some(hub) => {
+            let to_close = server.try_clone()?;
+            let to = Arc::new(Mutex::new(up_server));
+            let link = Arc::new(hub.link(Arc::clone(&to) as crate::clipboard::Uplink));
+            let up_link = Arc::clone(&link);
+            (
+                thread::spawn(move || {
+                    crate::rt::raise_this_thread();
+                    upward_frames(&up_client, &to, &up_link);
+                    let _ = to_close.shutdown(Shutdown::Both);
+                    let _ = up_client.shutdown(Shutdown::Both);
+                }),
+                Some(link),
+            )
+        }
+    };
 
     wait::precise_timers();
     let conn = TRACE.next_conn();
     TRACE.record(Instant::now(), Event::Open { conn });
     let rate = (&*interval_us, &*rate_hz);
-    let result = downward(conn, &server, &client, rate, &moves_in, &smoothing);
+    let result = downward(
+        conn,
+        &server,
+        &client,
+        rate,
+        &moves_in,
+        &smoothing,
+        link.as_deref(),
+    );
     TRACE.record(Instant::now(), Event::Close { conn });
     let _ = server.shutdown(Shutdown::Both);
     let _ = client.shutdown(Shutdown::Both);
@@ -81,6 +125,37 @@ fn copy(from: &mut TcpStream, to: &mut TcpStream) -> io::Result<()> {
     }
 }
 
+/// Client to server, frame by frame, with the hub's frames written in
+/// between. Reads block; a frame that goes on keeps the server end locked
+/// until its last byte is written.
+fn upward_frames(mut from: &TcpStream, to: &Mutex<TcpStream>, link: &ClipLink) {
+    let mut filter = UpFilter::new();
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut out = Vec::new();
+    let mut held = None;
+    let mut breather = Breather::new();
+    loop {
+        breather.breathe();
+        let n = match from.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        };
+        let mid_frame = filter.feed(&buf[..n], link.active(), &mut out);
+        if !out.is_empty() {
+            let server = held.get_or_insert_with(|| to.lock().unwrap_or_else(|e| e.into_inner()));
+            if server.write_all(&out).is_err() {
+                break;
+            }
+            trim(&mut out);
+        }
+        if !mid_frame {
+            held = None;
+        }
+    }
+}
+
 fn downward(
     conn: u64,
     server: &TcpStream,
@@ -88,7 +163,9 @@ fn downward(
     (interval_us, rate_hz): (&AtomicU64, &AtomicU32),
     moves_in: &AtomicU64,
     smoothing: &AtomicBool,
+    clip: Option<&ClipLink>,
 ) -> io::Result<Stats> {
+    let mut clip_route = DownRoute::new();
     let mut frames = FrameBuf::new();
     let mut moves = Coalescer::new();
     let mut queue = ClientQueue::new(client);
@@ -119,6 +196,16 @@ fn downward(
                         moves_in.fetch_add(1, Ordering::Relaxed);
                         moves.on_move(frame, now);
                     } else {
+                        if let Some(link) = clip {
+                            match clip_route.route(&frame, link.active()) {
+                                Down::Take => {
+                                    link.send_down(frame);
+                                    continue;
+                                }
+                                Down::Copy => link.send_down(frame.clone()),
+                                Down::Pass => {}
+                            }
+                        }
                         n_other += 1;
                         let tick = moves.tick_at();
                         if let Some(m) = moves.on_other(&frame, now) {

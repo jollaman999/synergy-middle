@@ -1,6 +1,7 @@
 pub mod adapt;
 pub mod app;
 pub mod client_priority;
+pub mod clipboard;
 pub mod coalesce;
 pub mod config;
 pub mod detect;

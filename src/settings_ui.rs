@@ -42,6 +42,9 @@ pub const SMOOTHING_LABEL: &str = "Smooth out network jitter";
 pub const SMOOTHING_HELP: &str = "Spreads moves the network delivers bunched up evenly over the \
      ticks instead of sending only the newest. Only while moves come bunched is the cursor held \
      back, by up to two ticks (2 ms at 1000 Hz); while they come evenly there is no delay.";
+pub const CLIPBOARD_LABEL: &str = "Share the clipboard";
+pub const CLIPBOARD_HELP: &str = "Text, HTML and images, both ways, through the desktop portal; \
+     the server's size limit applies. The desktop asks once for permission. Files are not shared.";
 pub const SAVED: &str = "Saved - applied by the running relay within a second";
 pub const UPSTREAM_REQUIRED: &str = "upstream is required: the Synergy server as HOST:PORT";
 pub const QUIT_RELAY_LABEL: &str = "Quit synergy-middle";
@@ -77,6 +80,7 @@ pub struct Form {
     pub min_polling_rate: u32,
     pub max_polling_rate: u32,
     pub smoothing: bool,
+    pub clipboard: bool,
 }
 
 impl Default for Form {
@@ -89,6 +93,7 @@ impl Default for Form {
             min_polling_rate: config::DEFAULT_MIN_POLLING_RATE,
             max_polling_rate: config::DEFAULT_MAX_POLLING_RATE,
             smoothing: config::DEFAULT_SMOOTHING,
+            clipboard: config::DEFAULT_CLIPBOARD,
         }
     }
 }
@@ -103,6 +108,7 @@ impl Form {
             min_polling_rate: s.min_polling_rate,
             max_polling_rate: s.max_polling_rate,
             smoothing: s.smoothing,
+            clipboard: s.clipboard,
         }
     }
 
@@ -123,6 +129,7 @@ impl Form {
             min_polling_rate: raw.min_polling_rate.unwrap_or(d.min_polling_rate),
             max_polling_rate: raw.max_polling_rate.unwrap_or(d.max_polling_rate),
             smoothing: raw.smoothing.unwrap_or(d.smoothing),
+            clipboard: raw.clipboard.unwrap_or(d.clipboard),
         }
     }
 
@@ -138,6 +145,7 @@ impl Form {
             min_polling_rate: adaptive.then_some(self.min_polling_rate),
             max_polling_rate: adaptive.then_some(self.max_polling_rate),
             smoothing: Some(self.smoothing),
+            clipboard: Some(self.clipboard),
         }
     }
 
@@ -356,6 +364,11 @@ impl SettingsApp {
 
         ui.checkbox(&mut form.smoothing, SMOOTHING_LABEL);
         ui.weak(SMOOTHING_HELP);
+        if cfg!(target_os = "linux") {
+            ui.add_space(6.0);
+            ui.checkbox(&mut form.clipboard, CLIPBOARD_LABEL);
+            ui.weak(CLIPBOARD_HELP);
+        }
 
         status_ui(ui, &self.status);
     }
@@ -494,6 +507,7 @@ mod tests {
             min_polling_rate: min,
             max_polling_rate: max,
             smoothing: true,
+            clipboard: config::DEFAULT_CLIPBOARD,
         }
     }
 
@@ -542,6 +556,9 @@ mod tests {
         f.smoothing = false;
         assert_eq!(f.to_raw().smoothing, Some(false));
         assert!(!f.to_settings().unwrap().smoothing);
+        f.clipboard = false;
+        assert_eq!(f.to_raw().clipboard, Some(false));
+        assert!(!f.to_settings().unwrap().clipboard);
     }
 
     #[test]

@@ -109,6 +109,7 @@ fn start(dir: &Path, upstream: SocketAddr, port: u16, args: &[&str]) -> Relay {
         .arg("--no-tray")
         .arg("--config")
         .arg(&config)
+        .args(["--clipboard", "false"])
         .args(args)
         .env("XDG_CONFIG_HOME", dir)
         .env("APPDATA", dir)
@@ -253,7 +254,8 @@ fn a_trace_file_that_cannot_be_made_stops_the_start() {
     std::fs::write(d.join("plain"), "").unwrap();
     let bad = d.join("plain").join("t.tsv");
     let out = Command::new(env!("CARGO_BIN_EXE_synergy-middle"))
-        .args(["--no-tray", "--upstream", "127.0.0.1:9", "--listen"])
+        .args(["--no-tray", "--clipboard", "false"])
+        .args(["--upstream", "127.0.0.1:9", "--listen"])
         .arg(format!("127.0.0.1:{}", free_port()))
         .arg("--trace")
         .arg(&bad)
