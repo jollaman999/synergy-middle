@@ -1,6 +1,6 @@
 //! The freedesktop System Tray (XEmbed) for X11 panels without a
 //! StatusNotifierItem host. There is no menu here: a left or right click
-//! asks for the settings window.
+//! asks for the settings window, a middle click starts or stops the trace.
 
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
@@ -24,6 +24,7 @@ const XEMBED_VERSION: u32 = 0;
 const XEMBED_MAPPED: u32 = 1;
 const INITIAL_SIZE: u16 = 32;
 const BUTTON_LEFT: u8 = 1;
+const BUTTON_MIDDLE: u8 = 2;
 const BUTTON_RIGHT: u8 = 3;
 
 struct Atoms {
@@ -338,6 +339,9 @@ impl Loop {
                     && (e.detail == BUTTON_LEFT || e.detail == BUTTON_RIGHT) =>
             {
                 let _ = self.actions.send(TrayAction::OpenSettings);
+            }
+            Event::ButtonPress(e) if e.event == self.window && e.detail == BUTTON_MIDDLE => {
+                let _ = self.actions.send(TrayAction::ToggleTrace);
             }
             Event::ClientMessage(e) if e.window == self.window && e.type_ == self.atoms.wake => {
                 self.redraw()

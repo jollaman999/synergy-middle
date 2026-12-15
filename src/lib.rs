@@ -7,5 +7,6 @@ pub mod diag;
 pub mod frame;
 pub mod relay;
 pub mod settings_ui;
+pub mod trace;
 pub mod tray;
 pub mod wait;

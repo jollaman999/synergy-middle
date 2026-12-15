@@ -4,9 +4,11 @@
 use std::sync::mpsc::Sender;
 
 use ksni::blocking::TrayMethods;
-use ksni::menu::{MenuItem, StandardItem};
+use ksni::menu::{CheckmarkItem, MenuItem, StandardItem};
 
-use super::{APP_NAME, QUIT_LABEL, SETTINGS_LABEL, State, TrayAction, TrayStatus, icon};
+use super::{
+    APP_NAME, QUIT_LABEL, SETTINGS_LABEL, State, TRACE_LABEL, TrayAction, TrayStatus, icon,
+};
 
 const ICON_SIZES: [u32; 3] = [22, 32, 48];
 
@@ -89,6 +91,16 @@ impl ksni::Tray for Item {
             }
             .into(),
         ];
+        if let Some(trace) = &self.status.trace {
+            items.push(
+                StandardItem {
+                    label: escape_label(&format!("Trace: {trace}")),
+                    enabled: false,
+                    ..Default::default()
+                }
+                .into(),
+            );
+        }
         if let Some(error) = &self.status.last_error {
             items.push(
                 StandardItem {
@@ -105,6 +117,17 @@ impl ksni::Tray for Item {
                 label: SETTINGS_LABEL.into(),
                 activate: Box::new(|this: &mut Self| {
                     let _ = this.actions.send(TrayAction::OpenSettings);
+                }),
+                ..Default::default()
+            }
+            .into(),
+        );
+        items.push(
+            CheckmarkItem {
+                label: TRACE_LABEL.into(),
+                checked: self.status.trace.is_some(),
+                activate: Box::new(|this: &mut Self| {
+                    let _ = this.actions.send(TrayAction::ToggleTrace);
                 }),
                 ..Default::default()
             }

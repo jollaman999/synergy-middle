@@ -24,6 +24,8 @@ Rates are in Hz: 125, 250, 500, 1000, 2000, 4000 or 8000.
                              the starting rate in adaptive mode (default 1000)
   --min-polling-rate HZ      lowest rate adaptive mode may pick (default 250)
   --max-polling-rate HZ      highest rate adaptive mode may pick (default 2000)
+  --trace FILE               record cursor timing to FILE (no positions or
+                             key data); the tray can also start and stop it
   --no-tray                  run without a tray icon
   --settings                 open the settings window
   --version                  print the version
@@ -35,6 +37,7 @@ struct Args {
     config: Option<PathBuf>,
     settings: bool,
     no_tray: bool,
+    trace: Option<PathBuf>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -69,6 +72,7 @@ fn parse_args(argv: impl IntoIterator<Item = String>) -> Result<Args, Exit> {
             "--polling-rate" => out.cli.polling_rate = Some(rate(&flag, value()?)?),
             "--min-polling-rate" => out.cli.min_polling_rate = Some(rate(&flag, value()?)?),
             "--max-polling-rate" => out.cli.max_polling_rate = Some(rate(&flag, value()?)?),
+            "--trace" => out.trace = Some(PathBuf::from(value()?)),
             "--no-tray" => out.no_tray = true,
             "--settings" => out.settings = true,
             "-V" | "--version" => return Err(Exit::Version),
@@ -110,6 +114,7 @@ fn main() -> ExitCode {
         cli: args.cli,
         config: args.config,
         tray: !args.no_tray,
+        trace: args.trace,
     })
 }
 
@@ -139,6 +144,8 @@ mod tests {
             "--max-polling-rate",
             "2000",
             "--no-tray",
+            "--trace",
+            "t.tsv",
         ])
         .unwrap();
         assert_eq!(
@@ -155,6 +162,7 @@ mod tests {
                 config: Some(PathBuf::from("c.yaml")),
                 settings: false,
                 no_tray: true,
+                trace: Some(PathBuf::from("t.tsv")),
             }
         );
         assert!(parse(&["--settings"]).unwrap().settings);
@@ -167,6 +175,7 @@ mod tests {
             &["--polling-rate", "250", "--polling-rate", "500"][..],
             &["--no-tray", "--no-tray"],
             &["--upstream", "a:1", "--upstream", "a:1"],
+            &["--trace", "a", "--trace", "b"],
         ] {
             match parse(args) {
                 Err(Exit::Usage(e)) => assert!(e.contains("more than once"), "{e}"),
@@ -190,6 +199,7 @@ mod tests {
             Err(Exit::Usage(_))
         ));
         assert!(matches!(parse(&["--polling-rate"]), Err(Exit::Usage(_))));
+        assert!(matches!(parse(&["--trace"]), Err(Exit::Usage(_))));
         assert_eq!(parse(&["--help"]), Err(Exit::Help));
         assert_eq!(parse(&["-V"]), Err(Exit::Version));
     }

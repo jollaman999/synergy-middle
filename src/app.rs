@@ -19,6 +19,7 @@ use crate::adapt::{self, Controller, Rates};
 use crate::config::{self, Mode, RawConfig, Settings};
 use crate::relay;
 use crate::settings_ui;
+use crate::trace::{self, TRACE};
 use crate::tray::{self, State, TrayAction, TrayStatus};
 
 /// How often the config file is checked for changes.
@@ -38,6 +39,8 @@ pub struct Options {
     /// `--config`: the file must exist.
     pub config: Option<PathBuf>,
     pub tray: bool,
+    /// `--trace`: record a trace to this file from the start.
+    pub trace: Option<PathBuf>,
 }
 
 /// Keeps the log short while the upstream server cannot be reached: the
@@ -784,6 +787,35 @@ impl Relay {
                 Mode::Fixed => None,
             },
             last_error: self.error.clone(),
+            trace: TRACE.path().map(|p| p.display().to_string()),
+        }
+    }
+}
+
+/// Starts a trace in a new file under `trace::default_dir`, or stops the
+/// one being recorded.
+fn toggle_trace() {
+    if let Some(ended) = TRACE.stop() {
+        eprintln!("{ended}");
+        return;
+    }
+    let Some(path) = trace::default_file() else {
+        eprintln!("trace: no directory for it (HOME is not set)");
+        return;
+    };
+    start_trace(&path);
+}
+
+fn start_trace(path: &Path) -> bool {
+    match TRACE.start(path) {
+        Ok(()) => {
+            let shown = TRACE.path().unwrap_or_else(|| path.to_path_buf());
+            eprintln!("trace: recording to {}", shown.display());
+            true
+        }
+        Err(e) => {
+            eprintln!("trace: {e}");
+            false
         }
     }
 }
@@ -929,6 +961,11 @@ pub fn run(opts: Options) -> ExitCode {
             WATCH_EVERY.as_millis()
         );
     }
+    if let Some(p) = &opts.trace
+        && !start_trace(p)
+    {
+        return ExitCode::FAILURE;
+    }
 
     let interval_us = Arc::new(AtomicU64::new(config::interval_us(cfg.polling_rate)));
     let moves_in = Arc::new(AtomicU64::new(0));
@@ -976,6 +1013,7 @@ pub fn run(opts: Options) -> ExitCode {
     loop {
         match rx.recv_timeout(next_poll.saturating_duration_since(Instant::now())) {
             Ok(Event::Tray(TrayAction::OpenSettings)) => window.open(),
+            Ok(Event::Tray(TrayAction::ToggleTrace)) => toggle_trace(),
             Ok(Event::Tray(TrayAction::Quit)) => {
                 eprintln!("quit from the tray");
                 break;
@@ -993,6 +1031,9 @@ pub fn run(opts: Options) -> ExitCode {
             #[cfg(windows)]
             if let Some(l) = log.as_mut() {
                 l.rotate();
+            }
+            if let Some(ended) = TRACE.ended() {
+                eprintln!("{ended}");
             }
             if window.quit_requested() {
                 eprintln!("quit from the settings window");
@@ -1012,6 +1053,9 @@ pub fn run(opts: Options) -> ExitCode {
     }
     drop(window);
     drop(tray);
+    if let Some(ended) = TRACE.stop() {
+        eprintln!("{ended}");
+    }
     ExitCode::SUCCESS
 }
 

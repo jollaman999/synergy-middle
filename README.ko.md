@@ -157,6 +157,7 @@ max_polling_rate: 2000
                            자동 조절에서는 시작값 (기본 1000)
 --min-polling-rate HZ      자동 조절 최저 레이트 (기본 250)
 --max-polling-rate HZ      자동 조절 최고 레이트 (기본 2000)
+--trace FILE               시각 기록을 FILE 에 남김 (아래 측정 기록 참고)
 --version                  버전 출력
 ```
 
@@ -170,3 +171,29 @@ Windows 에서는 `%LOCALAPPDATA%\synergy-middle\synergy-middle.log` 에 남고,
 넘으면 `synergy-middle.log.1` 로 옮겨집니다. 명령 프롬프트에서 띄우면 `--help`,
 `--version`, 설정 에러가 그 창에 나옵니다(창 프로그램이라 프롬프트가 먼저 돌아올 수
 있습니다).
+
+## 측정 기록
+
+커서가 고르지 않게 느껴질 때 측정 기록으로 원인을 가를 수 있습니다. 서버에서
+이동이 몰려 도착하는지, 데스크톱이 밀리는지, 중계의 박자가 어긋나는지를 봅니다.
+트레이 메뉴의 "Record trace" 를 누르면 시작하고 다시 누르면 멈춥니다(XEmbed
+트레이에서는 아이콘을 가운데 버튼으로 누릅니다). `--trace FILE` 로
+시작해도 됩니다. 트레이에서 켜면 파일은
+`$XDG_STATE_HOME/synergy-middle/trace-<UTC 시각>.tsv` (`XDG_STATE_HOME` 이 없으면
+`~/.local/state/...`, Windows 는 `%LOCALAPPDATA%\synergy-middle\`) 이고, 경로는 로그와 트레이 툴팁, 메뉴에 나옵니다. 파일이
+50 MB 가 되면 스스로 멈춥니다. 초당 이동 3500개면 10분쯤입니다.
+
+기록에는 시각만 들어갑니다. 서버에서 한 번 읽을 때마다의 도착 시각과 그 안의
+이동 수, 박자보다 얼마나 늦게 보냈는지, 클라이언트가 덜 읽어 붙잡아 둔 이동,
+adaptive 표본과 레이트 변경입니다. 마우스 버튼, 휠 같은 다른 메시지는 4글자 코드만
+남깁니다. 키보드 메시지는 시각만으로도 타이핑 리듬이 드러나서 아예 남기지 않고,
+클립보드 내용과 커서 좌표도 쓰지 않습니다.
+
+`scripts/trace-summary.py` (릴리즈 압축 파일과 소스 트리에 있음, Python 3 표준
+라이브러리만 사용)는
+읽기 사이 간격, 한 번에 읽힌 이동 수, 보낸 시각의 늦음, 데스크톱 밀림 비율을
+출력합니다.
+
+```sh
+python3 scripts/trace-summary.py ~/.local/state/synergy-middle/trace-*.tsv
+```

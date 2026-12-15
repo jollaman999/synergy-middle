@@ -10,7 +10,7 @@ use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex, Once};
 use std::thread::JoinHandle;
 
-use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
+use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 use windows_sys::Win32::System::Threading::GetCurrentThreadId;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -18,7 +18,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     TranslateMessage, WM_APP, WM_USER,
 };
 
-use super::{APP_NAME, QUIT_LABEL, SETTINGS_LABEL, TrayAction, TrayStatus, icon};
+use super::{APP_NAME, QUIT_LABEL, SETTINGS_LABEL, TRACE_LABEL, TrayAction, TrayStatus, icon};
 
 const WM_TRAY_UPDATE: u32 = WM_APP + 1;
 const WM_TRAY_QUIT: u32 = WM_APP + 2;
@@ -27,6 +27,7 @@ const ICON_SIZE: u32 = 32;
 const TOOLTIP_MAX: usize = 127;
 const SETTINGS_ID: &str = "synergy-middle-settings";
 const QUIT_ID: &str = "synergy-middle-quit";
+const TRACE_ID: &str = "synergy-middle-trace";
 
 /// Where left clicks on the icon go while a tray thread runs.
 static CLICKS: Mutex<Option<Sender<TrayAction>>> = Mutex::new(None);
@@ -96,6 +97,14 @@ fn build_menu(status: &TrayStatus) -> Result<Menu, String> {
     menu.append(&PredefinedMenuItem::separator()).map_err(e)?;
     menu.append(&MenuItem::with_id(SETTINGS_ID, SETTINGS_LABEL, true, None))
         .map_err(e)?;
+    menu.append(&CheckMenuItem::with_id(
+        TRACE_ID,
+        TRACE_LABEL,
+        true,
+        status.trace.is_some(),
+        None,
+    ))
+    .map_err(e)?;
     menu.append(&MenuItem::with_id(QUIT_ID, QUIT_LABEL, true, None))
         .map_err(e)?;
     Ok(menu)
@@ -152,6 +161,8 @@ fn run(
     MenuEvent::set_event_handler(Some(Arc::new(move |event: MenuEvent| {
         let action = if event.id == SETTINGS_ID {
             TrayAction::OpenSettings
+        } else if event.id == TRACE_ID {
+            TrayAction::ToggleTrace
         } else if event.id == QUIT_ID {
             TrayAction::Quit
         } else {
@@ -238,6 +249,7 @@ mod tests {
             mode: Mode::Fixed,
             adaptive_signal: None,
             last_error: None,
+            trace: None,
         }
     }
 
@@ -273,6 +285,7 @@ mod tests {
             mode: Mode::Fixed,
             adaptive_signal: None,
             last_error: Some("x".repeat(500)),
+            trace: None,
         };
         let text = tooltip(&status);
         assert_eq!(text.encode_utf16().count(), TOOLTIP_MAX);

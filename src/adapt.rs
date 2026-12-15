@@ -27,6 +27,7 @@ use std::time::{Duration, Instant};
 use crate::config::{RATES_HZ, interval_us};
 use crate::detect::{self, Signal};
 use crate::diag::SockDiag;
+use crate::trace::{Event, TRACE};
 
 /// How often the backlog is sampled.
 pub const TICK: Duration = Duration::from_millis(100);
@@ -60,6 +61,38 @@ pub struct Change {
     pub active: u32,
 }
 
+/// What a window of samples was taken for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Verdict {
+    /// Fewer than `MIN_ACTIVE_TICKS` moving samples: no verdict.
+    Idle,
+    /// At least `DOWN_RATIO` of the moving samples saw a backlog.
+    Busy,
+    /// No moving sample saw a backlog.
+    Clean,
+    /// Some backlog, below `DOWN_RATIO`.
+    Mixed,
+}
+
+impl Verdict {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Verdict::Idle => "idle",
+            Verdict::Busy => "busy",
+            Verdict::Clean => "clean",
+            Verdict::Mixed => "mixed",
+        }
+    }
+}
+
+/// A finished window: its verdict and counts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WindowEnd {
+    pub verdict: Verdict,
+    pub busy: u32,
+    pub active: u32,
+}
+
 pub struct Controller {
     /// Rates in Hz, lowest first.
     levels: Vec<u32>,
@@ -71,6 +104,7 @@ pub struct Controller {
     clean_windows: u32,
     /// Ticks left before the rate may change again.
     hold: u32,
+    ended: Option<WindowEnd>,
 }
 
 impl Controller {
@@ -97,6 +131,7 @@ impl Controller {
             busy_windows: 0,
             clean_windows: 0,
             hold: 0,
+            ended: None,
         }
     }
 
@@ -125,19 +160,33 @@ impl Controller {
         }
         let (active, busy) = (self.active, self.busy);
         (self.ticks, self.active, self.busy) = (0, 0, 0);
-        if active < MIN_ACTIVE_TICKS {
+        let verdict = if active < MIN_ACTIVE_TICKS {
+            Verdict::Idle
+        } else if busy as f64 >= active as f64 * DOWN_RATIO {
+            Verdict::Busy
+        } else if busy == 0 {
+            Verdict::Clean
+        } else {
+            Verdict::Mixed
+        };
+        self.ended = Some(WindowEnd {
+            verdict,
+            busy,
+            active,
+        });
+        if verdict == Verdict::Idle {
             return None;
         }
 
         let from_hz = self.current_hz();
         let free = self.hold == 0;
-        if busy as f64 >= active as f64 * DOWN_RATIO {
+        if verdict == Verdict::Busy {
             self.clean_windows = 0;
             self.busy_windows += 1;
             if free && self.busy_windows >= BUSY_WINDOWS_DOWN {
                 self.idx = self.idx.saturating_sub(1);
             }
-        } else if busy == 0 {
+        } else if verdict == Verdict::Clean {
             self.busy_windows = 0;
             self.clean_windows += 1;
             if free && self.clean_windows >= CLEAN_WINDOWS_UP && self.idx + 1 < self.levels.len() {
@@ -158,6 +207,11 @@ impl Controller {
             busy,
             active,
         })
+    }
+
+    /// The window that ended on the last `tick`, once.
+    pub fn take_window_end(&mut self) -> Option<WindowEnd> {
+        self.ended.take()
     }
 }
 
@@ -320,6 +374,18 @@ struct Summary {
     max_backlog: u64,
 }
 
+/// Records a rate set by a command; `from_us` is the interval before.
+fn trace_rate(from_us: u64, to_hz: u32, reason: &'static str) {
+    TRACE.record(
+        Instant::now(),
+        Event::Rate {
+            from_hz: (1_000_000 / from_us.max(1)) as u32,
+            to_hz,
+            reason,
+        },
+    );
+}
+
 /// Starts the thread that owns `interval_us` and runs `first`. `moves_in`
 /// counts cursor moves received from the server across all connections;
 /// `listen` is where the client connects.
@@ -348,7 +414,8 @@ pub fn spawn(
             };
             match command {
                 Ok(Command::Adaptive(ctl)) => {
-                    interval_us.store(ctl.current_us(), Ordering::Relaxed);
+                    let from = interval_us.swap(ctl.current_us(), Ordering::Relaxed);
+                    trace_rate(from, ctl.current_hz(), "adaptive-start");
                     let probe = match running.take() {
                         Some((_, probe)) => probe,
                         None => Probe::showing(listen, Arc::clone(&shown)),
@@ -361,7 +428,8 @@ pub fn spawn(
                     continue;
                 }
                 Ok(Command::Fixed(hz)) => {
-                    interval_us.store(crate::config::interval_us(hz), Ordering::Relaxed);
+                    let from = interval_us.swap(crate::config::interval_us(hz), Ordering::Relaxed);
+                    trace_rate(from, hz, "fixed");
                     running = None;
                     *shown.lock().unwrap_or_else(|e| e.into_inner()) = None;
                     continue;
@@ -390,9 +458,30 @@ pub fn spawn(
             let moves = moves_in.load(Ordering::Relaxed);
             let moving = moves != last_moves;
             last_moves = moves;
+            TRACE.record(Instant::now(), Event::Sample { backlog, moving });
 
-            if let Some(c) = ctl.tick(moving, backlog) {
+            let change = ctl.tick(moving, backlog);
+            if let Some(w) = ctl.take_window_end() {
+                TRACE.record(
+                    Instant::now(),
+                    Event::Window {
+                        verdict: w.verdict.as_str(),
+                        busy: w.busy,
+                        active: w.active,
+                        hz: change.as_ref().map_or(ctl.current_hz(), |c| c.from_hz),
+                    },
+                );
+            }
+            if let Some(c) = change {
                 interval_us.store(ctl.current_us(), Ordering::Relaxed);
+                TRACE.record(
+                    Instant::now(),
+                    Event::Rate {
+                        from_hz: c.from_hz,
+                        to_hz: c.to_hz,
+                        reason: "adaptive",
+                    },
+                );
                 eprintln!(
                     "polling rate {}Hz -> {}Hz (backlog in {}/{} moving samples)",
                     c.from_hz, c.to_hz, c.busy, c.active
@@ -586,6 +675,32 @@ mod tests {
             assert_eq!(window(&mut c, 50, 0), None);
         }
         assert_eq!(c.current_hz(), 500);
+    }
+
+    #[test]
+    fn each_window_end_is_reported_once_with_its_verdict() {
+        let mut c = Controller::new(125, 1000, 500);
+        assert_eq!(c.take_window_end(), None);
+        let cases = [
+            (MIN_ACTIVE_TICKS - 1, 29, Verdict::Idle),
+            (40, 4, Verdict::Busy),
+            (40, 0, Verdict::Clean),
+            (40, 3, Verdict::Mixed),
+        ];
+        for (moving, busy, verdict) in cases {
+            window(&mut c, moving, busy);
+            assert_eq!(
+                c.take_window_end(),
+                Some(WindowEnd {
+                    verdict,
+                    busy,
+                    active: moving
+                })
+            );
+            assert_eq!(c.take_window_end(), None);
+        }
+        c.tick(true, Some(0));
+        assert_eq!(c.take_window_end(), None, "mid-window");
     }
 
     #[test]

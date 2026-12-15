@@ -73,6 +73,12 @@ impl Coalescer {
         self.due = Some(if next <= now { now + interval } else { next });
     }
 
+    /// The tick the clock is on, `None` while idle. Unlike `deadline` it
+    /// may lie in the past, which tells how late a due move is.
+    pub fn tick_at(&self) -> Option<Instant> {
+        self.due
+    }
+
     /// When the waiting move becomes due, if there is one. A move that may
     /// go out right away reports `now`.
     pub fn deadline(&self, now: Instant) -> Option<Instant> {
@@ -217,6 +223,20 @@ mod tests {
             Some(t0 + IV),
             "flush keeps the clock"
         );
+    }
+
+    #[test]
+    fn tick_at_shows_a_passed_tick() {
+        let mut c = Coalescer::new();
+        let t0 = Instant::now();
+        assert_eq!(c.tick_at(), None);
+        c.on_move(abs_move(0, 0), t0);
+        assert_eq!(c.tick_at(), None, "a fresh move has no tick");
+        c.on_tick(t0, IV).unwrap();
+        c.on_move(abs_move(1, 1), ms(t0, 1.0));
+        let late = ms(t0, 4.3);
+        assert_eq!(c.tick_at(), Some(t0 + IV));
+        assert_eq!(c.deadline(late), Some(late), "deadline hides the lateness");
     }
 
     #[test]

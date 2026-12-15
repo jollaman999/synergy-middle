@@ -5,8 +5,8 @@
 //!
 //! Commands, one per line: `waiting`, `connected`, `unreachable`,
 //! `config-error`, `rate <hz>`, `fixed`, `adaptive`, `signal <text>`,
-//! `error <text>`, `clear`. Actions chosen in the tray are printed as
-//! `action: <name>`. Quit from the tray or end of input exits.
+//! `error <text>`, `trace <path>`, `clear`. Actions chosen in the tray are
+//! printed as `action: <name>`. Quit from the tray or end of input exits.
 
 use std::io::BufRead;
 use std::sync::mpsc;
@@ -27,9 +27,11 @@ fn apply(status: &mut TrayStatus, line: &str) -> Result<(), String> {
         "adaptive" => status.mode = Mode::Adaptive,
         "signal" => status.adaptive_signal = Some(arg.to_string()),
         "error" => status.last_error = Some(arg.to_string()),
+        "trace" => status.trace = Some(arg.to_string()),
         "clear" => {
             status.adaptive_signal = None;
             status.last_error = None;
+            status.trace = None;
         }
         _ => return Err(format!("unknown command: {line}")),
     }
@@ -43,6 +45,7 @@ fn main() {
         mode: Mode::Adaptive,
         adaptive_signal: None,
         last_error: None,
+        trace: None,
     };
     let (tx, rx) = mpsc::channel();
     let Some(handle) = tray::spawn(status.clone(), tx) else {

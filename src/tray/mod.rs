@@ -1,5 +1,5 @@
 //! The tray icon: shows how the relay is doing and offers the settings
-//! window and Quit.
+//! window, the trace and Quit.
 //!
 //! Linux tries a StatusNotifierItem first (KDE, GNOME with the AppIndicator
 //! extension, XFCE and others with an SNI host), then the older XEmbed
@@ -22,6 +22,7 @@ pub mod xembed;
 
 pub const APP_NAME: &str = "synergy-middle";
 pub const SETTINGS_LABEL: &str = "Settings...";
+pub const TRACE_LABEL: &str = "Record trace";
 pub const QUIT_LABEL: &str = "Quit";
 
 /// Where the relay stands, as far as the tray shows it.
@@ -66,6 +67,8 @@ pub struct TrayStatus {
     /// What adaptive mode measures, e.g. "wayland backlog of kwin_wayland".
     pub adaptive_signal: Option<String>,
     pub last_error: Option<String>,
+    /// The trace file while one is being recorded.
+    pub trace: Option<String>,
 }
 
 impl TrayStatus {
@@ -94,6 +97,9 @@ impl TrayStatus {
         if let Some(signal) = &self.adaptive_signal {
             lines.push(format!("Signal: {signal}"));
         }
+        if let Some(trace) = &self.trace {
+            lines.push(format!("Trace: {trace}"));
+        }
         if let Some(error) = &self.last_error {
             lines.push(format!("Error: {error}"));
         }
@@ -105,6 +111,8 @@ impl TrayStatus {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrayAction {
     OpenSettings,
+    /// Start recording a trace, or stop the one being recorded.
+    ToggleTrace,
     Quit,
 }
 
@@ -320,6 +328,7 @@ mod tests {
             mode: Mode::Adaptive,
             adaptive_signal: None,
             last_error: None,
+            trace: None,
         }
     }
 
@@ -341,17 +350,19 @@ mod tests {
     }
 
     #[test]
-    fn details_list_signal_then_error() {
+    fn details_list_signal_trace_then_error() {
         assert!(status().details().is_empty());
         let s = TrayStatus {
             adaptive_signal: Some("wayland backlog".into()),
             last_error: Some("polling_rate: 300 is not allowed".into()),
+            trace: Some("/tmp/trace.tsv".into()),
             ..status()
         };
         assert_eq!(
             s.details(),
             [
                 "Signal: wayland backlog",
+                "Trace: /tmp/trace.tsv",
                 "Error: polling_rate: 300 is not allowed"
             ]
         );

@@ -78,6 +78,7 @@ fn status(state: State) -> TrayStatus {
         mode: Mode::Adaptive,
         adaptive_signal: None,
         last_error: None,
+        trace: None,
     }
 }
 
@@ -250,7 +251,11 @@ fn docks_draws_updates_and_reports_clicks() {
         assert!(ok.success());
     }
 
-    for button in [1u8, 3] {
+    for (button, action) in [
+        (1u8, TrayAction::OpenSettings),
+        (3, TrayAction::OpenSettings),
+        (2, TrayAction::ToggleTrace),
+    ] {
         let ev = ButtonPressEvent {
             response_type: x11rb::protocol::xproto::BUTTON_PRESS_EVENT,
             detail: button,
@@ -272,7 +277,7 @@ fn docks_draws_updates_and_reports_clicks() {
         t.conn.flush().unwrap();
         assert_eq!(
             rx.recv_timeout(Duration::from_secs(2)),
-            Ok(TrayAction::OpenSettings),
+            Ok(action),
             "button {button}"
         );
     }

@@ -169,6 +169,7 @@ Command line options override the file:
                            the starting rate in adaptive mode (default 1000)
 --min-polling-rate HZ      lowest rate adaptive mode may pick (default 250)
 --max-polling-rate HZ      highest rate adaptive mode may pick (default 2000)
+--trace FILE               record a timing trace to FILE (see Trace below)
 --version                  print the version
 ```
 
@@ -182,3 +183,33 @@ On Windows the log is `%LOCALAPPDATA%\synergy-middle\synergy-middle.log`; past
 1 MB it moves to `synergy-middle.log.1`. Started from a console, `--help`,
 `--version` and setting errors print there; the prompt may come back before
 the output, as with any windowed program.
+
+## Trace
+
+When the cursor feels uneven, a trace shows where it comes from: moves
+arriving from the server in clumps, the desktop falling behind, or the
+relay's own clock. Choose "Record trace" in the tray menu (on an XEmbed tray,
+middle-click the icon) and choose it again to stop, or start with
+`--trace FILE`. From the tray the file is
+`$XDG_STATE_HOME/synergy-middle/trace-<UTC time>.tsv` (`~/.local/state/...`
+when `XDG_STATE_HOME` is not set; on Windows
+`%LOCALAPPDATA%\synergy-middle\`); the path is shown in the log, the tray
+tooltip and the menu. A trace stops by itself at 50 MB, about 10 minutes at
+3500 moves a second.
+
+A trace holds timing only: when each read from the server arrived and how
+many moves were in it, how late each move left after its tick, moves held
+for a client that had not read the last one, adaptive samples and rate
+changes. Mouse buttons, the wheel and other messages are recorded by their
+4-letter code alone. Keyboard messages are left out entirely, since even their
+timing shows the rhythm of typing, and no clipboard contents or cursor
+positions are written.
+
+`scripts/trace-summary.py` (in the release archives and the source tree,
+Python 3 standard library only)
+prints the gaps between reads, moves per read, how late moves left, and how
+often the desktop had a backlog:
+
+```sh
+python3 scripts/trace-summary.py ~/.local/state/synergy-middle/trace-*.tsv
+```
