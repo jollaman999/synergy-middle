@@ -282,6 +282,9 @@ fn status_ui(ui: &mut egui::Ui, status: &Status, lang: Lang) {
 
 pub struct SettingsApp {
     path: PathBuf,
+    /// The relay's log file shown under the form. Left out in unit tests
+    /// so they never read the user's own log.
+    log: Option<PathBuf>,
     form: Form,
     error: Option<String>,
     /// The form as last saved, while it has not been edited since.
@@ -326,6 +329,11 @@ impl SettingsApp {
         let (form, error) = form_from_disk(path, &disk);
         SettingsApp {
             path: path.to_path_buf(),
+            log: if cfg!(test) {
+                None
+            } else {
+                crate::log_file::path()
+            },
             loaded: form.clone(),
             form,
             error,
@@ -902,7 +910,7 @@ pub fn layout(app: &mut SettingsApp, ui: &mut egui::Ui) {
             app.actions_height = height;
             ui.ctx().request_repaint();
         }
-        log_view::show(ui, lang);
+        log_view::show(ui, lang, app.log.as_deref());
     });
     app.esc_taken = app.typing || egui::Popup::is_any_open(ui.ctx());
 }

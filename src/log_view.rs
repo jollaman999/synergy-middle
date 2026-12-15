@@ -238,11 +238,14 @@ pub fn log_job(
 /// monospace font, each time stamp dimmed. The view follows new lines
 /// while it is scrolled to the bottom and stays put while the user reads
 /// further up. Its texts are in `lang`; the log itself stays English.
-pub fn show(ui: &mut egui::Ui, lang: Lang) {
+/// `path` is the log file to follow; `None` shows that there is no log.
+pub fn show(ui: &mut egui::Ui, lang: Lang, path: Option<&Path>) {
     let id = egui::Id::unique("synergy-middle-log-view");
     let view = ui.data_mut(|d| {
-        d.get_temp_mut_or_insert_with(id, || Arc::new(Mutex::new(View::new(log_file::path()))))
-            .clone()
+        d.get_temp_mut_or_insert_with(id, || {
+            Arc::new(Mutex::new(View::new(path.map(Path::to_path_buf))))
+        })
+        .clone()
     });
     let mut view = view.lock().unwrap_or_else(|e| e.into_inner());
     view.read(Instant::now());
