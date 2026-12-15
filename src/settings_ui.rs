@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use eframe::egui;
 
@@ -46,6 +47,12 @@ pub const CLIPBOARD_LABEL: &str = "Share the clipboard";
 pub const CLIPBOARD_HELP: &str = "Text, HTML and images, both ways, through the desktop portal; \
      the server's size limit applies. The desktop asks once for permission. Files are not shared.";
 pub const SAVED: &str = "Saved - applied by the running relay within a second";
+pub const CHANGED_ON_DISK: &str = "The config file changed on disk while you were editing. \
+     Reload takes its values and drops your edits; Overwrite saves yours over it.";
+pub const RELOAD_LABEL: &str = "Reload";
+pub const OVERWRITE_LABEL: &str = "Overwrite";
+/// How often the config file is looked at for changes made elsewhere.
+pub const DISK_CHECK_EVERY: Duration = Duration::from_millis(500);
 pub const UPSTREAM_REQUIRED: &str = "upstream is required: the Synergy server as HOST:PORT";
 pub const QUIT_RELAY_LABEL: &str = "Quit synergy-middle";
 /// Set by the relay on the settings window it starts; the window then
@@ -159,21 +166,31 @@ impl Form {
     }
 }
 
-/// Reads `path` into a form. A missing file gives the defaults and no
-/// error. A file with errors gives the error and whatever values could be
-/// read, with defaults for the rest.
-pub fn load_form(path: &Path) -> (Form, Option<String>) {
-    match path.try_exists() {
-        Ok(false) => return (Form::default(), None),
-        Ok(true) => {}
-        Err(e) => {
-            return (
-                Form::default(),
-                Some(format!("cannot read {}: {e}", path.display())),
-            );
-        }
+/// What the config file held when last read: its bytes, None when it is
+/// missing, or why it could not be read.
+pub type Disk = Result<Option<Vec<u8>>, String>;
+
+/// Reads the bytes of `path` as `Disk`.
+pub fn read_disk(path: &Path) -> Disk {
+    match std::fs::read(path) {
+        Ok(b) => Ok(Some(b)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("cannot read {}: {e}", path.display())),
     }
-    let raw = match config::load(path) {
+}
+
+/// Turns what was read from `path` into a form, as `load_form` does.
+pub fn form_from_disk(path: &Path, disk: &Disk) -> (Form, Option<String>) {
+    let bytes = match disk {
+        Ok(None) => return (Form::default(), None),
+        Ok(Some(b)) => b,
+        Err(e) => return (Form::default(), Some(e.clone())),
+    };
+    let raw = match std::str::from_utf8(bytes) {
+        Ok(text) => config::parse(text).map_err(|e| format!("{}: {e}", path.display())),
+        Err(e) => Err(format!("cannot read {}: {e}", path.display())),
+    };
+    let raw = match raw {
         Ok(raw) => raw,
         Err(e) => return (Form::default(), Some(e)),
     };
@@ -184,6 +201,19 @@ pub fn load_form(path: &Path) -> (Form, Option<String>) {
             Some(format!("{}: {e}", path.display())),
         ),
     }
+}
+
+/// Reads `path` into a form. A missing file gives the defaults and no
+/// error. A file with errors gives the error and whatever values could be
+/// read, with defaults for the rest.
+pub fn load_form(path: &Path) -> (Form, Option<String>) {
+    form_from_disk(path, &read_disk(path))
+}
+
+/// True when `a` and `b` would be saved as the same file. The range of a
+/// fixed form is kept for switching back but not saved, so it does not count.
+pub fn same_values(a: &Form, b: &Form) -> bool {
+    a.to_raw() == b.to_raw()
 }
 
 /// Checks `form` and writes it to `path`. Nothing is written on error.
@@ -220,6 +250,15 @@ pub struct SettingsApp {
     error: Option<String>,
     /// The form as last saved, while it has not been edited since.
     saved: Option<Form>,
+    /// The file as last read or written.
+    disk: Disk,
+    /// The form as `disk` holds it; the form counts as edited when it
+    /// differs from this.
+    loaded: Form,
+    /// The file changed on disk while the form was edited: the new values
+    /// and their error, until the user picks Reload or Overwrite.
+    conflict: Option<(Form, Option<String>)>,
+    next_check: Instant,
     pub status: Status,
     quit_button: bool,
     quit_relay: Arc<AtomicBool>,
@@ -227,12 +266,17 @@ pub struct SettingsApp {
 
 impl SettingsApp {
     pub fn new(path: &Path) -> Self {
-        let (form, error) = load_form(path);
+        let disk = read_disk(path);
+        let (form, error) = form_from_disk(path, &disk);
         SettingsApp {
             path: path.to_path_buf(),
+            loaded: form.clone(),
             form,
             error,
             saved: None,
+            disk,
+            conflict: None,
+            next_check: Instant::now() + DISK_CHECK_EVERY,
             status: Status::default(),
             quit_button: false,
             quit_relay: Arc::default(),
@@ -272,9 +316,89 @@ impl SettingsApp {
         self.saved.as_ref() == Some(&self.form)
     }
 
+    /// True when the form holds values the file does not.
+    pub fn is_edited(&self) -> bool {
+        !same_values(&self.form, &self.loaded)
+    }
+
+    /// True while the file changed on disk under edits not saved yet.
+    pub fn has_conflict(&self) -> bool {
+        self.conflict.is_some()
+    }
+
+    /// Looks at the file again once `DISK_CHECK_EVERY` has passed since the
+    /// last look.
+    pub fn poll(&mut self, now: Instant) {
+        if now < self.next_check {
+            return;
+        }
+        self.next_check = now + DISK_CHECK_EVERY;
+        self.check_disk();
+    }
+
+    /// Takes in a change of the file made by someone else (the tray, an
+    /// editor, another settings window). A form not edited, or edited to
+    /// the same values, takes the new values. Edits that differ are kept
+    /// and the change waits in `conflict` for Reload or Overwrite.
+    pub fn check_disk(&mut self) {
+        let disk = read_disk(&self.path);
+        if disk == self.disk {
+            return;
+        }
+        self.disk = disk;
+        let (form, error) = form_from_disk(&self.path, &self.disk);
+        if !self.is_edited() || same_values(&self.form, &form) {
+            self.take(form, error);
+        } else if same_values(&form, &self.loaded) {
+            self.conflict = None;
+        } else {
+            self.conflict = Some((form, error));
+        }
+    }
+
+    fn take(&mut self, form: Form, error: Option<String>) {
+        if !same_values(&self.form, &form) {
+            self.form = form.clone();
+            self.saved = None;
+        }
+        self.loaded = form;
+        self.error = error;
+        self.conflict = None;
+    }
+
+    /// Drops the edits and takes the values the file holds now.
+    pub fn reload(&mut self) {
+        let (form, error) = match self.conflict.take() {
+            Some(c) => c,
+            None => {
+                self.disk = read_disk(&self.path);
+                form_from_disk(&self.path, &self.disk)
+            }
+        };
+        self.take(form, error);
+    }
+
+    /// Writes the form over a file that changed on disk.
+    pub fn overwrite(&mut self) -> bool {
+        self.conflict = None;
+        self.write()
+    }
+
+    /// Writes the form. Refused while the file changed on disk under the
+    /// edits, also when that is only noticed now.
     pub fn save(&mut self) -> bool {
+        self.check_disk();
+        if self.conflict.is_some() {
+            return false;
+        }
+        self.write()
+    }
+
+    fn write(&mut self) -> bool {
         match save_form(&self.path, &self.form) {
-            Ok(_) => {
+            Ok(s) => {
+                self.disk = Ok(Some(config::render(&s).into_bytes()));
+                self.loaded = self.form.clone();
                 self.error = None;
                 self.saved = Some(self.form.clone());
                 true
@@ -290,9 +414,25 @@ impl SettingsApp {
     /// The buttons and what saving did, kept in view below the form.
     pub fn draw_actions(&mut self, ui: &mut egui::Ui) {
         let green = egui::Color32::from_rgb(40, 160, 70);
+        let amber = egui::Color32::from_rgb(200, 120, 0);
         ui.add_space(4.0);
+        if self.conflict.is_some() {
+            ui.colored_label(amber, CHANGED_ON_DISK);
+            ui.horizontal(|ui| {
+                if ui.button(RELOAD_LABEL).clicked() {
+                    self.reload();
+                }
+                if ui.button(OVERWRITE_LABEL).clicked() {
+                    self.overwrite();
+                }
+            });
+            ui.add_space(4.0);
+        }
         ui.horizontal(|ui| {
-            if ui.button("Save").clicked() {
+            if ui
+                .add_enabled(self.conflict.is_none(), egui::Button::new("Save"))
+                .clicked()
+            {
                 self.save();
             }
             if ui.button("Close").clicked() {
@@ -401,6 +541,8 @@ pub fn layout(app: &mut SettingsApp, ui: &mut egui::Ui) {
 
 impl eframe::App for SettingsApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        self.poll(Instant::now());
+        ui.ctx().request_repaint_after(DISK_CHECK_EVERY);
         layout(self, ui);
     }
 }
@@ -802,6 +944,139 @@ mod tests {
         assert!(!app.is_saved());
         std::fs::remove_file(&path).unwrap();
         std::fs::remove_dir(&*dir).unwrap();
+    }
+
+    fn write_rate(path: &Path, hz: u32) {
+        let mut f = form(Mode::Fixed, hz, 250, 2000);
+        f.clipboard = false;
+        save_form(path, &f).unwrap();
+    }
+
+    #[test]
+    fn a_form_not_edited_takes_a_change_on_disk() {
+        let dir = temp_dir("reload");
+        let path = dir.join("config.yaml");
+        write_rate(&path, 250);
+        let mut app = SettingsApp::new(&path);
+        assert_eq!(app.form().polling_rate, 250);
+        assert!(!app.is_edited());
+
+        let now = Instant::now();
+        app.poll(now);
+        write_rate(&path, 500);
+        app.poll(now);
+        assert_eq!(app.form().polling_rate, 250, "looked again too soon");
+        app.poll(now + DISK_CHECK_EVERY);
+        assert_eq!(app.form().polling_rate, 500);
+        assert!(!app.is_edited());
+        assert!(!app.has_conflict());
+
+        std::fs::write(&path, "upstream: 192.0.2.10:24800\npolling_rate: 300\n").unwrap();
+        app.check_disk();
+        assert!(app.error().unwrap().contains("polling_rate must be one of"));
+        write_rate(&path, 1000);
+        app.check_disk();
+        assert_eq!((app.form().polling_rate, app.error()), (1000, None));
+
+        assert!(app.save());
+        assert!(app.is_saved());
+        app.check_disk();
+        assert!(app.is_saved(), "its own save is no change");
+        write_rate(&path, 2000);
+        app.check_disk();
+        assert_eq!(app.form().polling_rate, 2000);
+        assert!(!app.is_saved());
+    }
+
+    #[test]
+    fn edits_are_not_saved_over_a_change_on_disk() {
+        let dir = temp_dir("conflict");
+        let path = dir.join("config.yaml");
+        write_rate(&path, 250);
+        let mut app = SettingsApp::new(&path);
+        app.form_mut().polling_rate = 1000;
+        assert!(app.is_edited());
+
+        write_rate(&path, 500);
+        assert!(!app.save(), "the change is noticed on Save");
+        assert!(app.has_conflict());
+        assert_eq!(app.form().polling_rate, 1000);
+        assert_eq!(load_form(&path).0.polling_rate, 500);
+        assert!(!app.save());
+        assert_eq!(load_form(&path).0.polling_rate, 500);
+
+        app.reload();
+        assert!(!app.has_conflict());
+        assert_eq!(app.form().polling_rate, 500);
+        assert!(!app.is_edited());
+
+        app.form_mut().polling_rate = 1000;
+        write_rate(&path, 2000);
+        app.check_disk();
+        assert!(app.has_conflict());
+        assert_eq!(app.form().polling_rate, 1000);
+        assert!(app.overwrite());
+        assert!(!app.has_conflict());
+        assert_eq!(load_form(&path).0.polling_rate, 1000);
+        assert!(app.is_saved());
+
+        app.form_mut().polling_rate = 125;
+        write_rate(&path, 125);
+        app.check_disk();
+        assert!(!app.has_conflict(), "the file now holds the edits");
+        assert!(!app.is_edited());
+
+        app.form_mut().polling_rate = 250;
+        write_rate(&path, 4000);
+        app.check_disk();
+        assert!(app.has_conflict());
+        write_rate(&path, 125);
+        app.check_disk();
+        assert!(!app.has_conflict(), "the change was undone");
+        assert!(app.is_edited());
+        assert!(app.save());
+        assert_eq!(load_form(&path).0.polling_rate, 250);
+    }
+
+    #[test]
+    fn the_hidden_range_of_a_fixed_form_is_not_an_edit() {
+        let dir = temp_dir("hidden");
+        let path = dir.join("config.yaml");
+        write_rate(&path, 250);
+        let mut app = SettingsApp::new(&path);
+        app.form_mut().min_polling_rate = 125;
+        assert!(!app.is_edited());
+        write_rate(&path, 500);
+        app.check_disk();
+        assert!(!app.has_conflict());
+        assert_eq!(app.form().polling_rate, 500);
+    }
+
+    #[test]
+    fn the_change_on_disk_notice_fits_the_window() {
+        let dir = temp_dir("notice");
+        let path = dir.join("config.yaml");
+        write_rate(&path, 250);
+        let mut app = SettingsApp::new(&path);
+        app.form_mut().polling_rate = 1000;
+        write_rate(&path, 500);
+        app.check_disk();
+        let shown = texts(&mut app);
+        for want in [CHANGED_ON_DISK, RELOAD_LABEL, OVERWRITE_LABEL, "Save"] {
+            let want = want.split_whitespace().collect::<Vec<_>>().join(" ");
+            assert!(
+                shown
+                    .iter()
+                    .any(|(t, ..)| t.split_whitespace().collect::<Vec<_>>().join(" ") == want),
+                "{want:?} not drawn"
+            );
+        }
+        for (text, rect, visible) in &shown {
+            assert!(
+                visible.contains_rect(rect.shrink(0.5)),
+                "{text:?} at {rect:?} is cut off by {visible:?}"
+            );
+        }
     }
 
     /// Every text the window draws, with where it is and the part of it
