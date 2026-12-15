@@ -13,6 +13,8 @@ use yaml_rust2::parser::{MarkedEventReceiver, Parser};
 use yaml_rust2::scanner::{Marker, TScalarStyle};
 use yaml_rust2::{Event, Yaml};
 
+use crate::adapt;
+
 /// Polling rates that may be configured, in Hz.
 pub const RATES_HZ: [u32; 7] = [125, 250, 500, 1000, 2000, 4000, 8000];
 
@@ -483,10 +485,14 @@ listen: {listen}
 # The starting rate in adaptive mode; the rate used in fixed mode.
 polling_rate: {rate}
 
-# adaptive: follow how well the desktop keeps up (Linux only). The backlog of
-#   cursor moves is measured every 100 ms and judged every 5 s. If moves pile
-#   up, the rate drops one step right away; after 15 s without any backlog it
-#   rises one step.
+# adaptive: follow how well the desktop keeps up (Linux only). The Synergy
+#   client and the Wayland compositor or X server it talks to are found
+#   automatically. Moves the desktop has not taken yet are counted every
+#   {tick_ms} ms and judged every {window_s} s, if the cursor moved in at least {min_active} of those
+#   samples ({min_active_s} s). A window is busy when moves piled up in {down_pct}% or more of
+#   them; {busy_windows} busy windows in a row drop the rate one step, {clean_windows} windows in a row
+#   without any backlog raise it one step. After a change the rate stays for
+#   at least {hold_s} s.
 # fixed: always use polling_rate (the only mode on Windows).
 mode: {mode}
 
@@ -498,6 +504,14 @@ mode: {mode}
         upstream = yaml_text(&s.upstream),
         listen = yaml_text(&s.listen.to_string()),
         rates = rates_list(),
+        tick_ms = adapt::TICK.as_millis(),
+        window_s = adapt::WINDOW.as_secs(),
+        min_active = adapt::MIN_ACTIVE_TICKS,
+        min_active_s = adapt::MIN_ACTIVE.as_secs(),
+        down_pct = (adapt::DOWN_RATIO * 100.0).round(),
+        busy_windows = adapt::BUSY_WINDOWS_DOWN,
+        clean_windows = adapt::CLEAN_WINDOWS_UP,
+        hold_s = adapt::HOLD.as_secs(),
         rate = s.polling_rate,
         mode = s.mode.as_str(),
         min = s.min_polling_rate,

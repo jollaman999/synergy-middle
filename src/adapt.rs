@@ -1,39 +1,52 @@
-//! Adjusts the move interval to what the compositor keeps up with.
+//! Adjusts the move interval to what the desktop keeps up with.
 //!
-//! The Synergy client hands cursor moves to the compositor over a libei
-//! socket. When the compositor falls behind, unread bytes pile up on its end
-//! of that socket. `ss -xp` finds that socket once per connection; after
-//! that the queue (Recv-Q) is read through NETLINK_SOCK_DIAG, which needs
-//! no extra privileges.
+//! The Synergy client hands cursor moves to the display server over a unix
+//! socket: the libei socket on Wayland, the X connection on X11. When the
+//! display server falls behind, unread bytes pile up on its end of that
+//! socket. `detect` finds that socket from the connection to our listen
+//! port; after that the queue (Recv-Q) is read through NETLINK_SOCK_DIAG,
+//! which needs no extra privileges.
 //!
 //! A changing rate is itself visible as uneven motion, so the rate moves
 //! rarely and in fixed steps (`config::RATES_HZ`): the backlog is sampled
-//! every 100 ms, a verdict is taken once per 5 s window from the samples
-//! taken while the cursor was moving, and the rate moves at most one step
-//! per window.
+//! every `TICK`, a verdict is taken once per `WINDOW` from the samples taken
+//! while the cursor was moving, the rate drops one step after
+//! `BUSY_WINDOWS_DOWN` busy verdicts in a row, rises one step after
+//! `CLEAN_WINDOWS_UP` clean verdicts in a row, and then holds for `HOLD`.
 
-use std::collections::HashSet;
-use std::process::Command;
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::config::{RATES_HZ, interval_us};
+use crate::detect::{self, Signal};
 use crate::diag::SockDiag;
 
-const TICK: Duration = Duration::from_millis(100);
-const WINDOW_TICKS: u32 = 50;
-const REDISCOVER: Duration = Duration::from_secs(10);
+/// How often the backlog is sampled.
+pub const TICK: Duration = Duration::from_millis(100);
+/// Samples per verdict.
+pub const WINDOW_TICKS: u32 = 50;
+/// How often a verdict is taken.
+pub const WINDOW: Duration = Duration::from_millis(TICK.as_millis() as u64 * WINDOW_TICKS as u64);
+/// A window counts only if the cursor moved in at least this many samples.
+pub const MIN_ACTIVE_TICKS: u32 = 30;
+/// `MIN_ACTIVE_TICKS` as time.
+pub const MIN_ACTIVE: Duration =
+    Duration::from_millis(TICK.as_millis() as u64 * MIN_ACTIVE_TICKS as u64);
+/// A window is busy when this share of its moving samples saw a backlog.
+pub const DOWN_RATIO: f64 = 0.10;
+/// Step down after this many busy windows in a row.
+pub const BUSY_WINDOWS_DOWN: u32 = 2;
+/// Step up after this many windows in a row without any backlog.
+pub const CLEAN_WINDOWS_UP: u32 = 3;
+/// After a change the rate stays put for this long.
+pub const HOLD: Duration = Duration::from_secs(30);
+const HOLD_TICKS: u32 = (HOLD.as_millis() / TICK.as_millis()) as u32;
+/// How long to wait before looking for the client and display server again.
+pub const REDISCOVER: Duration = Duration::from_secs(10);
 const LOG_EVERY: Duration = Duration::from_secs(60);
-
-/// A window counts only if the cursor moved in at least this many ticks.
-const MIN_ACTIVE_TICKS: u32 = 10;
-/// Step down to a lower rate when this share of active ticks saw a backlog.
-const DOWN_RATIO: f64 = 0.10;
-/// Step up to a higher rate after this many active windows in a row
-/// without any backlog.
-const CLEAN_WINDOWS_UP: u32 = 3;
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct Change {
@@ -50,7 +63,10 @@ pub struct Controller {
     ticks: u32,
     active: u32,
     busy: u32,
+    busy_windows: u32,
     clean_windows: u32,
+    /// Ticks left before the rate may change again.
+    hold: u32,
 }
 
 impl Controller {
@@ -74,7 +90,9 @@ impl Controller {
             ticks: 0,
             active: 0,
             busy: 0,
+            busy_windows: 0,
             clean_windows: 0,
+            hold: 0,
         }
     }
 
@@ -91,6 +109,7 @@ impl Controller {
     /// Returns the change made at the end of a window, if any.
     pub fn tick(&mut self, moving: bool, backlog: Option<u64>) -> Option<Change> {
         self.ticks += 1;
+        self.hold = self.hold.saturating_sub(1);
         if moving && let Some(b) = backlog {
             self.active += 1;
             if b > 0 {
@@ -107,22 +126,29 @@ impl Controller {
         }
 
         let from_hz = self.current_hz();
+        let free = self.hold == 0;
         if busy as f64 >= active as f64 * DOWN_RATIO {
             self.clean_windows = 0;
-            self.idx = self.idx.saturating_sub(1);
+            self.busy_windows += 1;
+            if free && self.busy_windows >= BUSY_WINDOWS_DOWN {
+                self.idx = self.idx.saturating_sub(1);
+            }
         } else if busy == 0 {
+            self.busy_windows = 0;
             self.clean_windows += 1;
-            if self.clean_windows >= CLEAN_WINDOWS_UP {
-                self.clean_windows = 0;
-                if self.idx + 1 < self.levels.len() {
-                    self.idx += 1;
-                }
+            if free && self.clean_windows >= CLEAN_WINDOWS_UP && self.idx + 1 < self.levels.len() {
+                self.idx += 1;
             }
         } else {
-            self.clean_windows = 0;
+            (self.busy_windows, self.clean_windows) = (0, 0);
         }
         let to_hz = self.current_hz();
-        (to_hz != from_hz).then_some(Change {
+        if to_hz == from_hz {
+            return None;
+        }
+        (self.busy_windows, self.clean_windows) = (0, 0);
+        self.hold = HOLD_TICKS;
+        Some(Change {
             from_hz,
             to_hz,
             busy,
@@ -131,121 +157,88 @@ impl Controller {
     }
 }
 
-/// One line of `ss -x` output.
-struct UnixSock<'a> {
-    recv_q: u64,
-    local_path: &'a str,
-    inode: u64,
-    peer_inode: u64,
-    process: &'a str,
+/// When to look for the signal again. After a failed lookup it waits
+/// `REDISCOVER`. When a known socket stops being readable (the client
+/// reconnected) it looks again on the next tick, once; if that does not give
+/// a readable socket either, it waits again.
+#[derive(Debug, Default)]
+struct Rediscover {
+    last: Option<Instant>,
+    retry_next: bool,
+    retried: bool,
 }
 
-fn parse_line(line: &str) -> Option<UnixSock<'_>> {
-    let f: Vec<&str> = line.split_whitespace().collect();
-    if f.len() < 8 || !f[0].starts_with("u_") {
-        return None;
+impl Rediscover {
+    fn due(&self, now: Instant) -> bool {
+        self.retry_next
+            || self
+                .last
+                .is_none_or(|t| now.saturating_duration_since(t) >= REDISCOVER)
     }
-    Some(UnixSock {
-        recv_q: f[2].parse().ok()?,
-        local_path: f[4],
-        inode: f[5].parse().ok()?,
-        peer_inode: f[7].parse().ok()?,
-        process: f.get(8).copied().unwrap_or(""),
-    })
-}
 
-/// Inodes of the compositor's end of the client's anonymous sockets.
-/// The libei socket is handed over by the portal, so it has no path,
-/// unlike the regular Wayland connection.
-pub fn find_compositor_inodes(ss_xpn: &str, client_pid: u32, compositor: &str) -> Vec<u64> {
-    let tag = format!("pid={client_pid},");
-    let peers: HashSet<u64> = ss_xpn
-        .lines()
-        .filter_map(parse_line)
-        .filter(|s| s.process.contains(&tag))
-        .map(|s| s.peer_inode)
-        .collect();
-    let name = format!("((\"{compositor}\"");
-    ss_xpn
-        .lines()
-        .filter_map(parse_line)
-        .filter(|s| peers.contains(&s.inode) && s.local_path == "*" && s.process.contains(&name))
-        .map(|s| s.inode)
-        .collect()
-}
-
-/// Sum of Recv-Q over the given inodes, or `None` if none of them exist.
-pub fn backlog_of(ss_xn: &str, inodes: &[u64]) -> Option<u64> {
-    let mut found = false;
-    let mut total = 0;
-    for s in ss_xn.lines().filter_map(parse_line) {
-        if inodes.contains(&s.inode) {
-            found = true;
-            total += s.recv_q;
-        }
+    fn started(&mut self, now: Instant) {
+        self.retried = self.retry_next;
+        self.retry_next = false;
+        self.last = Some(now);
     }
-    found.then_some(total)
-}
 
-fn find_pid(comm: &str) -> Option<u32> {
-    std::fs::read_dir("/proc").ok()?.flatten().find_map(|e| {
-        let pid: u32 = e.file_name().to_str()?.parse().ok()?;
-        let name = std::fs::read_to_string(e.path().join("comm")).ok()?;
-        (name.trim_end() == comm).then_some(pid)
-    })
-}
+    fn read_ok(&mut self) {
+        self.retried = false;
+    }
 
-fn run_ss(args: &[&str]) -> Option<String> {
-    let out = Command::new("ss").args(args).output().ok()?;
-    out.status
-        .success()
-        .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+    fn read_failed(&mut self) {
+        self.retry_next = !self.retried;
+    }
 }
 
 pub struct Probe {
-    client: String,
-    compositor: String,
-    inodes: Vec<u64>,
-    discovered: Option<Instant>,
+    listen: SocketAddr,
+    inodes: Vec<u32>,
+    schedule: Rediscover,
+    found: Option<Result<Signal, String>>,
     diag: Option<SockDiag>,
 }
 
 impl Probe {
-    pub fn new(client: &str, compositor: &str) -> Self {
+    /// Watches the client connected to `listen`.
+    pub fn new(listen: SocketAddr) -> Self {
         Self {
-            client: client.to_string(),
-            compositor: compositor.to_string(),
+            listen,
             inodes: Vec::new(),
-            discovered: None,
+            schedule: Rediscover::default(),
+            found: None,
             diag: None,
         }
     }
 
     fn discover(&mut self) {
-        self.discovered = Some(Instant::now());
-        self.inodes = find_pid(&self.client)
-            .and_then(|pid| {
-                let text = run_ss(&["-xpn"])?;
-                Some(find_compositor_inodes(&text, pid, &self.compositor))
-            })
-            .unwrap_or_default();
+        let found = detect::detect(self.listen);
+        if self.found.as_ref() != Some(&found) {
+            match &found {
+                Ok(s) => eprintln!("adaptive signal: {s}"),
+                Err(why) => eprintln!("adaptive signal: none ({why})"),
+            }
+        }
+        self.inodes = found.as_ref().map(|s| s.inodes.clone()).unwrap_or_default();
+        self.found = Some(found);
     }
 
     pub fn sample(&mut self) -> Option<u64> {
-        let stale = self.discovered.is_none_or(|t| t.elapsed() >= REDISCOVER);
-        if self.inodes.is_empty() && stale {
+        let now = Instant::now();
+        if self.inodes.is_empty() && self.schedule.due(now) {
+            self.schedule.started(now);
             self.discover();
         }
         if self.inodes.is_empty() {
             return None;
         }
         let backlog = self.read_backlog();
-        if backlog.is_none() {
-            // The client reconnected and got a new socket: look again now
-            // instead of waiting out the rediscovery delay.
-            self.inodes.clear();
-            self.discover();
-            return self.read_backlog();
+        match backlog {
+            Some(_) => self.schedule.read_ok(),
+            None => {
+                self.inodes.clear();
+                self.schedule.read_failed();
+            }
         }
         backlog
     }
@@ -258,7 +251,7 @@ impl Probe {
         let diag = self.diag.as_mut()?;
         let mut total = 0u64;
         for &ino in &self.inodes {
-            match diag.recv_queue(u32::try_from(ino).ok()?) {
+            match diag.recv_queue(ino) {
                 Ok(Some(q)) => total += u64::from(q),
                 Ok(None) => return None,
                 Err(_) => {
@@ -329,30 +322,6 @@ pub fn spawn(
 mod tests {
     use super::*;
 
-    const SS_XPN: &str = "\
-Netid State Recv-Q Send-Q Local Address:Port Peer Address:Port Process
-u_str ESTAB 0 0 * 307552 * 307551 users:((\"synergy-core\",pid=72154,fd=21))
-u_str ESTAB 52 0 * 307551 * 307552 users:((\"gnome-shell\",pid=3502,fd=90))
-u_str ESTAB 0 0 * 305743 * 309453 users:((\"synergy-core\",pid=72154,fd=9))
-u_str ESTAB 0 0 /run/user/1000/wayland-0 309453 * 305743 users:((\"gnome-shell\",pid=3502,fd=40))
-u_str ESTAB 7 0 * 111 * 222 users:((\"gnome-shell\",pid=3502,fd=41))
-";
-
-    #[test]
-    fn finds_only_the_pathless_compositor_peer() {
-        assert_eq!(
-            find_compositor_inodes(SS_XPN, 72154, "gnome-shell"),
-            vec![307551]
-        );
-        assert!(find_compositor_inodes(SS_XPN, 1, "gnome-shell").is_empty());
-    }
-
-    #[test]
-    fn reads_backlog_of_known_inodes() {
-        assert_eq!(backlog_of(SS_XPN, &[307551]), Some(52));
-        assert_eq!(backlog_of(SS_XPN, &[999]), None);
-    }
-
     /// Feeds one full window; `busy` of the moving ticks see a backlog.
     fn window(c: &mut Controller, moving: u32, busy: u32) -> Option<Change> {
         let mut last = None;
@@ -373,14 +342,82 @@ u_str ESTAB 7 0 * 111 * 222 users:((\"gnome-shell\",pid=3502,fd=41))
         assert_eq!(Controller::new(125, 8000, 8000).current_us(), 125);
     }
 
+    /// Windows the rate stays put after a change.
+    const HOLD_WINDOWS: u32 = HOLD_TICKS / WINDOW_TICKS;
+
     #[test]
-    fn steps_down_one_rate_per_busy_window() {
+    fn hold_is_six_windows() {
+        assert_eq!(HOLD_WINDOWS, 6);
+        assert_eq!(WINDOW, Duration::from_secs(5));
+        assert_eq!(MIN_ACTIVE, Duration::from_secs(3));
+    }
+
+    #[test]
+    fn steps_down_after_two_busy_windows_in_a_row() {
         let mut c = Controller::new(125, 1000, 500);
+        assert_eq!(window(&mut c, 40, 4), None, "one busy window is not enough");
         let change = window(&mut c, 40, 4).unwrap();
-        assert_eq!((change.from_hz, change.to_hz), (500, 250));
+        assert_eq!(
+            change,
+            Change {
+                from_hz: 500,
+                to_hz: 250,
+                busy: 4,
+                active: 40
+            }
+        );
         assert_eq!(c.current_us(), 4000);
+    }
+
+    #[test]
+    fn a_clean_or_mixed_window_breaks_the_busy_run() {
+        for between in [0, 3] {
+            let mut c = Controller::new(125, 1000, 500);
+            assert_eq!(window(&mut c, 40, 40), None);
+            assert_eq!(window(&mut c, 40, between), None);
+            assert_eq!(window(&mut c, 40, 40), None);
+            assert_eq!(c.current_hz(), 500, "between {between}");
+            assert!(window(&mut c, 40, 40).is_some());
+        }
+        // An idle window is no verdict and keeps the run.
+        let mut c = Controller::new(125, 1000, 500);
         window(&mut c, 40, 40);
-        assert_eq!(c.current_hz(), 125);
+        window(&mut c, 5, 5);
+        assert!(window(&mut c, 40, 40).is_some());
+    }
+
+    #[test]
+    fn needs_thirty_moving_samples() {
+        let mut c = Controller::new(125, 1000, 500);
+        for _ in 0..4 {
+            assert_eq!(window(&mut c, MIN_ACTIVE_TICKS - 1, 29), None);
+        }
+        // The journal case: 2 busy samples out of 11 moving ones.
+        for _ in 0..4 {
+            assert_eq!(window(&mut c, 11, 2), None);
+        }
+        assert_eq!(window(&mut c, MIN_ACTIVE_TICKS, 3), None);
+        assert!(window(&mut c, MIN_ACTIVE_TICKS, 3).is_some());
+    }
+
+    #[test]
+    fn holds_thirty_seconds_after_a_change() {
+        let mut c = Controller::new(125, 1000, 1000);
+        window(&mut c, 40, 40);
+        assert_eq!(window(&mut c, 40, 40).unwrap().to_hz, 500);
+        for i in 1..HOLD_WINDOWS {
+            assert_eq!(window(&mut c, 40, 40), None, "window {i} after the change");
+        }
+        assert_eq!(window(&mut c, 40, 40).unwrap().to_hz, 250);
+
+        let mut c = Controller::new(125, 1000, 500);
+        window(&mut c, 40, 40);
+        window(&mut c, 40, 40);
+        for i in 1..HOLD_WINDOWS {
+            assert_eq!(window(&mut c, 40, 0), None, "window {i} after the change");
+        }
+        let change = window(&mut c, 40, 0).unwrap();
+        assert_eq!((change.from_hz, change.to_hz), (250, 500));
     }
 
     #[test]
@@ -405,9 +442,9 @@ u_str ESTAB 7 0 * 111 * 222 users:((\"gnome-shell\",pid=3502,fd=41))
     fn idle_and_unreadable_windows_change_nothing() {
         let mut c = Controller::new(125, 1000, 250);
         for _ in 0..5 {
-            assert_eq!(window(&mut c, 5, 5), None);
+            assert_eq!(window(&mut c, MIN_ACTIVE_TICKS - 1, 20), None);
         }
-        for _ in 0..WINDOW_TICKS {
+        for _ in 0..WINDOW_TICKS * 3 {
             c.tick(true, None);
         }
         assert_eq!(c.current_hz(), 250);
@@ -416,11 +453,13 @@ u_str ESTAB 7 0 * 111 * 222 users:((\"gnome-shell\",pid=3502,fd=41))
     #[test]
     fn stays_within_bounds() {
         let mut c = Controller::new(125, 1000, 125);
-        window(&mut c, 50, 50);
+        for _ in 0..4 {
+            assert_eq!(window(&mut c, 50, 50), None);
+        }
         assert_eq!(c.current_hz(), 125);
         let mut c = Controller::new(125, 1000, 1000);
         for _ in 0..6 {
-            window(&mut c, 50, 0);
+            assert_eq!(window(&mut c, 50, 0), None);
         }
         assert_eq!(c.current_hz(), 1000);
     }
@@ -428,10 +467,51 @@ u_str ESTAB 7 0 * 111 * 222 users:((\"gnome-shell\",pid=3502,fd=41))
     #[test]
     fn a_single_step_range_never_moves() {
         let mut c = Controller::new(500, 500, 500);
-        assert_eq!(window(&mut c, 50, 50), None);
+        for _ in 0..4 {
+            assert_eq!(window(&mut c, 50, 50), None);
+        }
         for _ in 0..6 {
             assert_eq!(window(&mut c, 50, 0), None);
         }
         assert_eq!(c.current_hz(), 500);
+    }
+
+    #[test]
+    fn rediscovery_waits_after_a_failed_lookup() {
+        let t0 = Instant::now();
+        let mut r = Rediscover::default();
+        assert!(r.due(t0));
+        r.started(t0);
+        assert!(!r.due(t0 + TICK));
+        assert!(!r.due(t0 + REDISCOVER - TICK));
+        assert!(r.due(t0 + REDISCOVER));
+    }
+
+    #[test]
+    fn a_lost_socket_is_looked_up_again_once_at_once() {
+        let t0 = Instant::now();
+        let mut r = Rediscover::default();
+        r.started(t0);
+        r.read_ok();
+        r.read_failed();
+        let t1 = t0 + TICK;
+        assert!(r.due(t1), "the next tick looks again");
+        r.started(t1);
+        // The new socket cannot be read either: wait out the delay.
+        r.read_failed();
+        assert!(!r.due(t1 + TICK));
+        assert!(!r.due(t1 + REDISCOVER - TICK));
+        assert!(r.due(t1 + REDISCOVER));
+        r.started(t1 + REDISCOVER);
+        r.read_failed();
+        assert!(
+            r.due(t1 + REDISCOVER + TICK),
+            "a fresh lookup may retry once"
+        );
+        // After a successful read a later loss retries at once again.
+        r.started(t1 + REDISCOVER + TICK);
+        r.read_ok();
+        r.read_failed();
+        assert!(r.due(t1 + REDISCOVER + TICK * 2));
     }
 }

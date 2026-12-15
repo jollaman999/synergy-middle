@@ -18,9 +18,22 @@ pub const LISTEN_HELP: &str =
     "Where the local Synergy client connects, as IP:PORT. Point the client's server address here.";
 pub const POLLING_RATE_HELP: &str = "Most cursor moves per second passed to the client. \
      Of the moves in between only the newest is sent.";
-/// Keep in step with the timing constants in `adapt`.
-pub const ADAPTIVE_HELP: &str = "Measures the backlog every 100 ms and decides every 5 s: \
-     drops one step when moves pile up, rises one step after a quiet stretch.";
+/// Describes adaptive mode with the numbers `adapt` actually uses.
+pub fn adaptive_help() -> String {
+    use crate::adapt::{BUSY_WINDOWS_DOWN, CLEAN_WINDOWS_UP, HOLD, MIN_ACTIVE, TICK, WINDOW};
+    format!(
+        "Finds the Synergy client and the desktop it feeds by itself (Linux). Measures the \
+         backlog every {} ms and decides every {} s once the cursor moved for {} s: {} busy \
+         decisions in a row drop one step, {} quiet ones raise one step, and a new rate stays \
+         for at least {} s.",
+        TICK.as_millis(),
+        WINDOW.as_secs(),
+        MIN_ACTIVE.as_secs(),
+        BUSY_WINDOWS_DOWN,
+        CLEAN_WINDOWS_UP,
+        HOLD.as_secs()
+    )
+}
 pub const FIXED_HELP: &str = "Always uses polling_rate.";
 pub const RANGE_HELP: &str = "The range adaptive mode moves within.";
 pub const SAVED: &str = "Saved - applied by the running relay within a second";
@@ -258,10 +271,10 @@ impl SettingsApp {
                     ui.selectable_value(&mut form.mode, m, m.as_str());
                 }
             });
-        ui.weak(match form.mode {
-            Mode::Adaptive => ADAPTIVE_HELP,
-            Mode::Fixed => FIXED_HELP,
-        });
+        match form.mode {
+            Mode::Adaptive => ui.weak(adaptive_help()),
+            Mode::Fixed => ui.weak(FIXED_HELP),
+        };
         ui.add_space(6.0);
 
         ui.strong("polling_rate");

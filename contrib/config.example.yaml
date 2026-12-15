@@ -20,10 +20,14 @@ listen: 127.0.0.1:24800
 # The starting rate in adaptive mode; the rate used in fixed mode.
 polling_rate: 1000
 
-# adaptive: follow how well the desktop keeps up (Linux only). The backlog of
-#   cursor moves is measured every 100 ms and judged every 5 s. If moves pile
-#   up, the rate drops one step right away; after 15 s without any backlog it
-#   rises one step.
+# adaptive: follow how well the desktop keeps up (Linux only). The Synergy
+#   client and the Wayland compositor or X server it talks to are found
+#   automatically. Moves the desktop has not taken yet are counted every
+#   100 ms and judged every 5 s, if the cursor moved in at least 30 of those
+#   samples (3 s). A window is busy when moves piled up in 10% or more of
+#   them; 2 busy windows in a row drop the rate one step, 3 windows in a row
+#   without any backlog raise it one step. After a change the rate stays for
+#   at least 30 s.
 # fixed: always use polling_rate (the only mode on Windows).
 mode: adaptive
 

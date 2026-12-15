@@ -46,17 +46,23 @@ Turning it off made the pointer speed the same at every polling rate.
 - Client to server: copied unchanged.
 - A burst that arrives after a network stall collapses to its newest move, so
   the cursor jumps to where it should be instead of replaying the backlog.
-- Adaptive mode (default): every 100 ms the relay reads the unread bytes
-  (Recv-Q) on gnome-shell's end of the client's libei socket. It finds that
-  socket with `ss -xp` once per connection and then asks the kernel for that
-  one socket through NETLINK_SOCK_DIAG, so polling stays cheap.
+- Adaptive mode (default on Linux): every 100 ms the relay reads the unread
+  bytes (Recv-Q) on the desktop's end of the client's input socket: the Wayland
+  compositor's end of the libei socket, or without libei the X server's end of
+  the client's X connection. Nothing has to be configured: the client is found
+  from its TCP connection to the listen port, and the desktop from the process
+  listening on `$XDG_RUNTIME_DIR/wayland-N` or `/tmp/.X11-unix/XN`, through
+  NETLINK_SOCK_DIAG and /proc (no `ss`, no extra privileges). After that only
+  those sockets are queried, so polling stays cheap.
   A changing rate is itself visible as uneven motion, so the rate changes
   rarely and in fixed steps (125, 250, 500, 1000, 2000, 4000, 8000 Hz, limited
-  by `min_polling_rate` and `max_polling_rate`). Once per 5 s window, counting
-  only samples taken while the cursor was moving: a backlog in 10% or more of
-  them moves one step lower; three windows in a row with no backlog move one
-  step higher. Windows with little movement change nothing. Each change is
-  logged.
+  by `min_polling_rate` and `max_polling_rate`). Once per 5 s window, and only
+  if the cursor moved in at least 30 samples (3 s) of it: a window is busy
+  when 10% or more of the moving samples saw a backlog. Two busy windows in a
+  row move one step lower, three windows in a row with no backlog move one
+  step higher, and after a change the rate holds for 30 s. Windows with little
+  movement change nothing. Each change, and each change of the watched client
+  or desktop, is logged.
 - Every minute it logs how many moves came in and went out and the current
   rate.
 

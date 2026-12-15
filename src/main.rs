@@ -144,16 +144,15 @@ fn main() -> ExitCode {
         cfg.polling_rate
     );
     if cfg.mode == Mode::Adaptive {
-        let (client_process, compositor) = ("synergy-core", "gnome-shell");
         eprintln!(
-            "adapting in steps between {}Hz and {}Hz from the {} backlog of {}",
-            cfg.min_polling_rate, cfg.max_polling_rate, compositor, client_process
+            "adapting in steps between {}Hz and {}Hz",
+            cfg.min_polling_rate, cfg.max_polling_rate
         );
         adapt::spawn(
             Arc::clone(&interval_us),
             Arc::clone(&moves_in),
             Controller::new(cfg.min_polling_rate, cfg.max_polling_rate, cfg.polling_rate),
-            Probe::new(client_process, compositor),
+            Probe::new(cfg.listen),
         );
     }
 
