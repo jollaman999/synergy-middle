@@ -175,8 +175,21 @@ cargo build --release
 ./install.sh
 ```
 
-`scripts/build-release.sh` 는 docker 로 Linux 와 Windows 릴리즈 압축 파일을
-`dist/` 에 만듭니다.
+`Makefile` 이 같은 단계를 묶어 둡니다. `make` 만 치면 대상 목록이 나옵니다.
+
+```sh
+make test
+make install        # cargo build --release 뒤 ./install.sh
+make release        # dist/ 에 Linux 와 Windows 압축 파일
+```
+
+`make release` 는 `scripts/build-release.sh` 를 돌리고, 이 스크립트는 docker 로
+`Dockerfile`(BuildKit)에서 두 바이너리를 빌드합니다. 바이너리만 꺼내려면:
+
+```sh
+docker build --target linux -o dist/out .     # dist/out/synergy-middle
+docker build --target windows -o dist/out .   # dist/out/synergy-middle.exe
+```
 
 ## 설정
 

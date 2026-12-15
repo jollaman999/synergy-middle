@@ -196,8 +196,21 @@ cargo build --release
 ./install.sh
 ```
 
-`scripts/build-release.sh` builds the Linux and Windows release archives in
-`dist/` with docker.
+The `Makefile` wraps the same steps; `make` lists the targets:
+
+```sh
+make test
+make install        # cargo build --release, then ./install.sh
+make release        # Linux and Windows archives in dist/
+```
+
+`make release` runs `scripts/build-release.sh`, which builds both binaries
+with docker from the `Dockerfile` (BuildKit). To take out only a binary:
+
+```sh
+docker build --target linux -o dist/out .     # dist/out/synergy-middle
+docker build --target windows -o dist/out .   # dist/out/synergy-middle.exe
+```
 
 ## Configuration
 

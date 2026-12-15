@@ -1,6 +1,7 @@
 //! Puts the git commit the program is built from in `SYNERGY_MIDDLE_COMMIT`
-//! for the info window: `git rev-parse --short HEAD`, or "unknown" where
-//! git or the repository is not there.
+//! for the info window: the `SYNERGY_MIDDLE_COMMIT` environment variable
+//! when set (the Dockerfile passes it in, as the build there has no .git),
+//! else `git rev-parse --short HEAD`, else "unknown".
 
 use std::path::Path;
 use std::process::Command;
@@ -15,6 +16,14 @@ fn git(args: &[&str]) -> Option<String> {
 }
 
 fn main() {
+    println!("cargo:rerun-if-env-changed=SYNERGY_MIDDLE_COMMIT");
+    let given = std::env::var("SYNERGY_MIDDLE_COMMIT")
+        .ok()
+        .filter(|c| !c.is_empty());
+    if let Some(commit) = given {
+        println!("cargo:rustc-env=SYNERGY_MIDDLE_COMMIT={commit}");
+        return;
+    }
     let commit = git(&["rev-parse", "--short", "HEAD"]);
     println!(
         "cargo:rustc-env=SYNERGY_MIDDLE_COMMIT={}",
