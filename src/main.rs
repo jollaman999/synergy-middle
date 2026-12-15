@@ -6,6 +6,7 @@ use std::process::ExitCode;
 use synergy_middle::app::{self, Options};
 use synergy_middle::config::{self, RawConfig};
 use synergy_middle::i18n;
+use synergy_middle::info_ui;
 use synergy_middle::settings_ui;
 
 const USAGE: &str = "\
@@ -36,6 +37,8 @@ Rates are in Hz: 125, 250, 500, 1000, 2000, 4000 or 8000.
                              zh-TW, de, fr or es (default auto)
   --no-tray                  run without a tray icon
   --settings                 open the settings window
+  --info                     open the info window: version and what the
+                             running relay is doing
   --version                  print the version
   --help                     print this help";
 
@@ -44,6 +47,7 @@ struct Args {
     cli: RawConfig,
     config: Option<PathBuf>,
     settings: bool,
+    info: bool,
     no_tray: bool,
     trace: Option<PathBuf>,
 }
@@ -94,10 +98,16 @@ fn parse_args(argv: impl IntoIterator<Item = String>) -> Result<Args, Exit> {
             }
             "--no-tray" => out.no_tray = true,
             "--settings" => out.settings = true,
+            "--info" => out.info = true,
             "-V" | "--version" => return Err(Exit::Version),
             "-h" | "--help" => return Err(Exit::Help),
             _ => return Err(Exit::Usage(format!("unknown option {flag}"))),
         }
+    }
+    if out.settings && out.info {
+        return Err(Exit::Usage(
+            "--settings and --info open different windows: give one".into(),
+        ));
     }
     Ok(out)
 }
@@ -128,6 +138,9 @@ fn main() -> ExitCode {
         };
         let from_relay = std::env::var_os(settings_ui::FROM_RELAY_ENV).is_some();
         return settings_ui::run(&path, from_relay);
+    }
+    if args.info {
+        return info_ui::run(args.config.or_else(config::default_path).as_deref());
     }
     app::run(Options {
         cli: args.cli,
@@ -190,12 +203,19 @@ mod tests {
                 },
                 config: Some(PathBuf::from("c.yaml")),
                 settings: false,
+                info: false,
                 no_tray: true,
                 trace: Some(PathBuf::from("t.tsv")),
             }
         );
         assert!(parse(&["--settings"]).unwrap().settings);
         assert!(!parse(&["--settings"]).unwrap().no_tray);
+        let info = parse(&["--info"]).unwrap();
+        assert!(info.info && !info.settings);
+        match parse(&["--settings", "--info"]) {
+            Err(Exit::Usage(e)) => assert!(e.contains("give one"), "{e}"),
+            other => panic!("{other:?}"),
+        }
     }
 
     #[test]
@@ -208,6 +228,7 @@ mod tests {
             &["--smoothing", "true", "--smoothing", "true"],
             &["--clipboard", "false", "--clipboard", "false"],
             &["--language", "ko", "--language", "ja"],
+            &["--info", "--info"],
         ] {
             match parse(args) {
                 Err(Exit::Usage(e)) => assert!(e.contains("more than once"), "{e}"),

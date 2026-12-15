@@ -1,5 +1,5 @@
 //! The tray icon: shows how the relay is doing and offers the settings
-//! window, the trace, reconnecting the clipboard and Quit.
+//! window, the info window, the trace, reconnecting the clipboard and Quit.
 //!
 //! Linux tries a StatusNotifierItem first (KDE, GNOME with the AppIndicator
 //! extension, XFCE and others with an SNI host), then the older XEmbed
@@ -136,6 +136,7 @@ impl TrayStatus {
             MenuEntry::Status(self.menu_line()),
             MenuEntry::Separator,
             MenuEntry::Settings,
+            MenuEntry::Info,
             MenuEntry::Trace {
                 checked: self.trace.is_some(),
             },
@@ -196,6 +197,7 @@ pub enum MenuEntry {
     Status(String),
     Separator,
     Settings,
+    Info,
     /// "Record trace", checked while a trace is recorded.
     Trace {
         checked: bool,
@@ -209,6 +211,7 @@ pub enum MenuEntry {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrayAction {
     OpenSettings,
+    OpenInfo,
     /// Start recording a trace, or stop the one being recorded.
     ToggleTrace,
     /// Open the desktop clipboard again after it stopped.
@@ -552,6 +555,7 @@ mod tests {
                 Status("Connected · 1000 Hz".into()),
                 Separator,
                 Settings,
+                Info,
                 Trace { checked: false },
                 Separator,
                 Quit
@@ -571,6 +575,7 @@ mod tests {
                 Status("Connected · 1000 Hz".into()),
                 Separator,
                 Settings,
+                Info,
                 Trace { checked: true },
                 Separator,
                 Quit
@@ -656,6 +661,7 @@ mod tests {
                 Status("Connected · 1000 Hz".into()),
                 Separator,
                 Settings,
+                Info,
                 Trace { checked: false },
             ];
             if offered {

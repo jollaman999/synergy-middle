@@ -245,7 +245,7 @@ fn without_trace_nothing_is_written() {
     assert!(
         written
             .iter()
-            .all(|n| n == "synergy-middle.log" || n == "instance.lock"),
+            .all(|n| ["synergy-middle.log", "instance.lock", "status.json"].contains(&n.as_str())),
         "written to the state dir: {written:?}"
     );
 }

@@ -106,6 +106,7 @@ impl ksni::Tray for Item {
                 .into(),
                 MenuEntry::Separator => MenuItem::Separator,
                 MenuEntry::Settings => action(Key::MenuSettings, TrayAction::OpenSettings),
+                MenuEntry::Info => action(Key::MenuInfo, TrayAction::OpenInfo),
                 MenuEntry::Trace { checked } => CheckmarkItem {
                     label: escape_label(self.status.text(Key::MenuTrace)),
                     checked,

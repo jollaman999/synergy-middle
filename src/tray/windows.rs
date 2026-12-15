@@ -28,6 +28,7 @@ const ICON_SIZE: u32 = 16;
 /// NOTIFYICONDATAW.szTip holds 128 UTF-16 units including the terminator.
 const TOOLTIP_MAX: usize = 127;
 const SETTINGS_ID: &str = "synergy-middle-settings";
+const INFO_ID: &str = "synergy-middle-info";
 const QUIT_ID: &str = "synergy-middle-quit";
 const TRACE_ID: &str = "synergy-middle-trace";
 const RECONNECT_ID: &str = "synergy-middle-reconnect-clipboard";
@@ -112,6 +113,7 @@ fn build_menu(status: &TrayStatus) -> Result<Menu, String> {
             }
             MenuEntry::Separator => menu.append(&PredefinedMenuItem::separator()),
             MenuEntry::Settings => menu.append(&action(SETTINGS_ID, Key::MenuSettings)),
+            MenuEntry::Info => menu.append(&action(INFO_ID, Key::MenuInfo)),
             MenuEntry::Trace { checked } => menu.append(&CheckMenuItem::with_id(
                 TRACE_ID,
                 escape_label(status.text(Key::MenuTrace)),
@@ -198,6 +200,8 @@ fn run(
     MenuEvent::set_event_handler(Some(Arc::new(move |event: MenuEvent| {
         let action = if event.id == SETTINGS_ID {
             TrayAction::OpenSettings
+        } else if event.id == INFO_ID {
+            TrayAction::OpenInfo
         } else if event.id == TRACE_ID {
             TrayAction::ToggleTrace
         } else if event.id == RECONNECT_ID {

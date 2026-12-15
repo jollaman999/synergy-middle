@@ -1,0 +1,723 @@
+//! The info window: the program's version and what the running relay is
+//! doing, read from `status.json` (see `status_file`) every `READ_EVERY`.
+//!
+//! Like the settings window it is a process of its own, one at a time
+//! (`LOCK` in the state folder), drawn with egui in the language the tray
+//! shows. No paths are shown: they belong in the log.
+
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitCode, Stdio};
+use std::time::{Duration, Instant, SystemTime};
+
+use eframe::egui;
+
+use crate::clipboard::ClipState;
+use crate::config::{self, Mode};
+use crate::i18n::{self, Key, Lang, fill};
+use crate::i18n_font;
+use crate::instance::{self, Hold};
+use crate::settings_ui;
+use crate::status_file::{self, Found, Snapshot};
+use crate::tray::{APP_NAME, State};
+
+/// The command line option that opens the window.
+pub const FLAG: &str = "--info";
+
+/// The application name eframe runs the window under. The title bar shows
+/// `Key::InfoWindowTitle` in the window's language.
+pub const TITLE: &str = "synergy-middle info";
+
+/// Held by the open info window, in the state folder.
+pub const LOCK: &str = instance::INFO;
+
+/// How often `status.json` is read.
+pub const READ_EVERY: Duration = Duration::from_millis(500);
+
+/// The window's inner size; what does not fit scrolls.
+pub const WINDOW_SIZE: [f32; 2] = [520.0, 560.0];
+
+pub const REPOSITORY: &str = "https://github.com/jollaman999/synergy-middle";
+
+/// The git commit the program was built from, "unknown" without git.
+pub const COMMIT: &str = env!("SYNERGY_MIDDLE_COMMIT");
+
+/// Width of the column of names, the same in both sections.
+const LABEL_WIDTH: f32 = 150.0;
+const COLUMN_GAP: f32 = 14.0;
+
+pub struct InfoApp {
+    /// None in unit tests, which set what is found themselves.
+    status_path: Option<PathBuf>,
+    found: Found,
+    next_read: Instant,
+    /// The language while no relay runs: the config file's, or the system's.
+    fallback: Lang,
+    /// The language the window is drawn in: the relay's, or English when no
+    /// font for it was found.
+    lang: Lang,
+    /// The language the fonts were last set up for.
+    fonts_for: Option<Lang>,
+    styled: bool,
+    /// Height the content left free in its view in the last frame; below 0
+    /// it scrolls.
+    spare: f32,
+}
+
+impl InfoApp {
+    /// A window reading `status_path`, in `fallback` while no relay runs.
+    pub fn new(status_path: Option<PathBuf>, fallback: Lang) -> Self {
+        let mut app = InfoApp {
+            status_path,
+            found: Found::NotRunning,
+            next_read: Instant::now(),
+            fallback,
+            lang: Lang::En,
+            fonts_for: None,
+            styled: false,
+            spare: 0.0,
+        };
+        app.poll(Instant::now());
+        app
+    }
+
+    /// A window showing `found` and reading nothing.
+    pub fn showing(found: Found, fallback: Lang) -> Self {
+        let mut app = InfoApp::new(None, fallback);
+        app.found = found;
+        app
+    }
+
+    /// The language the window is drawn in.
+    pub fn lang(&self) -> Lang {
+        self.lang
+    }
+
+    pub fn found(&self) -> &Found {
+        &self.found
+    }
+
+    /// Reads `status.json` again when it is time.
+    pub fn poll(&mut self, now: Instant) {
+        if now < self.next_read {
+            return;
+        }
+        self.next_read = now + READ_EVERY;
+        if let Some(p) = &self.status_path {
+            self.found = status_file::read(p, status_file::alive);
+        }
+    }
+
+    fn wanted_lang(&self) -> Lang {
+        match &self.found {
+            Found::Running(s) => s.lang,
+            Found::NotRunning | Found::Unreadable(_) => self.fallback,
+        }
+    }
+
+    /// Gives the window the fonts of the relay's language when that
+    /// changed, and draws it in that language from then on.
+    fn follow_language(&mut self, ctx: &egui::Context) {
+        let wanted = self.wanted_lang();
+        if self.fonts_for == Some(wanted) {
+            return;
+        }
+        let got = i18n_font::install_fonts(ctx, wanted);
+        self.fonts_for = Some(wanted);
+        self.lang = got.shown;
+        i18n::set(self.lang);
+        ctx.send_viewport_cmd(egui::ViewportCommand::Title(
+            Key::InfoWindowTitle.text(self.lang).to_string(),
+        ));
+        ctx.request_repaint();
+    }
+
+    fn draw(&self, ui: &mut egui::Ui, now_unix: u64) {
+        let lang = self.lang;
+        let t = |k: Key| k.text(lang);
+        section(ui, t(Key::SectionProgram), |ui| {
+            rows(ui, "program", |ui, w| {
+                row(ui, w, t(Key::InfoName), &[APP_NAME.into()]);
+                row(
+                    ui,
+                    w,
+                    t(Key::InfoVersion),
+                    &[env!("CARGO_PKG_VERSION").into()],
+                );
+                row(ui, w, t(Key::InfoCommit), &[COMMIT.into()]);
+                row(
+                    ui,
+                    w,
+                    t(Key::InfoLicense),
+                    &[env!("CARGO_PKG_LICENSE").into()],
+                );
+                ui.vertical(|ui| ui.label(t(Key::InfoSource)));
+                let link = ui.vertical(|ui| ui.link(REPOSITORY)).inner;
+                if link.on_hover_text(REPOSITORY).clicked() {
+                    open_url(REPOSITORY);
+                }
+                ui.end_row();
+            });
+        });
+        section(ui, t(Key::SectionRelay), |ui| match &self.found {
+            Found::NotRunning => {
+                ui.add(egui::Label::new(egui::RichText::new(t(Key::InfoNotRunning)).weak()).wrap());
+            }
+            Found::Unreadable(why) => {
+                ui.add(egui::Label::new(t(Key::InfoUnreadable)).wrap())
+                    .on_hover_text(why);
+            }
+            Found::Running(s) => {
+                rows(ui, "relay", |ui, w| relay_rows(ui, w, s, lang, now_unix));
+            }
+        });
+    }
+}
+
+/// The rows about the running relay.
+fn relay_rows(ui: &mut egui::Ui, w: f32, s: &Snapshot, lang: Lang, now_unix: u64) {
+    let t = |k: Key| k.text(lang);
+    let state = egui::RichText::new(s.state.label(lang));
+    let state = match s.state {
+        State::ConfigError | State::UpstreamUnreachable => state.color(ui.visuals().error_fg_color),
+        State::WaitingForClient | State::Connected => state,
+    };
+    row(ui, w, t(Key::InfoState), &[state]);
+    if let Some(e) = &s.error {
+        let e = egui::RichText::new(e).color(ui.visuals().error_fg_color);
+        row(ui, w, t(Key::InfoError), &[e]);
+    }
+    row(ui, w, t(Key::InfoRate), &[rate_line(s).into()]);
+    row(ui, w, "listen", &[s.listen.as_str().into()]);
+    row(ui, w, "upstream", &[s.upstream.as_str().into()]);
+    let clients: Vec<egui::RichText> = if s.clients.is_empty() {
+        vec![egui::RichText::new(t(Key::InfoNoClients)).weak()]
+    } else {
+        s.clients
+            .iter()
+            .map(|c| match &c.process {
+                Some(p) => format!("{p}  {}", c.address).into(),
+                None => c.address.as_str().into(),
+            })
+            .collect()
+    };
+    row(ui, w, t(Key::InfoClients), &clients);
+    if let Some(signal) = &s.signal {
+        row(ui, w, t(Key::InfoSignal), &[signal.as_str().into()]);
+    }
+    if let Some(clip) = &s.clipboard {
+        row(
+            ui,
+            w,
+            t(Key::SectionClipboard),
+            &[clipboard_text(lang, clip).into()],
+        );
+    }
+    let priority = s.thread_priority.as_deref().unwrap_or("-");
+    row(ui, w, t(Key::InfoThreadPriority), &[priority.into()]);
+    if let Some(client) = &s.client_priority {
+        row(ui, w, t(Key::InfoClientPriority), &[client.as_str().into()]);
+    }
+    if !s.started.is_empty() {
+        row(ui, w, t(Key::InfoStarted), &[s.started.as_str().into()]);
+    }
+    let up = status_file::uptime(now_unix.saturating_sub(s.started_unix));
+    row(ui, w, t(Key::InfoUptime), &[up.into()]);
+}
+
+/// "1000 Hz · adaptive 250-2000 Hz" or "1000 Hz · fixed".
+pub fn rate_line(s: &Snapshot) -> String {
+    match s.mode {
+        Mode::Adaptive => format!(
+            "{} Hz · adaptive {}-{} Hz",
+            s.polling_rate_hz, s.min_polling_rate, s.max_polling_rate
+        ),
+        Mode::Fixed => format!("{} Hz · fixed", s.polling_rate_hz),
+    }
+}
+
+/// The clipboard state in `lang`; reasons stay in English.
+pub fn clipboard_text(lang: Lang, clip: &ClipState) -> String {
+    let (key, why) = match clip {
+        ClipState::Off => (Key::InfoClipOff, None),
+        ClipState::Opening => (Key::InfoClipOpening, None),
+        ClipState::WaitingForPermission => (Key::InfoClipWaiting, None),
+        ClipState::Ready => (Key::InfoClipReady, None),
+        ClipState::Reconnecting(why) => (Key::InfoClipReconnecting, Some(why)),
+        ClipState::Stopped(why) => (Key::InfoClipStopped, Some(why)),
+    };
+    match why {
+        Some(why) => fill(key.text(lang), &[("why", why)]),
+        None => key.text(lang).to_string(),
+    }
+}
+
+/// A titled group.
+fn section(ui: &mut egui::Ui, title: &str, add: impl FnOnce(&mut egui::Ui)) {
+    ui.add_space(4.0);
+    ui.label(egui::RichText::new(title).strong());
+    egui::Frame::group(ui.style())
+        .inner_margin(egui::Margin::symmetric(12, 8))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            add(ui);
+        });
+}
+
+/// A grid of names and values. `add` gets the width left for the values.
+fn rows(ui: &mut egui::Ui, id: &str, add: impl FnOnce(&mut egui::Ui, f32)) {
+    let width = ui.available_width() - LABEL_WIDTH - COLUMN_GAP;
+    egui::Grid::new(id)
+        .num_columns(2)
+        .min_col_width(LABEL_WIDTH)
+        .spacing([COLUMN_GAP, 6.0])
+        .show(ui, |ui| add(ui, width));
+}
+
+/// A name and its value, one line each in `lines`, wrapped to `width`.
+fn row(ui: &mut egui::Ui, width: f32, name: &str, lines: &[egui::RichText]) {
+    ui.vertical(|ui| ui.label(name));
+    ui.vertical(|ui| {
+        ui.set_width(width);
+        for line in lines {
+            ui.add(egui::Label::new(line.clone()).wrap());
+        }
+    });
+    ui.end_row();
+}
+
+/// Opens `url` in the desktop's browser. eframe is built without its own
+/// link opener, so egui's links do nothing by themselves.
+fn open_url(url: &str) {
+    #[cfg(windows)]
+    let mut cmd = {
+        let mut c = Command::new("rundll32");
+        c.arg("url.dll,FileProtocolHandler");
+        c
+    };
+    #[cfg(not(windows))]
+    let mut cmd = Command::new("xdg-open");
+    match cmd
+        .arg(url)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .spawn()
+    {
+        Ok(mut child) => {
+            std::thread::spawn(move || {
+                let _ = child.wait();
+            });
+        }
+        Err(e) => eprintln!("info: cannot open {url}: {e}"),
+    }
+}
+
+fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+/// Lays out the whole window in `ui`. Esc closes it.
+pub fn layout(app: &mut InfoApp, ui: &mut egui::Ui) {
+    if !app.styled {
+        settings_ui::style(ui.ctx());
+        #[cfg(target_os = "linux")]
+        settings_ui::system_theme::follow(ui.ctx().clone());
+        app.styled = true;
+        ui.ctx().request_repaint();
+    }
+    app.follow_language(ui.ctx());
+    if ui
+        .ctx()
+        .input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+    {
+        ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+    }
+    let now = unix_now();
+    egui::CentralPanel::default().show(ui, |ui| {
+        let view = ui.available_height();
+        let out = egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show(ui, |ui| app.draw(ui, now));
+        app.spare = view - out.content_size.y;
+    });
+}
+
+impl eframe::App for InfoApp {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        self.poll(Instant::now());
+        ui.ctx().request_repaint_after(READ_EVERY);
+        layout(self, ui);
+    }
+}
+
+pub fn native_options() -> eframe::NativeOptions {
+    eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_title(TITLE)
+            .with_inner_size(WINDOW_SIZE)
+            .with_icon(settings_ui::window_icon()),
+        ..Default::default()
+    }
+}
+
+/// The language while no relay runs: `language` in `config`, else the
+/// system's.
+fn fallback_language(config: Option<&Path>) -> Lang {
+    config
+        .filter(|p| p.exists())
+        .and_then(|p| config::load(p).ok())
+        .and_then(|raw| raw.language)
+        .unwrap_or_default()
+        .resolve()
+}
+
+/// Opens the info window and returns when it closes. While another info
+/// window is open it exits at once with 0. `config` gives the language
+/// while no relay runs.
+pub fn run(config: Option<&Path>) -> ExitCode {
+    let _instance = match instance::hold_named(LOCK) {
+        Hold::Held(f) => Some(f),
+        Hold::Taken => {
+            eprintln!(
+                "the info window is already open (another one holds {}); exiting",
+                instance::shown(LOCK)
+            );
+            return ExitCode::SUCCESS;
+        }
+        Hold::Unknown(e) => {
+            eprintln!("cannot tell whether the info window is already open ({e}); opening");
+            None
+        }
+    };
+    let fallback = fallback_language(config);
+    // As the settings window does: GNOME draws no frame around Wayland
+    // windows, so there the window opens through Xwayland.
+    let wayland = std::env::var_os("WAYLAND_DISPLAY");
+    let x11 = std::env::var_os("DISPLAY").is_some_and(|d| !d.is_empty());
+    let desktop = std::env::var("XDG_CURRENT_DESKTOP").ok();
+    let via_x11 = cfg!(target_os = "linux")
+        && wayland.is_some()
+        && settings_ui::prefer_x11(desktop.as_deref(), x11);
+    if via_x11 {
+        // SAFETY: no other thread exists yet in this process.
+        unsafe { std::env::remove_var("WAYLAND_DISPLAY") };
+    }
+    let mut result = open(fallback);
+    if let (Err(e), true) = (&result, via_x11) {
+        eprintln!("cannot open the info window through X11 ({e}), trying Wayland");
+        if let Some(w) = &wayland {
+            // SAFETY: the failed window left no threads behind that read the environment.
+            unsafe { std::env::set_var("WAYLAND_DISPLAY", w) };
+        }
+        result = open(fallback);
+    }
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("cannot open the info window: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn open(fallback: Lang) -> Result<(), String> {
+    let app = InfoApp::new(status_file::path(), fallback);
+    eframe::run_native(TITLE, native_options(), Box::new(|_| Ok(Box::new(app))))
+        .map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::status_file::Client;
+
+    /// A text drawn, where it is, and the part of the window it may show in.
+    type Drawn = Vec<(String, egui::Rect, egui::Rect)>;
+
+    /// Runs the frames the window takes to settle in a window of
+    /// `WINDOW_SIZE` without a screen, and gives what the last one drew.
+    fn texts(app: &mut InfoApp) -> Drawn {
+        fn walk(s: &egui::Shape, clip: egui::Rect, out: &mut Drawn) {
+            match s {
+                egui::Shape::Vec(v) => v.iter().for_each(|s| walk(s, clip, out)),
+                egui::Shape::Text(t) => out.push((
+                    t.galley.text().to_string(),
+                    t.galley.rect.translate(t.pos.to_vec2()),
+                    clip,
+                )),
+                _ => {}
+            }
+        }
+        let ctx = egui::Context::default();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, WINDOW_SIZE.into());
+        let mut out = Vec::new();
+        for _ in 0..3 {
+            let input = egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            };
+            let mut full = ctx.run_ui(input, |ui| layout(app, ui));
+            full.textures_delta.clear();
+            out.clear();
+            for c in &full.shapes {
+                walk(&c.shape, c.clip_rect.intersect(screen), &mut out);
+            }
+        }
+        out
+    }
+
+    fn one_line(t: &str) -> String {
+        t.split_whitespace().collect::<Vec<_>>().join(" ")
+    }
+
+    fn drawn(shown: &Drawn, want: &str) -> bool {
+        shown.iter().any(|(t, ..)| one_line(t) == one_line(want))
+    }
+
+    fn snapshot(lang: Lang) -> Snapshot {
+        Snapshot {
+            pid: 1,
+            version: "0.3.0".into(),
+            lang,
+            started: "2026-12-16 09:30:05".into(),
+            started_unix: unix_now() - 3_725,
+            state: State::Connected,
+            error: None,
+            polling_rate_hz: 1000,
+            mode: Mode::Adaptive,
+            min_polling_rate: 250,
+            max_polling_rate: 2000,
+            listen: "127.0.0.1:24800".into(),
+            upstream: "192.0.2.10:24800".into(),
+            signal: Some("synergyc[12345] -> kwin_wayland[1234] via libei, 1 socket".into()),
+            clipboard: Some(ClipState::WaitingForPermission),
+            thread_priority: Some("nice -15 (rtkit; realtime refused: not permitted)".into()),
+            client_priority: Some("synergy-core[784072] 12 threads nice -15".into()),
+            clients: vec![Client {
+                address: "127.0.0.1:51234".into(),
+                process: Some("synergyc[12345]".into()),
+            }],
+        }
+    }
+
+    /// The window is drawn in `lang` where this machine has a font for it.
+    fn assert_drawn_in(app: &InfoApp, lang: Lang) {
+        if !lang.needs_cjk_font() || i18n_font::find(lang).is_some() {
+            assert_eq!(app.lang(), lang);
+        } else {
+            assert_eq!(app.lang(), Lang::En, "no font for {lang:?}");
+        }
+    }
+
+    /// Every text of `want` is drawn and nothing drawn is cut off.
+    fn assert_all_in_view(shown: &Drawn, want: &[&str]) {
+        for want in want {
+            assert!(drawn(shown, want), "{want:?} not drawn");
+        }
+        for (text, rect, visible) in shown {
+            assert!(
+                visible.contains_rect(rect.shrink(0.5)),
+                "{text:?} at {rect:?} is cut off by {visible:?}"
+            );
+        }
+    }
+
+    fn labels(lang: Lang) -> Vec<&'static str> {
+        let t = |k: Key| k.text(lang);
+        vec![
+            t(Key::SectionProgram),
+            t(Key::InfoName),
+            APP_NAME,
+            t(Key::InfoVersion),
+            env!("CARGO_PKG_VERSION"),
+            t(Key::InfoCommit),
+            COMMIT,
+            t(Key::InfoLicense),
+            "Apache-2.0",
+            t(Key::InfoSource),
+            REPOSITORY,
+            t(Key::SectionRelay),
+        ]
+    }
+
+    #[test]
+    fn a_running_relay_fits_the_window_in_every_language() {
+        for lang in Lang::ALL {
+            let mut app = InfoApp::showing(Found::Running(snapshot(lang)), Lang::En);
+            let shown = texts(&mut app);
+            assert_drawn_in(&app, lang);
+            let lang = app.lang();
+            let t = |k: Key| k.text(lang);
+            let s = snapshot(lang);
+            let mut want = labels(lang);
+            let clip = clipboard_text(lang, s.clipboard.as_ref().unwrap());
+            want.extend([
+                t(Key::InfoState),
+                State::Connected.label(lang),
+                t(Key::InfoRate),
+                "1000 Hz · adaptive 250-2000 Hz",
+                "listen",
+                "127.0.0.1:24800",
+                "upstream",
+                "192.0.2.10:24800",
+                t(Key::InfoClients),
+                "synergyc[12345] 127.0.0.1:51234",
+                t(Key::InfoSignal),
+                s.signal.as_deref().unwrap(),
+                t(Key::SectionClipboard),
+                &clip,
+                t(Key::InfoThreadPriority),
+                s.thread_priority.as_deref().unwrap(),
+                t(Key::InfoStarted),
+                "2026-12-16 09:30:05",
+                t(Key::InfoUptime),
+            ]);
+            assert_all_in_view(&shown, &want);
+            assert!(
+                app.spare >= 0.0,
+                "{lang:?}: {} taller than the window",
+                -app.spare
+            );
+            let up = ["1:02:05", "1:02:06", "1:02:07"];
+            assert!(
+                up.iter().any(|u| drawn(&shown, u)),
+                "{lang:?}: no uptime near 1:02:05"
+            );
+            assert!(
+                !shown
+                    .iter()
+                    .any(|(t, ..)| t.contains('/') && !t.contains("://")),
+                "a path is shown"
+            );
+        }
+    }
+
+    #[test]
+    fn the_longest_status_still_fits_the_width() {
+        for lang in Lang::ALL {
+            let s = Snapshot {
+                state: State::ConfigError,
+                error: Some(
+                    "config.yaml: polling_rate must be one of 125, 250, 500, 1000, 2000, 4000, 8000, got 300".into(),
+                ),
+                clipboard: Some(ClipState::Reconnecting(
+                    "the portal session was closed by the desktop".into(),
+                )),
+                clients: vec![
+                    Client {
+                        address: "[2001:db8::1234:5678:9abc]:51234".into(),
+                        process: None,
+                    },
+                    Client {
+                        address: "127.0.0.1:51235".into(),
+                        process: Some("synergy-core[123456]".into()),
+                    },
+                ],
+                ..snapshot(lang)
+            };
+            let mut app = InfoApp::showing(Found::Running(s), Lang::En);
+            let shown = texts(&mut app);
+            let right = WINDOW_SIZE[0];
+            for (text, rect, _) in &shown {
+                assert!(
+                    rect.right() <= right,
+                    "{lang:?}: {text:?} at {rect:?} runs past the window"
+                );
+            }
+            let lang = app.lang();
+            assert!(drawn(&shown, Key::InfoError.text(lang)));
+            assert!(drawn(&shown, "[2001:db8::1234:5678:9abc]:51234"));
+        }
+    }
+
+    #[test]
+    fn without_a_relay_it_says_so() {
+        for lang in Lang::ALL {
+            let mut app = InfoApp::showing(Found::NotRunning, lang);
+            let shown = texts(&mut app);
+            assert_drawn_in(&app, lang);
+            let lang = app.lang();
+            let mut want = labels(lang);
+            want.push(Key::InfoNotRunning.text(lang));
+            assert_all_in_view(&shown, &want);
+            assert!(!drawn(&shown, Key::InfoState.text(lang)));
+
+            let mut app = InfoApp::showing(Found::Unreadable("x".into()), lang);
+            let shown = texts(&mut app);
+            assert!(drawn(&shown, Key::InfoUnreadable.text(app.lang())));
+        }
+    }
+
+    #[test]
+    fn the_window_follows_the_relays_language() {
+        let mut app = InfoApp::showing(Found::NotRunning, Lang::De);
+        texts(&mut app);
+        assert_eq!(app.lang(), Lang::De);
+        app.found = Found::Running(snapshot(Lang::Fr));
+        let shown = texts(&mut app);
+        assert_eq!(app.lang(), Lang::Fr);
+        assert!(drawn(&shown, "Relais"));
+    }
+
+    #[test]
+    fn rate_and_clipboard_lines() {
+        let s = snapshot(Lang::En);
+        assert_eq!(rate_line(&s), "1000 Hz · adaptive 250-2000 Hz");
+        let f = Snapshot {
+            mode: Mode::Fixed,
+            polling_rate_hz: 500,
+            ..s
+        };
+        assert_eq!(rate_line(&f), "500 Hz · fixed");
+        assert_eq!(clipboard_text(Lang::En, &ClipState::Ready), "Ready");
+        assert_eq!(
+            clipboard_text(Lang::Ko, &ClipState::Stopped("portal closed".into())),
+            "멈춤: portal closed"
+        );
+        assert_eq!(
+            clipboard_text(Lang::Fr, &ClipState::Reconnecting("x".into())),
+            "Reconnexion : x"
+        );
+    }
+
+    #[test]
+    fn the_status_file_is_read_every_half_second() {
+        let dir =
+            std::env::temp_dir().join(format!("synergy-middle-info-{}-poll", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join(status_file::FILE);
+        let mut app = InfoApp::new(Some(path.clone()), Lang::En);
+        assert_eq!(app.found(), &Found::NotRunning);
+        let s = Snapshot {
+            pid: std::process::id(),
+            ..snapshot(Lang::Ko)
+        };
+        status_file::write_atomic(&path, &s.to_json()).unwrap();
+        let t0 = Instant::now();
+        app.next_read = t0 + READ_EVERY;
+        app.poll(t0 + READ_EVERY / 2);
+        assert_eq!(app.found(), &Found::NotRunning, "not yet");
+        app.poll(t0 + READ_EVERY);
+        assert_eq!(app.found(), &Found::Running(s));
+        std::fs::remove_file(&path).unwrap();
+        app.poll(t0 + READ_EVERY * 2);
+        assert_eq!(app.found(), &Found::NotRunning);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_fallback_language_comes_from_the_config_file() {
+        let dir =
+            std::env::temp_dir().join(format!("synergy-middle-info-{}-lang", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.yaml");
+        std::fs::write(&path, "language: ja\n").unwrap();
+        assert_eq!(fallback_language(Some(&path)), Lang::Ja);
+        std::fs::write(&path, "language: [\n").unwrap();
+        assert_eq!(fallback_language(Some(&path)), i18n::detect());
+        assert_eq!(fallback_language(None), i18n::detect());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}

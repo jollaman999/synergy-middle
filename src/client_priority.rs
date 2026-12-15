@@ -51,6 +51,15 @@ fn log(line: String) {
     *last = Some(line);
 }
 
+/// What the last attempt on a client did, as logged without the
+/// "client priority: " in front, for the info window.
+pub fn last_line() -> Option<String> {
+    let last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    last.as_deref()
+        .and_then(|l| l.strip_prefix("client priority: "))
+        .map(str::to_string)
+}
+
 /// Keeps the client of one connection raised while it lives.
 pub struct Watch {
     #[cfg(target_os = "linux")]

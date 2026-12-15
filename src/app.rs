@@ -1,5 +1,6 @@
 //! The running relay: listens for the local Synergy client, relays it to the
-//! server, follows the config file while running and drives the tray.
+//! server, follows the config file while running, drives the tray and keeps
+//! `status.json` up to date for the info window.
 //!
 //! The settings in use sit behind a mutex that is only taken to copy them or
 //! to swap in new ones. The relay loop itself reads nothing but the
@@ -20,9 +21,11 @@ use crate::adapt::{self, Controller, Rates};
 use crate::clipboard::Hub;
 use crate::config::{self, Mode, RawConfig, Settings};
 use crate::i18n::{self, Choice, Lang};
+use crate::info_ui;
 use crate::instance::{self, Hold};
 use crate::relay;
 use crate::settings_ui;
+use crate::status_file::{self, Snapshot};
 use crate::trace::{self, TRACE};
 use crate::tray::{self, State, TrayAction, TrayStatus};
 
@@ -138,6 +141,9 @@ struct Shared {
     events: Sender<Event>,
     /// The clipboard thread; none on Windows.
     clip: Option<Hub>,
+    /// The clients relayed right now, by the number of their connection.
+    clients: Mutex<Vec<(u64, status_file::Client)>>,
+    next_client: AtomicU64,
 }
 
 impl Shared {
@@ -152,9 +158,55 @@ impl Shared {
     fn changed(&self) {
         let _ = self.events.send(Event::Connections);
     }
+
+    fn clients(&self) -> std::sync::MutexGuard<'_, Vec<(u64, status_file::Client)>> {
+        self.clients.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Adds a client at `address`; returns its number.
+    fn add_client(&self, address: String) -> u64 {
+        let id = self.next_client.fetch_add(1, Ordering::Relaxed);
+        self.clients().push((
+            id,
+            status_file::Client {
+                address,
+                process: None,
+            },
+        ));
+        id
+    }
+
+    fn remove_client(&self, id: u64) {
+        self.clients().retain(|(n, _)| *n != id);
+    }
 }
 
-fn serve_client(shared: &Shared, client: TcpStream, listen: SocketAddr) {
+/// Looks up, in a thread of its own, the process at the other end of the
+/// client connection `id` and names it in the client list. Only Linux can
+/// tell; a client of another user or on another machine stays unnamed.
+fn name_client(shared: &Arc<Shared>, id: u64, client: &TcpStream) {
+    if !cfg!(target_os = "linux") {
+        return;
+    }
+    let Ok(ends) = client
+        .local_addr()
+        .and_then(|ours| Ok((ours, client.peer_addr()?)))
+    else {
+        return;
+    };
+    let shared = Arc::clone(shared);
+    thread::spawn(move || {
+        let Ok(crate::detect::Peer::Local(p)) = crate::detect::peer(ends.0, ends.1) else {
+            return;
+        };
+        if let Some((_, c)) = shared.clients().iter_mut().find(|(n, _)| *n == id) {
+            c.process = Some(p.to_string());
+        }
+        shared.changed();
+    });
+}
+
+fn serve_client(shared: &Arc<Shared>, client: TcpStream, listen: SocketAddr) {
     let peer = client
         .peer_addr()
         .map(|a| a.to_string())
@@ -178,6 +230,8 @@ fn serve_client(shared: &Shared, client: TcpStream, listen: SocketAddr) {
     };
     shared.unreachable.store(false, Ordering::Relaxed);
     shared.sessions.fetch_add(1, Ordering::Relaxed);
+    let id = shared.add_client(peer.clone());
+    name_client(shared, id, &client);
     shared.changed();
     eprintln!("client {peer} connected to upstream {upstream} ({addr})");
     let _priority = crate::client_priority::watch(&client);
@@ -196,6 +250,7 @@ fn serve_client(shared: &Shared, client: TcpStream, listen: SocketAddr) {
         ),
         Err(e) => eprintln!("client {peer} ended: {e}"),
     }
+    shared.remove_client(id);
     shared.sessions.fetch_sub(1, Ordering::Relaxed);
     shared.changed();
 }
@@ -831,6 +886,40 @@ impl Relay {
         }
     }
 
+    /// What the info window shows, from the tray's `status`.
+    fn snapshot(&self, status: &TrayStatus, started: &Started) -> Snapshot {
+        let s = self.settings();
+        let config = self.watch.as_ref().map(|w| w.path.as_path());
+        Snapshot {
+            pid: std::process::id(),
+            version: env!("CARGO_PKG_VERSION").into(),
+            lang: status.lang,
+            started: started.local.clone(),
+            started_unix: started.unix,
+            state: status.state,
+            error: status
+                .last_error
+                .as_deref()
+                .map(|e| without_path(e, config)),
+            polling_rate_hz: status.polling_rate_hz,
+            mode: s.mode,
+            min_polling_rate: s.min_polling_rate,
+            max_polling_rate: s.max_polling_rate,
+            listen: s.listen.to_string(),
+            upstream: s.upstream,
+            signal: status.adaptive_signal.clone(),
+            clipboard: status.clipboard.clone(),
+            thread_priority: crate::rt::last_outcome().map(|o| o.to_string()),
+            client_priority: crate::client_priority::last_line(),
+            clients: self
+                .shared
+                .clients()
+                .iter()
+                .map(|(_, c)| c.clone())
+                .collect(),
+        }
+    }
+
     /// Shows the tray in the language `choice` stands for from now on.
     fn set_language(&mut self, choice: Choice) {
         let (lang, from) = shown_language(choice);
@@ -839,6 +928,40 @@ impl Relay {
         }
         self.lang = lang;
         i18n::set(lang);
+    }
+}
+
+/// `error` with the config file's path cut down to its name: the info
+/// window shows no paths, the log has them.
+fn without_path(error: &str, config: Option<&Path>) -> String {
+    let Some(path) = config else {
+        return error.to_string();
+    };
+    let name = path
+        .file_name()
+        .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
+    error.replace(&path.display().to_string(), &name)
+}
+
+/// When the relay started, for the info window.
+struct Started {
+    /// "2026-12-16 09:30:05" in local time; empty when it cannot be had.
+    local: String,
+    unix: u64,
+}
+
+impl Started {
+    fn now() -> Self {
+        let local = crate::log_file::LocalTime::now().map_or_else(String::new, |t| {
+            format!(
+                "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
+                t.year, t.month, t.day, t.hour, t.minute, t.second
+            )
+        });
+        let unix = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        Started { local, unix }
     }
 }
 
@@ -970,9 +1093,49 @@ impl Drop for SettingsWindow {
     }
 }
 
+/// The info window started from the tray.
+struct InfoWindow {
+    child: Option<Child>,
+}
+
+impl InfoWindow {
+    fn open(&mut self) {
+        if let Some(c) = self.child.as_mut()
+            && matches!(c.try_wait(), Ok(None))
+        {
+            return;
+        }
+        let exe = match std::env::current_exe() {
+            Ok(e) => e,
+            Err(e) => {
+                eprintln!("info: cannot find this program: {e}");
+                return;
+            }
+        };
+        match Command::new(exe).arg(info_ui::FLAG).spawn() {
+            Ok(c) => self.child = Some(c),
+            Err(e) => eprintln!("info: cannot open the window: {e}"),
+        }
+    }
+}
+
+/// The window goes with the relay.
+impl Drop for InfoWindow {
+    fn drop(&mut self) {
+        if let Some(mut c) = self.child.take() {
+            if matches!(c.try_wait(), Ok(None)) {
+                eprintln!("closing the info window");
+                let _ = c.kill();
+            }
+            let _ = c.wait();
+        }
+    }
+}
+
 /// Runs the relay until Quit is chosen. Errors before it is listening end
 /// it with 2 (settings) or 1 (cannot listen).
 pub fn run(opts: Options) -> ExitCode {
+    let started = Started::now();
     #[cfg(windows)]
     let log = console::Log::early();
     #[cfg(target_os = "linux")]
@@ -1093,6 +1256,8 @@ pub fn run(opts: Options) -> ExitCode {
         attempts: Mutex::new(Attempts::default()),
         events: events.clone(),
         clip,
+        clients: Mutex::new(Vec::new()),
+        next_client: AtomicU64::new(0),
     });
     let listening = match Listening::start(socket, &shared) {
         Ok(l) => l,
@@ -1105,6 +1270,8 @@ pub fn run(opts: Options) -> ExitCode {
         path: watch.as_ref().map(|w| w.path.clone()),
         child: None,
     };
+    let mut info = InfoWindow { child: None };
+    let mut published = status_file::Writer::new(status_file::path());
     let mut relay = Relay {
         cli: opts.cli,
         lang,
@@ -1123,6 +1290,7 @@ pub fn run(opts: Options) -> ExitCode {
     loop {
         match rx.recv_timeout(next_poll.saturating_duration_since(Instant::now())) {
             Ok(Event::Tray(TrayAction::OpenSettings)) => window.open(),
+            Ok(Event::Tray(TrayAction::OpenInfo)) => info.open(),
             Ok(Event::Tray(TrayAction::ToggleTrace)) => toggle_trace(),
             Ok(Event::Tray(TrayAction::ReconnectClipboard)) => {
                 if let Some(h) = &relay.shared.clip {
@@ -1152,6 +1320,7 @@ pub fn run(opts: Options) -> ExitCode {
             }
         }
         let status = relay.status();
+        published.offer(&relay.snapshot(&status, &started), Instant::now());
         if let Some(t) = &mut tray {
             t.retry(&status, Instant::now());
         }
@@ -1163,7 +1332,9 @@ pub fn run(opts: Options) -> ExitCode {
         }
     }
     drop(window);
+    drop(info);
     drop(tray);
+    published.remove();
     if let Some(ended) = TRACE.stop() {
         eprintln!("{ended}");
     }
@@ -1325,6 +1496,26 @@ mod tests {
         };
         new.language = Some(Choice::Lang(Lang::Fr));
         assert_eq!(ignored_keys(&cli, &old, &new), ["language"]);
+    }
+
+    #[test]
+    fn the_config_path_in_an_error_is_cut_to_its_name() {
+        let path = Path::new("/home/someone/.config/synergy-middle/config.yaml");
+        let e = format!("{}: polling_rate must be one of 125", path.display());
+        assert_eq!(
+            without_path(&e, Some(path)),
+            "config.yaml: polling_rate must be one of 125"
+        );
+        let e = format!("cannot read {}: denied", path.display());
+        assert_eq!(
+            without_path(&e, Some(path)),
+            "cannot read config.yaml: denied"
+        );
+        assert_eq!(
+            without_path("cannot listen on 127.0.0.1:1: in use", Some(path)),
+            "cannot listen on 127.0.0.1:1: in use"
+        );
+        assert_eq!(without_path(&e, None), e);
     }
 
     #[test]

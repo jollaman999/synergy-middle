@@ -1,6 +1,7 @@
-//! One relay and one settings window at a time: each holds an exclusive
-//! lock on a file in the state folder while it runs, `instance.lock` for
-//! the relay and `settings.lock` for the window. The system lets go of the
+//! One relay, one settings window and one info window at a time: each
+//! holds an exclusive lock on a file in the state folder while it runs,
+//! `instance.lock` for the relay, `settings.lock` and `info.lock` for the
+//! windows. The system lets go of the
 //! lock when the process ends, however it ends, so nothing is left behind
 //! after a crash or a kill.
 
@@ -11,6 +12,8 @@ use std::path::{Path, PathBuf};
 pub const RELAY: &str = "instance.lock";
 /// Held by the open settings window.
 pub const SETTINGS: &str = "settings.lock";
+/// Held by the open info window.
+pub const INFO: &str = "info.lock";
 
 /// `name` in the state folder, next to the log file.
 pub fn path(name: &str) -> Option<PathBuf> {

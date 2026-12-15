@@ -126,9 +126,13 @@ the stream.
 
 One synergy-middle runs at a time: started again while it runs (at login and
 by hand, say), the new one logs `synergy-middle is already running` and exits
-with 0. The settings window, too, opens only once. Clicking the tray icon
-opens the settings window. On GNOME that takes a double-click, since a single
-click there opens the menu; elsewhere the menu is on the right button.
+with 0. The settings window and the info window, too, open only once each.
+Clicking the tray icon opens the settings window. On GNOME that takes a
+double-click, since a single click there opens the menu; elsewhere the menu is
+on the right button. "Info..." in the menu opens a window with the version and
+build commit and what the relay is doing: state, polling rate, connected
+clients, thread priority and how long it has run (`synergy-middle --info`
+opens it from the command line).
 
 ### Linux
 
@@ -292,12 +296,13 @@ the desktop clipboard is not ready, every byte passes unchanged as before.
 
 ## Language
 
-The tray menu, its tooltip and the settings window come up in the system
-language: on Linux the first of `LC_ALL`, `LC_MESSAGES` and `LANG` that is set
-to something other than `C` or `POSIX`, on Windows the display language.
-English, Korean, Japanese, Simplified and Traditional Chinese, German, French
-and Spanish are available; any other language gets English. Chinese for
-Taiwan, Hong Kong and Macau gets Traditional Chinese, the rest Simplified.
+The tray menu, its tooltip, the settings window and the info window come up
+in the system language: on Linux the first of `LC_ALL`, `LC_MESSAGES` and
+`LANG` that is set to something other than `C` or `POSIX`, on Windows the
+display language. English, Korean, Japanese, Simplified and Traditional
+Chinese, German, French and Spanish are available; any other language gets
+English. Chinese for Taiwan, Hong Kong and Macau gets Traditional Chinese, the
+rest Simplified.
 
 The `language` list under General at the top of the settings window,
 `language: ko` in the config file, or `--language ko` picks a language

@@ -897,8 +897,9 @@ fn ok_color(v: &egui::Visuals) -> egui::Color32 {
     }
 }
 
-/// Spacing and text sizes of the window, for both themes.
-fn style(ctx: &egui::Context) {
+/// Spacing and text sizes of the window, for both themes. The info window
+/// uses them too.
+pub(crate) fn style(ctx: &egui::Context) {
     ctx.all_styles_mut(|s| {
         s.spacing.item_spacing = egui::vec2(8.0, 5.0);
         s.spacing.button_padding = egui::vec2(10.0, 3.0);
@@ -965,7 +966,7 @@ impl eframe::App for SettingsApp {
 /// (and so through Xwayland on GNOME) gets no theme from winit and uses
 /// the fallback theme; this sets that fallback, now and on every change.
 #[cfg(target_os = "linux")]
-mod system_theme {
+pub(crate) mod system_theme {
     use eframe::egui;
     use zbus::blocking::{Connection, Proxy, proxy};
     use zbus::proxy::CacheProperties;
@@ -1145,7 +1146,7 @@ fn open(config_path: &Path, quit_button: bool) -> Result<bool, String> {
 
 /// Whether to open the window through X11 instead of Wayland: on GNOME,
 /// which does not frame Wayland windows, when an X server (Xwayland) is there.
-fn prefer_x11(desktop: Option<&str>, x11: bool) -> bool {
+pub(crate) fn prefer_x11(desktop: Option<&str>, x11: bool) -> bool {
     x11 && desktop.is_some_and(|d| d.split(':').any(|p| p.eq_ignore_ascii_case("gnome")))
 }
 
