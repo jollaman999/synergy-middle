@@ -251,6 +251,8 @@ impl Field {
     pub fn is_shown(self, form: &Form) -> bool {
         match self {
             Field::Range => form.mode == Mode::Adaptive,
+            // With one mode to pick from (Windows) the row is left out.
+            Field::Mode => modes().len() > 1,
             Field::Clipboard => cfg!(target_os = "linux"),
             _ => true,
         }
@@ -694,17 +696,19 @@ impl SettingsApp {
                 Mode::Adaptive => (t(Key::AdaptiveSummary), adaptive_help(lang)),
                 Mode::Fixed => (t(Key::FixedSummary), t(Key::FixedHelp).to_string()),
             };
-            let e = error_of(Field::Mode);
-            row(ui, w, "mode", &help, summary, e, |ui| {
-                egui::ComboBox::from_id_salt("mode")
-                    .width(INPUT_WIDTH)
-                    .selected_text(form.mode.as_str())
-                    .show_ui(ui, |ui| {
-                        for &m in modes() {
-                            ui.selectable_value(&mut form.mode, m, m.as_str());
-                        }
-                    });
-            });
+            if Field::Mode.is_shown(form) {
+                let e = error_of(Field::Mode);
+                row(ui, w, "mode", &help, summary, e, |ui| {
+                    egui::ComboBox::from_id_salt("mode")
+                        .width(INPUT_WIDTH)
+                        .selected_text(form.mode.as_str())
+                        .show_ui(ui, |ui| {
+                            for &m in modes() {
+                                ui.selectable_value(&mut form.mode, m, m.as_str());
+                            }
+                        });
+                });
+            }
             let (help, summary) = (t(Key::PollingRateHelp), t(Key::PollingRateSummary));
             let e = error_of(Field::PollingRate);
             row(ui, w, "polling_rate", help, summary, e, |ui| {
@@ -1623,13 +1627,15 @@ mod tests {
             t(Key::UpstreamSummary),
             "listen",
             t(Key::SectionCursor),
-            "mode",
             "polling_rate",
             t(Key::SmoothingLabel),
             t(Key::SmoothingSummary),
             t(Key::LogTitle),
             t(Key::Copy),
         ];
+        if modes().len() > 1 {
+            want.push("mode");
+        }
         if modes()[0] == Mode::Adaptive {
             want.extend(["min_polling_rate", "max_polling_rate", t(Key::MaxSummary)]);
         }
