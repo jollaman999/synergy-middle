@@ -111,7 +111,9 @@ fn start(dir: &Path, upstream: SocketAddr, port: u16, args: &[&str]) -> Relay {
         .arg(&config)
         .args(args)
         .env("XDG_CONFIG_HOME", dir)
+        .env("APPDATA", dir)
         .env("XDG_STATE_HOME", dir.join("state"))
+        .env("LOCALAPPDATA", dir.join("state"))
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
@@ -166,8 +168,9 @@ fn trace_has_timing_and_no_content() {
     let file = d.join("out").join("t.tsv");
     let port = free_port();
     let relay = start(&d, server(), port, &["--trace", file.to_str().unwrap()]);
+    let shown = std::path::absolute(&file).unwrap();
     assert!(
-        relay.wait_line(&format!("trace: recording to {}", file.display())),
+        relay.wait_line(&format!("trace: recording to {}", shown.display())),
         "{:?}",
         relay.lines.lock().unwrap()
     );
@@ -246,6 +249,7 @@ fn a_trace_file_that_cannot_be_made_stops_the_start() {
         .arg("--trace")
         .arg(&bad)
         .env("XDG_CONFIG_HOME", &d)
+        .env("APPDATA", &d)
         .output()
         .unwrap();
     assert_eq!(out.status.code(), Some(1));
@@ -276,19 +280,39 @@ fn summary_script_reads_a_trace() {
     t.push_str("10000\trate\t1000\t500\tadaptive\n10000\tdropped\t3\n10000\tstop\tstopped\n");
     std::fs::write(&file, t).unwrap();
 
-    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/trace-summary.py");
-    let out = match Command::new("python3")
-        .arg("-I")
-        .arg(&script)
-        .arg(&file)
+    let sources = Path::new(env!("CARGO_MANIFEST_DIR"));
+    if !sources.exists() {
+        eprintln!(
+            "skipped: the sources are not at {}, the test was built elsewhere",
+            sources.display()
+        );
+        return;
+    }
+    let script = sources.join("scripts").join("trace-summary.py");
+    match Command::new("python3")
+        .args(["-I", "-c", "print('ok')"])
         .output()
     {
-        Ok(o) => o,
+        Ok(o) if o.status.success() && o.stdout.trim_ascii() == b"ok" => {}
+        Ok(o) => {
+            eprintln!(
+                "skipped: python3 does not run Python ({}): {}",
+                o.status,
+                String::from_utf8_lossy(&o.stderr).trim()
+            );
+            return;
+        }
         Err(e) => {
             eprintln!("skipped: cannot run python3: {e}");
             return;
         }
-    };
+    }
+    let out = Command::new("python3")
+        .arg("-I")
+        .arg(&script)
+        .arg(&file)
+        .output()
+        .unwrap();
     let text = String::from_utf8(out.stdout).unwrap();
     assert!(
         out.status.success(),

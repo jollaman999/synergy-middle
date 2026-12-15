@@ -26,6 +26,7 @@ fn run(name: &str, config: Option<&str>, args: &[&str]) -> (Option<i32>, String)
     let out = Command::new(env!("CARGO_BIN_EXE_synergy-middle"))
         .args(args)
         .env("XDG_CONFIG_HOME", &home)
+        .env("APPDATA", &home)
         .output()
         .unwrap();
     (
@@ -77,10 +78,12 @@ fn adaptive_rate_outside_the_range_exits_2() {
         &[],
     );
     assert_eq!(code, Some(2), "{err}");
-    assert!(
-        err.contains("outside min_polling_rate..max_polling_rate"),
-        "{err}"
-    );
+    let want = if cfg!(windows) {
+        "mode adaptive is not available on Windows"
+    } else {
+        "outside min_polling_rate..max_polling_rate"
+    };
+    assert!(err.contains(want), "{err}");
 }
 
 #[test]
@@ -124,6 +127,7 @@ fn upstream_name_resolving_to_listen_is_not_connected() {
         ])
         .args(["--upstream", &format!("localhost:{port}")])
         .env("XDG_CONFIG_HOME", &home)
+        .env("APPDATA", &home)
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();

@@ -484,6 +484,7 @@ mod tests {
         );
     }
 
+    #[cfg(not(windows))]
     #[test]
     fn adaptive_form_keeps_its_range() {
         let s = form(Mode::Adaptive, 500, 125, 4000).to_settings().unwrap();
@@ -522,9 +523,35 @@ mod tests {
         let mut f = form(Mode::Adaptive, 500, 125, 1000);
         f.mode = Mode::Fixed;
         assert_eq!((f.min_polling_rate, f.max_polling_rate), (125, 1000));
+        assert_eq!(f.to_settings().unwrap().mode, Mode::Fixed);
         f.mode = Mode::Adaptive;
+        if cfg!(windows) {
+            assert_eq!(f.to_settings().unwrap_err(), ADAPTIVE_ON_WINDOWS);
+            assert_eq!((f.min_polling_rate, f.max_polling_rate), (125, 1000));
+            return;
+        }
         let s = f.to_settings().unwrap();
         assert_eq!((s.min_polling_rate, s.max_polling_rate), (125, 1000));
+    }
+
+    const ADAPTIVE_ON_WINDOWS: &str = "mode adaptive is not available on Windows, use fixed";
+
+    #[cfg(windows)]
+    #[test]
+    fn adaptive_is_refused_on_windows() {
+        assert_eq!(modes(), [Mode::Fixed]);
+        assert_eq!(Form::default().mode, Mode::Fixed);
+        let e = form(Mode::Adaptive, 500, 125, 4000)
+            .to_settings()
+            .unwrap_err();
+        assert_eq!(e, ADAPTIVE_ON_WINDOWS);
+        let raw = RawConfig {
+            mode: Some("adaptive".into()),
+            polling_rate: Some(500),
+            ..RawConfig::default()
+        };
+        let f = Form::from_raw(&raw);
+        assert_eq!((f.mode, f.polling_rate), (Mode::Fixed, 500));
     }
 
     #[test]
@@ -532,17 +559,25 @@ mod tests {
         let e = form(Mode::Adaptive, 4000, 250, 2000)
             .to_settings()
             .unwrap_err();
-        assert_eq!(
-            e,
-            "polling_rate 4000 is outside min_polling_rate..max_polling_rate (250..2000)"
-        );
+        if cfg!(windows) {
+            assert_eq!(e, ADAPTIVE_ON_WINDOWS);
+        } else {
+            assert_eq!(
+                e,
+                "polling_rate 4000 is outside min_polling_rate..max_polling_rate (250..2000)"
+            );
+        }
         let e = form(Mode::Adaptive, 500, 1000, 250)
             .to_settings()
             .unwrap_err();
-        assert_eq!(
-            e,
-            "min_polling_rate 1000 is larger than max_polling_rate 250"
-        );
+        if cfg!(windows) {
+            assert_eq!(e, ADAPTIVE_ON_WINDOWS);
+        } else {
+            assert_eq!(
+                e,
+                "min_polling_rate 1000 is larger than max_polling_rate 250"
+            );
+        }
 
         let mut f = form(Mode::Fixed, 1000, 250, 2000);
         f.upstream = "  ".into();
@@ -576,24 +611,43 @@ mod tests {
         assert_eq!(s.listen.to_string(), "127.0.0.1:24801");
     }
 
-    fn temp_dir(name: &str) -> PathBuf {
+    /// A directory of the test's own, removed with what is in it even
+    /// when the test fails.
+    struct TempDir(PathBuf);
+
+    impl std::ops::Deref for TempDir {
+        type Target = Path;
+
+        fn deref(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn temp_dir(name: &str) -> TempDir {
         let dir = std::env::temp_dir().join(format!(
             "synergy-middle-settings-ui-{}-{name}",
             std::process::id()
         ));
         std::fs::create_dir_all(&dir).unwrap();
-        dir
+        TempDir(dir)
     }
 
     #[test]
     fn missing_file_gives_defaults_and_empty_upstream() {
-        let path = temp_dir("missing").join("config.yaml");
+        let dir = temp_dir("missing");
+        let path = dir.join("config.yaml");
         let (f, e) = load_form(&path);
         assert_eq!(e, None);
         assert_eq!(f, Form::default());
         assert_eq!(f.upstream, "");
         assert_eq!(f.listen, config::DEFAULT_LISTEN);
-        std::fs::remove_dir(path.parent().unwrap()).unwrap();
+        std::fs::remove_dir(&*dir).unwrap();
     }
 
     #[test]
@@ -607,7 +661,12 @@ mod tests {
         .unwrap();
         let (f, e) = load_form(&path);
         let e = e.unwrap();
-        assert!(e.contains("polling_rate 4000 is outside"), "{e}");
+        let want = if cfg!(windows) {
+            "max_polling_rate is not used in fixed mode"
+        } else {
+            "polling_rate 4000 is outside"
+        };
+        assert!(e.contains(want), "{e}");
         assert_eq!(f.upstream, "192.0.2.10:24800");
         assert_eq!(f.polling_rate, 4000);
         assert_eq!(f.min_polling_rate, config::DEFAULT_MIN_POLLING_RATE);
@@ -615,7 +674,7 @@ mod tests {
 
         std::fs::write(
             &path,
-            "upstream: 192.0.2.10:24800\npolling_rate: 125\nsmoothing: false\n",
+            "upstream: 192.0.2.10:24800\npolling_rate: 4000\nmax_polling_rate: 2000\nsmoothing: false\n",
         )
         .unwrap();
         let (f, e) = load_form(&path);
@@ -627,7 +686,7 @@ mod tests {
         assert!(e.unwrap().contains("must be a single value"));
         assert_eq!(f, Form::default());
         std::fs::remove_file(&path).unwrap();
-        std::fs::remove_dir(&dir).unwrap();
+        std::fs::remove_dir(&*dir).unwrap();
     }
 
     #[test]
@@ -648,7 +707,16 @@ mod tests {
         assert!(save_form(&path, &bad).is_err());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
 
-        let mut good = form(Mode::Adaptive, 500, 125, 4000);
+        let mut good = if cfg!(windows) {
+            form(
+                Mode::Fixed,
+                2000,
+                config::DEFAULT_MIN_POLLING_RATE,
+                config::DEFAULT_MAX_POLLING_RATE,
+            )
+        } else {
+            form(Mode::Adaptive, 500, 125, 4000)
+        };
         save_form(&path, &good).unwrap();
         assert_eq!(load_form(&path), (good.clone(), None));
         good.smoothing = false;
@@ -660,7 +728,7 @@ mod tests {
         );
         assert_eq!(load_form(&path), (good, None));
         std::fs::remove_file(&path).unwrap();
-        std::fs::remove_dir(&dir).unwrap();
+        std::fs::remove_dir(&*dir).unwrap();
     }
 
     #[test]
@@ -690,7 +758,7 @@ mod tests {
         app.form_mut().polling_rate = 250;
         assert!(!app.is_saved());
         std::fs::remove_file(&path).unwrap();
-        std::fs::remove_dir(&dir).unwrap();
+        std::fs::remove_dir(&*dir).unwrap();
     }
 
     #[test]
