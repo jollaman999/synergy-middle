@@ -7,6 +7,7 @@ license = "Apache-2.0"
 
 [dependencies]
 yaml-rust2 = { version = "0.13", default-features = false }
+eframe = { version = "0.38", default-features = false, features = ["default_fonts", "glow", "wayland", "x11"] }
 
 [profile.release]
 opt-level = 3

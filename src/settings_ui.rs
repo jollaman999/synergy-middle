@@ -1,0 +1,528 @@
+//! The settings window: edits the config file with egui.
+//!
+//! The form state and its conversion to `Settings` do not need a window, so
+//! they are kept apart from the drawing code and tested on their own.
+
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+
+use eframe::egui;
+
+use crate::config::{self, Mode, RATES_HZ, RawConfig, Settings};
+
+pub const TITLE: &str = "synergy-middle settings";
+
+pub const UPSTREAM_HELP: &str =
+    "Your Synergy server (the computer the mouse is plugged into), as HOST:PORT.";
+pub const LISTEN_HELP: &str =
+    "Where the local Synergy client connects, as IP:PORT. Point the client's server address here.";
+pub const POLLING_RATE_HELP: &str = "Most cursor moves per second passed to the client. \
+     Of the moves in between only the newest is sent.";
+/// Keep in step with the timing constants in `adapt`.
+pub const ADAPTIVE_HELP: &str = "Measures the backlog every 100 ms and decides every 5 s: \
+     drops one step when moves pile up, rises one step after a quiet stretch.";
+pub const FIXED_HELP: &str = "Always uses polling_rate.";
+pub const RANGE_HELP: &str = "The range adaptive mode moves within.";
+pub const SAVED: &str = "Saved - applied by the running relay within a second";
+pub const UPSTREAM_REQUIRED: &str = "upstream is required: the Synergy server as HOST:PORT";
+
+/// Modes this build can run.
+pub fn modes() -> &'static [Mode] {
+    if cfg!(windows) {
+        &[Mode::Fixed]
+    } else {
+        &[Mode::Adaptive, Mode::Fixed]
+    }
+}
+
+fn default_mode() -> Mode {
+    modes()[0]
+}
+
+/// What the window edits. `min_polling_rate` and `max_polling_rate` keep
+/// their values while the mode is fixed so switching back restores them,
+/// but they are not part of the saved settings then.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Form {
+    pub upstream: String,
+    pub listen: String,
+    pub mode: Mode,
+    pub polling_rate: u32,
+    pub min_polling_rate: u32,
+    pub max_polling_rate: u32,
+}
+
+impl Default for Form {
+    fn default() -> Self {
+        Form {
+            upstream: String::new(),
+            listen: config::DEFAULT_LISTEN.to_string(),
+            mode: default_mode(),
+            polling_rate: config::DEFAULT_POLLING_RATE,
+            min_polling_rate: config::DEFAULT_MIN_POLLING_RATE,
+            max_polling_rate: config::DEFAULT_MAX_POLLING_RATE,
+        }
+    }
+}
+
+impl Form {
+    pub fn from_settings(s: &Settings) -> Self {
+        Form {
+            upstream: s.upstream.clone(),
+            listen: s.listen.to_string(),
+            mode: s.mode,
+            polling_rate: s.polling_rate,
+            min_polling_rate: s.min_polling_rate,
+            max_polling_rate: s.max_polling_rate,
+        }
+    }
+
+    /// Takes every value of a file that did not pass `config::resolve`
+    /// that can be shown, and the default for the rest.
+    pub fn from_raw(raw: &RawConfig) -> Self {
+        let d = Form::default();
+        let mode = match raw.mode.as_deref() {
+            Some("adaptive") if modes().contains(&Mode::Adaptive) => Mode::Adaptive,
+            Some("fixed") => Mode::Fixed,
+            _ => d.mode,
+        };
+        Form {
+            upstream: raw.upstream.clone().unwrap_or(d.upstream),
+            listen: raw.listen.clone().unwrap_or(d.listen),
+            mode,
+            polling_rate: raw.polling_rate.unwrap_or(d.polling_rate),
+            min_polling_rate: raw.min_polling_rate.unwrap_or(d.min_polling_rate),
+            max_polling_rate: raw.max_polling_rate.unwrap_or(d.max_polling_rate),
+        }
+    }
+
+    /// The values as the config file would hold them, before checking.
+    pub fn to_raw(&self) -> RawConfig {
+        let adaptive = self.mode == Mode::Adaptive;
+        let upstream = self.upstream.trim();
+        RawConfig {
+            listen: Some(self.listen.trim().to_string()),
+            upstream: (!upstream.is_empty()).then(|| upstream.to_string()),
+            mode: Some(self.mode.as_str().to_string()),
+            polling_rate: Some(self.polling_rate),
+            min_polling_rate: adaptive.then_some(self.min_polling_rate),
+            max_polling_rate: adaptive.then_some(self.max_polling_rate),
+        }
+    }
+
+    /// Runs the same checks as loading the file. In fixed mode the range
+    /// comes back as the defaults, which is what `config::save` expects.
+    pub fn to_settings(&self) -> Result<Settings, String> {
+        if self.upstream.trim().is_empty() {
+            return Err(UPSTREAM_REQUIRED.to_string());
+        }
+        config::resolve(self.to_raw(), RawConfig::default())
+    }
+}
+
+/// Reads `path` into a form. A missing file gives the defaults and no
+/// error. A file with errors gives the error and whatever values could be
+/// read, with defaults for the rest.
+pub fn load_form(path: &Path) -> (Form, Option<String>) {
+    match path.try_exists() {
+        Ok(false) => return (Form::default(), None),
+        Ok(true) => {}
+        Err(e) => {
+            return (
+                Form::default(),
+                Some(format!("cannot read {}: {e}", path.display())),
+            );
+        }
+    }
+    let raw = match config::load(path) {
+        Ok(raw) => raw,
+        Err(e) => return (Form::default(), Some(e)),
+    };
+    match config::resolve(RawConfig::default(), raw.clone()) {
+        Ok(s) => (Form::from_settings(&s), None),
+        Err(e) => (
+            Form::from_raw(&raw),
+            Some(format!("{}: {e}", path.display())),
+        ),
+    }
+}
+
+/// Checks `form` and writes it to `path`. Nothing is written on error.
+pub fn save_form(path: &Path, form: &Form) -> Result<Settings, String> {
+    let s = form.to_settings()?;
+    config::save(path, &s)?;
+    Ok(s)
+}
+
+/// Live relay state for the status area. Nothing is shown while every
+/// field is `None`.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Status {
+    pub connection: Option<String>,
+    pub current_rate: Option<u32>,
+}
+
+fn status_ui(ui: &mut egui::Ui, status: &Status) {
+    if *status == Status::default() {
+        return;
+    }
+    ui.separator();
+    if let Some(c) = &status.connection {
+        ui.label(format!("Connection: {c}"));
+    }
+    if let Some(hz) = status.current_rate {
+        ui.label(format!("Current polling rate: {hz} Hz"));
+    }
+}
+
+pub struct SettingsApp {
+    path: PathBuf,
+    form: Form,
+    error: Option<String>,
+    /// The form as last saved, while it has not been edited since.
+    saved: Option<Form>,
+    pub status: Status,
+}
+
+impl SettingsApp {
+    pub fn new(path: &Path) -> Self {
+        let (form, error) = load_form(path);
+        SettingsApp {
+            path: path.to_path_buf(),
+            form,
+            error,
+            saved: None,
+            status: Status::default(),
+        }
+    }
+
+    pub fn form(&self) -> &Form {
+        &self.form
+    }
+
+    pub fn form_mut(&mut self) -> &mut Form {
+        &mut self.form
+    }
+
+    pub fn error(&self) -> Option<&str> {
+        self.error.as_deref()
+    }
+
+    /// True when the form was saved and not edited since.
+    pub fn is_saved(&self) -> bool {
+        self.saved.as_ref() == Some(&self.form)
+    }
+
+    pub fn save(&mut self) -> bool {
+        match save_form(&self.path, &self.form) {
+            Ok(_) => {
+                self.error = None;
+                self.saved = Some(self.form.clone());
+                true
+            }
+            Err(e) => {
+                self.error = Some(e);
+                self.saved = None;
+                false
+            }
+        }
+    }
+
+    pub fn draw(&mut self, ui: &mut egui::Ui) {
+        let red = egui::Color32::from_rgb(220, 50, 50);
+        let green = egui::Color32::from_rgb(40, 160, 70);
+
+        ui.heading(TITLE);
+        ui.weak(format!("Config file: {}", self.path.display()));
+        if let Some(e) = &self.error {
+            ui.colored_label(red, e);
+        }
+        ui.separator();
+
+        let form = &mut self.form;
+        ui.strong("upstream");
+        ui.add(egui::TextEdit::singleline(&mut form.upstream).hint_text("HOST:PORT"));
+        ui.weak(UPSTREAM_HELP);
+        ui.add_space(6.0);
+
+        ui.strong("listen");
+        ui.add(egui::TextEdit::singleline(&mut form.listen).hint_text("IP:PORT"));
+        ui.weak(LISTEN_HELP);
+        ui.add_space(6.0);
+
+        ui.strong("mode");
+        egui::ComboBox::from_id_salt("mode")
+            .selected_text(form.mode.as_str())
+            .show_ui(ui, |ui| {
+                for &m in modes() {
+                    ui.selectable_value(&mut form.mode, m, m.as_str());
+                }
+            });
+        ui.weak(match form.mode {
+            Mode::Adaptive => ADAPTIVE_HELP,
+            Mode::Fixed => FIXED_HELP,
+        });
+        ui.add_space(6.0);
+
+        ui.strong("polling_rate");
+        rate_combo(ui, "polling_rate", &mut form.polling_rate);
+        ui.weak(POLLING_RATE_HELP);
+        ui.add_space(6.0);
+
+        if form.mode == Mode::Adaptive {
+            ui.horizontal(|ui| {
+                ui.strong("min_polling_rate");
+                rate_combo(ui, "min_polling_rate", &mut form.min_polling_rate);
+                ui.add_space(12.0);
+                ui.strong("max_polling_rate");
+                rate_combo(ui, "max_polling_rate", &mut form.max_polling_rate);
+            });
+            ui.weak(RANGE_HELP);
+        }
+
+        status_ui(ui, &self.status);
+        ui.separator();
+
+        ui.horizontal(|ui| {
+            if ui.button("Save").clicked() {
+                self.save();
+            }
+            if ui.button("Close").clicked() {
+                ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+        });
+        if self.is_saved() {
+            ui.colored_label(green, SAVED);
+        }
+    }
+}
+
+fn rate_combo(ui: &mut egui::Ui, id: &str, value: &mut u32) {
+    egui::ComboBox::from_id_salt(id)
+        .selected_text(format!("{value} Hz"))
+        .show_ui(ui, |ui| {
+            for hz in RATES_HZ {
+                ui.selectable_value(value, hz, format!("{hz} Hz"));
+            }
+        });
+}
+
+impl eframe::App for SettingsApp {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        egui::CentralPanel::default().show(ui, |ui| {
+            egui::ScrollArea::vertical().show(ui, |ui| self.draw(ui));
+        });
+    }
+}
+
+pub fn native_options() -> eframe::NativeOptions {
+    eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_title(TITLE)
+            .with_inner_size([560.0, 520.0]),
+        ..Default::default()
+    }
+}
+
+/// Opens the settings window for `config_path` and returns when it closes.
+pub fn run(config_path: &Path) -> ExitCode {
+    let app = SettingsApp::new(config_path);
+    match eframe::run_native(TITLE, native_options(), Box::new(|_| Ok(Box::new(app)))) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("cannot open the settings window: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn form(mode: Mode, rate: u32, min: u32, max: u32) -> Form {
+        Form {
+            upstream: "192.0.2.10:24800".into(),
+            listen: "127.0.0.1:24801".into(),
+            mode,
+            polling_rate: rate,
+            min_polling_rate: min,
+            max_polling_rate: max,
+        }
+    }
+
+    #[test]
+    fn adaptive_form_keeps_its_range() {
+        let s = form(Mode::Adaptive, 500, 125, 4000).to_settings().unwrap();
+        assert_eq!(s.mode, Mode::Adaptive);
+        assert_eq!(s.listen.to_string(), "127.0.0.1:24801");
+        assert_eq!(s.upstream, "192.0.2.10:24800");
+        assert_eq!(
+            (s.polling_rate, s.min_polling_rate, s.max_polling_rate),
+            (500, 125, 4000)
+        );
+    }
+
+    #[test]
+    fn fixed_form_sends_the_default_range() {
+        let f = form(Mode::Fixed, 8000, 125, 500);
+        assert_eq!(f.to_raw().min_polling_rate, None);
+        assert_eq!(f.to_raw().max_polling_rate, None);
+        let s = f.to_settings().unwrap();
+        assert_eq!(s.mode, Mode::Fixed);
+        assert_eq!(s.polling_rate, 8000);
+        assert_eq!(
+            (s.min_polling_rate, s.max_polling_rate),
+            (
+                config::DEFAULT_MIN_POLLING_RATE,
+                config::DEFAULT_MAX_POLLING_RATE
+            )
+        );
+    }
+
+    #[test]
+    fn switching_to_fixed_and_back_restores_the_range() {
+        let mut f = form(Mode::Adaptive, 500, 125, 1000);
+        f.mode = Mode::Fixed;
+        assert_eq!((f.min_polling_rate, f.max_polling_rate), (125, 1000));
+        f.mode = Mode::Adaptive;
+        let s = f.to_settings().unwrap();
+        assert_eq!((s.min_polling_rate, s.max_polling_rate), (125, 1000));
+    }
+
+    #[test]
+    fn errors_match_the_file_checks() {
+        let e = form(Mode::Adaptive, 4000, 250, 2000)
+            .to_settings()
+            .unwrap_err();
+        assert_eq!(
+            e,
+            "polling_rate 4000 is outside min_polling_rate..max_polling_rate (250..2000)"
+        );
+        let e = form(Mode::Adaptive, 500, 1000, 250)
+            .to_settings()
+            .unwrap_err();
+        assert_eq!(
+            e,
+            "min_polling_rate 1000 is larger than max_polling_rate 250"
+        );
+
+        let mut f = form(Mode::Fixed, 1000, 250, 2000);
+        f.upstream = "  ".into();
+        assert_eq!(f.to_settings().unwrap_err(), UPSTREAM_REQUIRED);
+        f.upstream = "192.0.2.10".into();
+        assert_eq!(
+            f.to_settings().unwrap_err(),
+            "upstream must be HOST:PORT with a port from 1 to 65535 (no port), got 192.0.2.10"
+        );
+        f.upstream = "192.0.2.10:24800".into();
+        f.listen = "localhost".into();
+        assert_eq!(
+            f.to_settings().unwrap_err(),
+            "listen must be IP:PORT, for example 127.0.0.1:24800, got localhost"
+        );
+        f.listen = "127.0.0.1:24800".into();
+        f.upstream = "127.0.0.1:24800".into();
+        assert_eq!(
+            f.to_settings().unwrap_err(),
+            "upstream 127.0.0.1:24800 is this relay's own listen address 127.0.0.1:24800"
+        );
+    }
+
+    #[test]
+    fn surrounding_spaces_are_ignored() {
+        let mut f = form(Mode::Fixed, 1000, 250, 2000);
+        f.upstream = " 192.0.2.10:24800 ".into();
+        f.listen = " 127.0.0.1:24801\t".into();
+        let s = f.to_settings().unwrap();
+        assert_eq!(s.upstream, "192.0.2.10:24800");
+        assert_eq!(s.listen.to_string(), "127.0.0.1:24801");
+    }
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "synergy-middle-settings-ui-{}-{name}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn missing_file_gives_defaults_and_empty_upstream() {
+        let path = temp_dir("missing").join("config.yaml");
+        let (f, e) = load_form(&path);
+        assert_eq!(e, None);
+        assert_eq!(f, Form::default());
+        assert_eq!(f.upstream, "");
+        assert_eq!(f.listen, config::DEFAULT_LISTEN);
+        std::fs::remove_dir(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn broken_file_keeps_what_could_be_read() {
+        let dir = temp_dir("broken");
+        let path = dir.join("config.yaml");
+        std::fs::write(
+            &path,
+            "upstream: 192.0.2.10:24800\npolling_rate: 4000\nmax_polling_rate: 2000\n",
+        )
+        .unwrap();
+        let (f, e) = load_form(&path);
+        let e = e.unwrap();
+        assert!(e.contains("polling_rate 4000 is outside"), "{e}");
+        assert_eq!(f.upstream, "192.0.2.10:24800");
+        assert_eq!(f.polling_rate, 4000);
+        assert_eq!(f.min_polling_rate, config::DEFAULT_MIN_POLLING_RATE);
+
+        std::fs::write(&path, "upstream: [1, 2]\npolling_rate: 500\n").unwrap();
+        let (f, e) = load_form(&path);
+        assert!(e.unwrap().contains("must be a single value"));
+        assert_eq!(f, Form::default());
+        std::fs::remove_file(&path).unwrap();
+        std::fs::remove_dir(&dir).unwrap();
+    }
+
+    #[test]
+    fn save_round_trip_and_refusal() {
+        let dir = temp_dir("save");
+        let path = dir.join("config.yaml");
+        let f = form(Mode::Fixed, 500, 125, 4000);
+        save_form(&path, &f).unwrap();
+        let (back, e) = load_form(&path);
+        assert_eq!(e, None);
+        assert_eq!(back.mode, Mode::Fixed);
+        assert_eq!(back.polling_rate, 500);
+        assert_eq!(back.upstream, f.upstream);
+        assert_eq!(back.listen, f.listen);
+
+        let before = std::fs::read_to_string(&path).unwrap();
+        let bad = form(Mode::Adaptive, 8000, 250, 2000);
+        assert!(save_form(&path, &bad).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+
+        let good = form(Mode::Adaptive, 500, 125, 4000);
+        save_form(&path, &good).unwrap();
+        assert_eq!(load_form(&path), (good, None));
+        std::fs::remove_file(&path).unwrap();
+        std::fs::remove_dir(&dir).unwrap();
+    }
+
+    #[test]
+    fn app_save_reports_and_clears_errors() {
+        let dir = temp_dir("app");
+        let path = dir.join("config.yaml");
+        let mut app = SettingsApp::new(&path);
+        assert!(!app.save());
+        assert_eq!(app.error(), Some(UPSTREAM_REQUIRED));
+        assert!(!path.exists());
+        app.form_mut().upstream = "192.0.2.10:24800".into();
+        assert!(app.save());
+        assert_eq!(app.error(), None);
+        assert!(app.is_saved());
+        app.form_mut().polling_rate = 250;
+        assert!(!app.is_saved());
+        std::fs::remove_file(&path).unwrap();
+        std::fs::remove_dir(&dir).unwrap();
+    }
+}
