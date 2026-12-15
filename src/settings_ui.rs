@@ -43,6 +43,18 @@ pub fn adaptive_help(lang: Lang) -> String {
 }
 /// How often the config file is looked at for changes made elsewhere.
 pub const DISK_CHECK_EVERY: Duration = Duration::from_millis(500);
+/// How long the "Saved" notice stays after a save, and how long it then
+/// takes to fade out. Errors and the changed-on-disk notice stay.
+const SAVED_SHOWN: Duration = Duration::from_millis(1500);
+const SAVED_FADE: Duration = Duration::from_millis(300);
+
+/// How strongly the "Saved" notice shows `elapsed` after the save, from 1
+/// down to 0.
+fn saved_opacity(elapsed: Duration) -> f32 {
+    let fading = elapsed.saturating_sub(SAVED_SHOWN);
+    (1.0 - fading.as_secs_f32() / SAVED_FADE.as_secs_f32()).max(0.0)
+}
+
 /// Stays in English like the errors from `config` it stands beside; its
 /// first word puts it at the upstream row.
 pub const UPSTREAM_REQUIRED: &str = "upstream is required: the Synergy server as HOST:PORT";
@@ -290,6 +302,8 @@ pub struct SettingsApp {
     error: Option<String>,
     /// The form as last saved, while it has not been edited since.
     saved: Option<Form>,
+    /// When the form was last saved, to fade the notice out.
+    saved_at: Instant,
     /// The file as last read or written.
     disk: Disk,
     /// The form as `disk` holds it; the form counts as edited when it
@@ -339,6 +353,7 @@ impl SettingsApp {
             form,
             error,
             saved: None,
+            saved_at: Instant::now(),
             disk,
             conflict: None,
             next_check: Instant::now() + DISK_CHECK_EVERY,
@@ -463,6 +478,15 @@ impl SettingsApp {
         self.saved.as_ref() == Some(&self.form)
     }
 
+    /// How strongly the "Saved" notice shows at `now`; 0 once it faded
+    /// out or the form was edited.
+    pub fn saved_notice(&self, now: Instant) -> f32 {
+        if !self.is_saved() {
+            return 0.0;
+        }
+        saved_opacity(now.saturating_duration_since(self.saved_at))
+    }
+
     /// True when the form holds values the file does not.
     pub fn is_edited(&self) -> bool {
         !same_values(&self.form, &self.loaded)
@@ -563,6 +587,7 @@ impl SettingsApp {
                 self.loaded = self.form.clone();
                 self.error = None;
                 self.saved = Some(self.form.clone());
+                self.saved_at = Instant::now();
                 true
             }
             Err(e) => {
@@ -634,8 +659,14 @@ impl SettingsApp {
             if ui.button(t(Key::Close)).on_hover_text("Esc").clicked() {
                 ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
             }
-            if self.is_saved() {
-                ui.colored_label(ok_color(ui.visuals()), t(Key::Saved));
+            let now = Instant::now();
+            let shown = self.saved_notice(now);
+            if shown > 0.0 {
+                let color = ok_color(ui.visuals()).gamma_multiply(shown);
+                ui.colored_label(color, t(Key::Saved));
+                let elapsed = now.saturating_duration_since(self.saved_at);
+                ui.ctx()
+                    .request_repaint_after(SAVED_SHOWN.saturating_sub(elapsed));
             }
             if self.quit_button {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -1412,6 +1443,45 @@ mod tests {
         assert_eq!(exit_status(app.quits_relay()), QUIT_RELAY_EXIT);
         assert_ne!(QUIT_RELAY_EXIT, 1, "1 is a failure to open the window");
         assert_ne!(QUIT_RELAY_EXIT, 2, "2 is a usage error");
+    }
+
+    #[test]
+    fn saved_notice_shows_then_fades_out() {
+        let ms = Duration::from_millis;
+        assert_eq!(saved_opacity(ms(0)), 1.0);
+        assert_eq!(saved_opacity(ms(1500)), 1.0);
+        assert!((saved_opacity(ms(1650)) - 0.5).abs() < 1e-3);
+        assert_eq!(saved_opacity(ms(1800)), 0.0);
+        assert_eq!(saved_opacity(ms(60_000)), 0.0);
+
+        let dir = temp_dir("saved-notice");
+        let path = dir.join("config.yaml");
+        let mut app = new_app(&path);
+        assert_eq!(app.saved_notice(Instant::now()), 0.0, "nothing saved");
+        app.form_mut().upstream = "192.0.2.10:24800".into();
+        assert!(app.save());
+        let at = app.saved_at;
+        assert_eq!(app.saved_notice(at + ms(1000)), 1.0);
+        assert!(app.saved_notice(at + ms(1700)) > 0.0);
+        assert_eq!(app.saved_notice(at + ms(2000)), 0.0);
+        let saved = Key::Saved.text(app.lang());
+        let drawn = |app: &mut SettingsApp| texts(app).iter().any(|(t, ..)| t == saved);
+        assert!(drawn(&mut app), "shown right after the save");
+        app.saved_at = Instant::now() - ms(2000);
+        assert!(!drawn(&mut app), "gone 2 s after the save");
+
+        app.form_mut().upstream = String::new();
+        assert!(!app.save());
+        app.saved_at = Instant::now() - ms(60_000);
+        let error = app.error().unwrap().to_string();
+        assert!(
+            texts(&mut app)
+                .iter()
+                .any(|(t, ..)| one_line(t) == one_line(&error)),
+            "errors stay"
+        );
+        std::fs::remove_file(&path).unwrap();
+        std::fs::remove_dir(&*dir).unwrap();
     }
 
     #[test]
