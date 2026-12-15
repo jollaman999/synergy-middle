@@ -21,9 +21,12 @@ listen: 127.0.0.1:24800
 # The starting rate in adaptive mode; the rate used in fixed mode.
 polling_rate: 1000
 
-# adaptive: follow how well the desktop keeps up (Linux only). The Synergy
-#   client and the Wayland compositor or X server it talks to are found
-#   automatically. Moves the desktop has not taken yet are counted every
+# adaptive: follow how well the desktop keeps up. On Linux the Synergy client
+#   and the Wayland compositor or X server it talks to are found automatically,
+#   and the moves the desktop has not taken yet are counted. On Windows and
+#   macOS, or when no such desktop is found, the relay asks the client for its
+#   screen info behind the moves instead (the server does not see it), and an
+#   answer 8 ms or more late counts as moves piled up. One sample is taken every
 #   25 ms, and every 40 samples taken while the cursor moves (1 s of
 #   steady motion) are judged; a resting cursor changes nothing. The rate may
 #   be any whole number of Hz between min_polling_rate and max_polling_rate.
@@ -31,7 +34,7 @@ polling_rate: 1000
 #   25%, more for a larger share (below 30% only 2 times in a row).
 #   No backlog at all: the rate rises by 10%. After a drop it rises again
 #   only after 3 clean verdicts and stays below the busy rate for 10 verdicts.
-# fixed: always use polling_rate (the only mode on Windows and macOS).
+# fixed: always use polling_rate (the default on Windows and macOS).
 mode: adaptive
 
 # The range adaptive mode moves within. min_polling_rate <= polling_rate <=

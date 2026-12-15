@@ -29,20 +29,18 @@ fn save_then_load_round_trips() {
         language: Choice::Lang(Lang::Ko),
         update: Policy::Off,
     }];
-    if !synergy_middle::config::FIXED_ONLY {
-        cases.push(Settings {
-            listen: "127.0.0.1:24801".parse().unwrap(),
-            upstream: "server.example:24800".into(),
-            mode: Mode::Adaptive,
-            polling_rate: 500,
-            min_polling_rate: 250,
-            max_polling_rate: 4000,
-            smoothing: true,
-            clipboard: true,
-            language: Choice::Auto,
-            update: Policy::Notify,
-        });
-    }
+    cases.push(Settings {
+        listen: "127.0.0.1:24801".parse().unwrap(),
+        upstream: "server.example:24800".into(),
+        mode: Mode::Adaptive,
+        polling_rate: 500,
+        min_polling_rate: 250,
+        max_polling_rate: 4000,
+        smoothing: true,
+        clipboard: !synergy_middle::config::NO_CLIPBOARD,
+        language: Choice::Auto,
+        update: Policy::Notify,
+    });
     for s in cases {
         save(&path, &s).unwrap();
         let back = resolve(RawConfig::default(), load(&path).unwrap()).unwrap();

@@ -3,7 +3,8 @@
 //! Server to client goes through the coalescer, which smooths the moves
 //! while `smoothing` is set. Client to server is copied unchanged, except
 //! that with a clipboard hub the clipboard frames are sorted out as
-//! `clipboard` describes.
+//! `clipboard` describes, and that the answers to the probes `roundtrip`
+//! puts behind the moves are taken out.
 
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpStream};
@@ -15,6 +16,7 @@ use std::time::{Duration, Instant};
 use crate::clipboard::{ClipLink, Down, DownRoute, Hub, UpFilter};
 use crate::coalesce::Coalescer;
 use crate::frame::{FrameBuf, is_abs_move, trim};
+use crate::roundtrip::{self, Conn, RoundTrips};
 use crate::rt::Breather;
 use crate::trace::{self, Event, SendKind, TRACE};
 use crate::wait::{self, ClientQueue};
@@ -50,10 +52,13 @@ pub fn serve(
         moves_in,
         smoothing,
         None,
+        None,
     )
 }
 
-/// Like `serve`, sharing the clipboard through `clip` when given.
+/// Like `serve`, sharing the clipboard through `clip` and timing the
+/// client through `trips` when given.
+#[allow(clippy::too_many_arguments)]
 pub fn serve_with(
     client: TcpStream,
     server: TcpStream,
@@ -62,21 +67,33 @@ pub fn serve_with(
     moves_in: Arc<AtomicU64>,
     smoothing: Arc<AtomicBool>,
     clip: Option<&Hub>,
+    trips: Option<&Arc<RoundTrips>>,
 ) -> io::Result<Stats> {
     client.set_nodelay(true)?;
     server.set_nodelay(true)?;
 
+    let trip = trips.map(|t| Arc::new(t.connection()));
+    let filter = || match &trip {
+        Some(c) => UpFilter::with_round_trips(Arc::clone(c)),
+        None => UpFilter::new(),
+    };
     let up_client = client.try_clone()?;
     let up_server = server.try_clone()?;
     let (upward, link) = match clip {
         None => (
-            thread::spawn(move || {
-                crate::rt::raise_this_thread();
-                let (mut from, mut to) = (up_client, up_server);
-                let _ = copy(&mut from, &mut to);
-                let _ = to.shutdown(Shutdown::Both);
-                let _ = from.shutdown(Shutdown::Both);
-            }),
+            {
+                let filter = trip.is_some().then(filter);
+                thread::spawn(move || {
+                    crate::rt::raise_this_thread();
+                    let (mut from, mut to) = (up_client, up_server);
+                    let _ = match filter {
+                        Some(f) => copy_filtered(&mut from, &mut to, f),
+                        None => copy(&mut from, &mut to),
+                    };
+                    let _ = to.shutdown(Shutdown::Both);
+                    let _ = from.shutdown(Shutdown::Both);
+                })
+            },
             None,
         ),
         Some(hub) => {
@@ -84,10 +101,11 @@ pub fn serve_with(
             let to = Arc::new(Mutex::new(up_server));
             let link = Arc::new(hub.link(Arc::clone(&to) as crate::clipboard::Uplink));
             let up_link = Arc::clone(&link);
+            let filter = filter();
             (
                 thread::spawn(move || {
                     crate::rt::raise_this_thread();
-                    upward_frames(&up_client, &to, &up_link);
+                    upward_frames(&up_client, &to, &up_link, filter);
                     let _ = to_close.shutdown(Shutdown::Both);
                     let _ = up_client.shutdown(Shutdown::Both);
                 }),
@@ -108,6 +126,7 @@ pub fn serve_with(
         &moves_in,
         &smoothing,
         link.as_deref(),
+        trip.as_deref(),
     );
     TRACE.record(Instant::now(), Event::Close { conn });
     let _ = server.shutdown(Shutdown::Both);
@@ -133,12 +152,37 @@ fn copy(from: &mut TcpStream, to: &mut TcpStream) -> io::Result<()> {
     }
 }
 
+/// Like `copy`, passing on what `filter` lets through.
+fn copy_filtered(from: &mut TcpStream, to: &mut TcpStream, mut filter: UpFilter) -> io::Result<()> {
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut out = Vec::new();
+    let mut breather = Breather::new();
+    loop {
+        breather.breathe();
+        let n = match from.read(&mut buf) {
+            Ok(0) => return Ok(()),
+            Ok(n) => n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        filter.feed(&buf[..n], false, &mut out);
+        if !out.is_empty() {
+            to.write_all(&out)?;
+            trim(&mut out);
+        }
+    }
+}
+
 /// Client to server, frame by frame, with the hub's frames written in
 /// between. Reads block; a frame that goes on keeps the server end locked
 /// until its last byte is written. The hub lets this thread in between its
 /// frames (see `ClipLink::lock_uplink`).
-fn upward_frames(mut from: &TcpStream, to: &Mutex<TcpStream>, link: &ClipLink) {
-    let mut filter = UpFilter::new();
+fn upward_frames(
+    mut from: &TcpStream,
+    to: &Mutex<TcpStream>,
+    link: &ClipLink,
+    mut filter: UpFilter,
+) {
     let mut buf = vec![0u8; 64 * 1024];
     let mut out = Vec::new();
     let mut held = None;
@@ -173,6 +217,7 @@ fn downward(
     moves_in: &AtomicU64,
     smoothing: &AtomicBool,
     clip: Option<&ClipLink>,
+    trips: Option<&Conn>,
 ) -> io::Result<Stats> {
     let mut clip_route = DownRoute::new();
     let mut frames = FrameBuf::new();
@@ -216,6 +261,11 @@ fn downward(
                             }
                         }
                         n_other += 1;
+                        if let Some(c) = trips
+                            && roundtrip::is_query(&frame)
+                        {
+                            c.server_asked();
+                        }
                         let tick = moves.tick_at();
                         if let Some(m) = moves.on_other(&frame, now) {
                             out.extend_from_slice(&m);
@@ -264,6 +314,9 @@ fn downward(
                 }
             } else if let Some(m) = moves.on_tick(now, interval) {
                 out.extend_from_slice(&m);
+                if trips.is_some_and(|c| c.probe_due(now)) {
+                    out.extend_from_slice(&roundtrip::QINF);
+                }
                 if TRACE.on() {
                     let kind = if tick.is_some() {
                         SendKind::Tick

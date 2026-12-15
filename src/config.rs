@@ -27,7 +27,7 @@ pub const DEFAULT_MAX_POLLING_RATE: u32 = 8000;
 pub const DEFAULT_SMOOTHING: bool = true;
 /// Clipboard sharing is on by default on Linux; on Windows and macOS the
 /// Synergy client shares the clipboard itself and the relay has none.
-pub const DEFAULT_CLIPBOARD: bool = !FIXED_ONLY;
+pub const DEFAULT_CLIPBOARD: bool = !NO_CLIPBOARD;
 pub const DEFAULT_UPDATE: Policy = Policy::Notify;
 
 pub const KEYS: [&str; 10] = [
@@ -43,8 +43,8 @@ pub const KEYS: [&str; 10] = [
     "update",
 ];
 
-/// The system this build runs on when it has fixed mode only and no
-/// clipboard of the relay's own; `None` on Linux, which has both.
+/// The system this build runs on when it has no clipboard of the relay's
+/// own and starts in fixed mode unless told otherwise; `None` on Linux.
 const LIMITED_ON: Option<&str> = if cfg!(windows) {
     Some("Windows")
 } else if cfg!(target_os = "macos") {
@@ -53,13 +53,17 @@ const LIMITED_ON: Option<&str> = if cfg!(windows) {
     None
 };
 
-/// True where adaptive mode is not available (Windows and macOS): it
-/// measures the backlog of a Linux desktop.
-pub const FIXED_ONLY: bool = LIMITED_ON.is_some();
+/// True where the relay has no clipboard of its own (Windows and macOS).
+pub const NO_CLIPBOARD: bool = LIMITED_ON.is_some();
+
+/// The mode when none is set: adaptive on Linux, fixed on Windows and
+/// macOS, where adaptive mode times the client's answers instead of reading
+/// the desktop's backlog and is chosen by hand.
+pub const DEFAULT_MODE: Mode = Mode::default_for(NO_CLIPBOARD);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
-    /// Follow the compositor backlog within the configured range (Linux).
+    /// Follow how well the desktop keeps up within the configured range.
     Adaptive,
     /// Always use `polling_rate`.
     Fixed,
@@ -73,12 +77,8 @@ impl Mode {
         }
     }
 
-    fn default_for(fixed_only: bool) -> Self {
-        if fixed_only {
-            Mode::Fixed
-        } else {
-            Mode::Adaptive
-        }
+    const fn default_for(limited: bool) -> Self {
+        if limited { Mode::Fixed } else { Mode::Adaptive }
     }
 }
 
@@ -464,8 +464,8 @@ pub fn resolve(cli: RawConfig, file: RawConfig) -> Result<Settings, String> {
     resolve_on(cli, file, LIMITED_ON)
 }
 
-/// `limited` names the system when it has fixed mode only and no clipboard
-/// of the relay's own (see `LIMITED_ON`).
+/// `limited` names the system when it has no clipboard of the relay's own
+/// and starts in fixed mode (see `LIMITED_ON`).
 fn resolve_on(cli: RawConfig, file: RawConfig, limited: Option<&str>) -> Result<Settings, String> {
     let listen = parse_listen(
         cli.listen
@@ -489,13 +489,6 @@ fn resolve_on(cli: RawConfig, file: RawConfig, limited: Option<&str>) -> Result<
         Some("fixed") => Mode::Fixed,
         Some(other) => return Err(format!("mode must be adaptive or fixed, got {other}")),
     };
-    if let Some(system) = limited
-        && mode == Mode::Adaptive
-    {
-        return Err(format!(
-            "mode adaptive is not available on {system}, use fixed"
-        ));
-    }
     let polling_rate = cli
         .polling_rate
         .or(file.polling_rate)
@@ -618,9 +611,12 @@ listen: {listen}
 # The starting rate in adaptive mode; the rate used in fixed mode.
 polling_rate: {rate}
 
-# adaptive: follow how well the desktop keeps up (Linux only). The Synergy
-#   client and the Wayland compositor or X server it talks to are found
-#   automatically. Moves the desktop has not taken yet are counted every
+# adaptive: follow how well the desktop keeps up. On Linux the Synergy client
+#   and the Wayland compositor or X server it talks to are found automatically,
+#   and the moves the desktop has not taken yet are counted. On Windows and
+#   macOS, or when no such desktop is found, the relay asks the client for its
+#   screen info behind the moves instead (the server does not see it), and an
+#   answer {rtt_ms} ms or more late counts as moves piled up. One sample is taken every
 #   {tick_ms} ms, and every {samples} samples taken while the cursor moves ({verdict_s} s of
 #   steady motion) are judged; a resting cursor changes nothing. The rate may
 #   be any whole number of Hz between min_polling_rate and max_polling_rate.
@@ -628,7 +624,7 @@ polling_rate: {rate}
 #   {max_drop}%, more for a larger share (below {strong_pct}% only {busy_run} times in a row).
 #   No backlog at all: the rate rises by {raise_pct}%. After a drop it rises again
 #   only after {clean_after} clean verdicts and stays below the busy rate for {ceiling} verdicts.
-# fixed: always use polling_rate (the only mode on Windows and macOS).
+# fixed: always use polling_rate (the default on Windows and macOS).
 mode: {mode}
 
 # The range adaptive mode moves within. min_polling_rate <= polling_rate <=
@@ -668,6 +664,7 @@ update: {update}
         listen = yaml_text(&s.listen.to_string()),
         rates = rates_list(),
         tick_ms = adapt::TICK.as_millis(),
+        rtt_ms = crate::roundtrip::RTT_BUSY.as_millis(),
         samples = adapt::VERDICT_SAMPLES,
         verdict_s = adapt::VERDICT_EVERY.as_secs_f64(),
         down_pct = (adapt::DOWN_RATIO * 100.0).round(),
@@ -1182,21 +1179,18 @@ mod tests {
     }
 
     #[test]
-    fn windows_and_macos_are_fixed_only() {
+    fn windows_and_macos_start_fixed_and_have_no_clipboard() {
         for system in ["Windows", "macOS"] {
             let s = resolve_on(RawConfig::default(), parse(UP).unwrap(), Some(system)).unwrap();
             assert_eq!(s.mode, Mode::Fixed);
             assert!(!s.clipboard);
-            let e = resolve_on(
+            let s = resolve_on(
                 RawConfig::default(),
-                parse(&format!("{UP}mode: adaptive\n")).unwrap(),
+                parse(&format!("{UP}mode: adaptive\nmin_polling_rate: 500\n")).unwrap(),
                 Some(system),
             )
-            .unwrap_err();
-            assert_eq!(
-                e,
-                format!("mode adaptive is not available on {system}, use fixed")
-            );
+            .unwrap();
+            assert_eq!((s.mode, s.min_polling_rate), (Mode::Adaptive, 500));
             let e = resolve_on(
                 RawConfig::default(),
                 parse(&format!("{UP}clipboard: true\n")).unwrap(),
@@ -1209,8 +1203,9 @@ mod tests {
             );
         }
         assert_eq!(load_str(UP).unwrap().mode, Mode::Adaptive);
-        assert_eq!(FIXED_ONLY, cfg!(any(windows, target_os = "macos")));
-        assert_eq!(DEFAULT_CLIPBOARD, !FIXED_ONLY);
+        assert_eq!(NO_CLIPBOARD, cfg!(any(windows, target_os = "macos")));
+        assert_eq!(DEFAULT_CLIPBOARD, !NO_CLIPBOARD);
+        assert_eq!(DEFAULT_MODE == Mode::Fixed, NO_CLIPBOARD);
     }
 
     #[test]

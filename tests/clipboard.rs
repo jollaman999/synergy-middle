@@ -85,6 +85,7 @@ impl Rig {
                 Arc::new(AtomicU64::new(0)),
                 Arc::new(AtomicBool::new(false)),
                 Some(&h),
+                None,
             );
         });
         let client = TcpStream::connect(relay_addr).unwrap();

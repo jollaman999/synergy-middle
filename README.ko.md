@@ -64,12 +64,19 @@ Windows 서버 참고: "포인터 정확도 향상" 이 켜져 있으면, 저희
 - 클라이언트 → 서버: 클립보드(아래)를 빼고 그대로 복사합니다.
 - 네트워크가 잠깐 막혔다 풀리며 몰려온 이동은 가장 최신 하나로 줄어듭니다.
   밀린 이동을 다시 재생하지 않고 커서가 있어야 할 자리로 바로 갑니다.
-- 자동 조절 모드(Linux 기본): 25ms 마다 클라이언트 입력 소켓의 데스크톱 쪽 끝에
+- 자동 조절 모드(Linux 기본, Windows·macOS 는 `mode: adaptive` 로 켬): 25ms 마다 클라이언트 입력 소켓의 데스크톱 쪽 끝에
   쌓인 못 읽은 바이트(Recv-Q)를 읽습니다. Wayland 에서는 libei 소켓의 컴포지터 쪽,
   libei 가 없으면 클라이언트 X 연결의 X 서버 쪽입니다. 따로 설정할 것은 없습니다.
   클라이언트는 중계 포트로 들어온 TCP 연결로, 데스크톱은 `$XDG_RUNTIME_DIR/wayland-N`
   이나 `/tmp/.X11-unix/XN` 을 열고 있는 프로세스로 NETLINK_SOCK_DIAG 와 /proc 에서
   찾습니다(`ss` 없음, 추가 권한 없음). 그 뒤로는 그 소켓만 물어서 부담이 적습니다.
+  Windows·macOS 와, Linux 에서 그런 소켓을 못 찾았을 때는 클라이언트의 답 시간을
+  잽니다. 커서가 움직이는 동안 25ms 에 한 번까지, 한 번에 하나씩 이동 뒤에 화면 정보
+  요청(`QINF`)을 끼우고 클라이언트의 답(`DINF`)은 중계기가 가져가 서버에는 가지
+  않습니다. 클라이언트는 받은 순서대로 처리하므로 답이 8ms 이상 늦거나 8ms 가 지나도
+  답이 없으면 앞선 이동을 아직 처리 중인 것이라 밀림으로 셉니다. 답해도 클라이언트에는
+  바뀌는 것이 없고, 서버가 직접 보낸 요청의 답은 전처럼 서버로 갑니다. 쓰는 신호는
+  `adaptive signal: ...` 로 로그에 남고 정보 창에 나옵니다.
   레이트는 `min_polling_rate`~`max_polling_rate` 사이의 아무 정수 Hz(예: 1370 Hz)가
   될 수 있어서, 단계 하나 아래가 아니라 데스크톱이 받아 내는 가장 높은 레이트에
   머뭅니다. 샘플은 커서가 움직이는 동안만 세고, 움직인 샘플이 40개(꾸준히 움직이면
@@ -180,8 +187,8 @@ CPU 에 맞는 압축 파일을 내려받습니다(PowerShell 에서 `$env:PROCE
 `%APPDATA%\synergy-middle\config.yaml` 을 fixed 모드로 만들고, 로그인할 때 자동으로
 띄우고, 시작 메뉴에 "synergy-middle settings" 를 `synergy-middle.ico` 아이콘으로
 넣습니다. `install.ps1 -Uninstall`
-로 지웁니다. Windows 는 fixed 모드만 됩니다. 맞춰 조절할 컴포지터 대기열이 없기
-때문입니다.
+로 지웁니다. Windows 는 fixed 모드로 시작합니다. `mode: adaptive` 로 두면 읽을
+컴포지터 대기열이 없으므로 클라이언트의 답 시간을 잽니다(동작 방식 참고).
 
 ### macOS
 
@@ -212,8 +219,8 @@ sh install-mac.sh
 
 macOS 에서는:
 
-- Windows 처럼 fixed 모드만 됩니다. adaptive 모드는 Linux 데스크톱의 밀림을 재기
-  때문입니다. `mode: adaptive` 는 에러입니다.
+- Windows 처럼 fixed 모드로 시작합니다. `mode: adaptive` 로 두면 클라이언트의 답
+  시간을 잽니다(동작 방식 참고).
 - `clipboard` 는 `false` 만 됩니다. macOS 용 Synergy 클라이언트가 클립보드를 직접
   공유합니다.
 - 중계 스레드는 Mach time constraint 정책을 받고(동작 방식 참고), Synergy
@@ -309,7 +316,7 @@ update: notify                 # notify | off, 하루에 한 번 새 릴리스 �
 --config FILE              읽을 YAML 설정 파일
 --listen IP:PORT           로컬 Synergy 클라이언트가 붙을 주소 (기본 127.0.0.1:24800)
 --upstream HOST:PORT       실제 Synergy 서버 (여기나 설정 파일 중 한 곳에 필수)
---mode adaptive|fixed      데스크톱 밀림에 맞춰 레이트 조절, 또는 고정 (기본 adaptive, Windows·macOS 는 fixed 만)
+--mode adaptive|fixed      데스크톱 밀림에 맞춰 레이트 조절, 또는 고정 (기본 adaptive, Windows·macOS 는 fixed)
 --polling-rate HZ          클라이언트로 넘기는 커서 이동의 초당 최대 횟수,
                            자동 조절에서는 시작값 (기본 1000)
 --min-polling-rate HZ      자동 조절 최저 레이트 (기본 250)

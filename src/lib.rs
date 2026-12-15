@@ -17,6 +17,7 @@ pub mod log_view;
 pub mod portal_clip;
 pub mod relay;
 pub mod resample;
+pub mod roundtrip;
 pub mod rt;
 pub mod settings_ui;
 pub mod status_file;

@@ -39,6 +39,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use crate::frame::MAX_FRAME;
+use crate::roundtrip;
 use crate::synergy_clip::{
     self as sc, Assembler, Clipboard, DEFAULT_MAX_BYTES, Format, ID_CLIPBOARD, ID_COUNT,
     MARK_START, MAX_LIMIT, Progress,
@@ -386,7 +387,9 @@ fn dclp_route(latched: &mut [bool; ID_COUNT as usize], head: &[u8], active: bool
 
 /// Sorts the client's byte stream into what goes on to the server, frame
 /// by frame, without holding back a frame until it is complete. While
-/// active, the client's own `CCLP` and `DCLP` are dropped.
+/// active, the client's own `CCLP` and `DCLP` are dropped. With a
+/// connection to time (`with_round_trips`), the `DINF`s that answer its
+/// probes are dropped too.
 #[derive(Debug, Default)]
 pub struct UpFilter {
     /// The start of a frame not yet routed.
@@ -397,11 +400,21 @@ pub struct UpFilter {
     dropping: [bool; ID_COUNT as usize],
     /// The stream is not Synergy framing; everything goes on.
     raw: bool,
+    /// Decides which `DINF`s go on (see `roundtrip`).
+    trips: Option<Arc<roundtrip::Conn>>,
 }
 
 impl UpFilter {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Like `new`, dropping the answers to `conn`'s probes.
+    pub fn with_round_trips(conn: Arc<roundtrip::Conn>) -> Self {
+        Self {
+            trips: Some(conn),
+            ..Self::default()
+        }
     }
 
     /// Appends to `out` what of `data` goes on to the server. True when
@@ -468,6 +481,7 @@ impl UpFilter {
         match self.head.get(4..8) {
             Some(b"CCLP") => !active,
             Some(b"DCLP") => !dclp_route(&mut self.dropping, &self.head, active),
+            Some(b"DINF") => self.trips.as_ref().is_none_or(|c| c.answer(Instant::now())),
             _ => true,
         }
     }
@@ -1184,6 +1198,30 @@ mod tests {
         for split in [1, 2, 5, 14, 15, 100, 4096] {
             let (out, _) = filter_all(&stream, true, split);
             assert_eq!(out, want, "split {split}");
+        }
+    }
+
+    #[test]
+    fn answers_to_probes_are_dropped_in_pieces_too() {
+        let trips = crate::roundtrip::RoundTrips::new();
+        trips.set_probing(true);
+        let conn = Arc::new(trips.connection());
+        let info = encode(b"DINF\x00\x00\x00\x00\x07\x80\x04\x38\x00\x00\x00\x10\x00\x20");
+        let mut stream = encode(b"CALV");
+        stream.extend(&info);
+        stream.extend(encode(b"CNOP"));
+        stream.extend(&info);
+        let mut want = encode(b"CALV");
+        want.extend(encode(b"CNOP"));
+        want.extend(&info);
+        for split in [1, 3, 7, 100] {
+            assert!(conn.probe_due(Instant::now() + Duration::from_secs(split as u64)));
+            let mut f = UpFilter::with_round_trips(Arc::clone(&conn));
+            let mut out = Vec::new();
+            for piece in stream.chunks(split) {
+                f.feed(piece, false, &mut out);
+            }
+            assert_eq!(out, want, "split {split}: the second one was not asked for");
         }
     }
 

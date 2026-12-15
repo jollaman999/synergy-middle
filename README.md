@@ -69,7 +69,8 @@ Turning it off made the pointer speed the same at every polling rate.
 - Client to server: copied unchanged, apart from the clipboard (below).
 - A burst that arrives after a network stall collapses to its newest move, so
   the cursor jumps to where it should be instead of replaying the backlog.
-- Adaptive mode (default on Linux): every 25 ms the relay reads the unread
+- Adaptive mode (default on Linux; set `mode: adaptive` on Windows and
+  macOS): every 25 ms the relay reads the unread
   bytes (Recv-Q) on the desktop's end of the client's input socket: the Wayland
   compositor's end of the libei socket, or without libei the X server's end of
   the client's X connection. Nothing has to be configured: the client is found
@@ -77,6 +78,16 @@ Turning it off made the pointer speed the same at every polling rate.
   listening on `$XDG_RUNTIME_DIR/wayland-N` or `/tmp/.X11-unix/XN`, through
   NETLINK_SOCK_DIAG and /proc (no `ss`, no extra privileges). After that only
   those sockets are queried, so polling stays cheap.
+  On Windows and macOS, and on Linux when no such socket is found, the relay
+  times the client instead: while the cursor moves it puts a screen info
+  query (`QINF`) behind a move at most every 25 ms, one at a time, and takes
+  the client's answer (`DINF`) out of the stream, so the server never sees
+  it. The client handles messages in order, so an answer that comes 8 ms or
+  more late, or a query still open after 8 ms, means it is still busy with
+  the moves before and counts as a backlog. Answering changes nothing on the
+  client; queries from the server itself are answered to the server as
+  before. The signal in use is logged as `adaptive signal: ...` and shown in
+  the info window.
   The rate may be any whole number of Hz between `min_polling_rate` and
   `max_polling_rate` (for example 1370 Hz), so it settles on the highest rate
   the desktop takes rather than on the step below it. Samples count only while
@@ -202,8 +213,9 @@ program to `%LOCALAPPDATA%\Programs\synergy-middle`, creates
 `%APPDATA%\synergy-middle\config.yaml` in fixed mode, starts it at login and
 adds a "synergy-middle settings" Start menu entry with the icon from
 `synergy-middle.ico`. `install.ps1 -Uninstall`
-removes it. Windows has fixed mode only: there is no compositor queue to
-adapt to.
+removes it. Windows starts in fixed mode; with `mode: adaptive` the relay
+times the client's answers, as there is no compositor queue to read (see How
+it works).
 
 ### macOS
 
@@ -235,8 +247,8 @@ Open, or run `xattr -dr com.apple.quarantine synergy-middle.app` first.
 
 On macOS:
 
-- Fixed mode only, as on Windows: adaptive mode measures the backlog of a
-  Linux desktop. `mode: adaptive` is an error.
+- Fixed mode by default, as on Windows; with `mode: adaptive` the relay times
+  the client's answers (see How it works).
 - `clipboard` may only be `false`: the Synergy client for macOS shares the
   clipboard itself.
 - The relay threads get the Mach time constraint policy (see How it works);
@@ -338,7 +350,7 @@ Command line options override the file:
 --config FILE              YAML config file to read
 --listen IP:PORT           where the local Synergy client connects (default 127.0.0.1:24800)
 --upstream HOST:PORT       the real Synergy server (required, here or in the file)
---mode adaptive|fixed      follow the desktop backlog, or keep one rate (default adaptive; Windows, macOS: fixed only)
+--mode adaptive|fixed      follow the desktop backlog, or keep one rate (default adaptive; Windows, macOS: fixed)
 --polling-rate HZ          most cursor moves per second sent to the client;
                            the starting rate in adaptive mode (default 1000)
 --min-polling-rate HZ      lowest rate adaptive mode may pick (default 250)

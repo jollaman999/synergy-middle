@@ -24,6 +24,7 @@ use crate::i18n::{self, Choice, Lang};
 use crate::info_ui;
 use crate::instance::{self, Hold};
 use crate::relay;
+use crate::roundtrip::RoundTrips;
 use crate::settings_ui;
 use crate::status_file::{self, Snapshot};
 use crate::trace::{self, TRACE};
@@ -137,6 +138,8 @@ struct Shared {
     rate_hz: Arc<AtomicU32>,
     moves_in: Arc<AtomicU64>,
     smoothing: Arc<AtomicBool>,
+    /// Probes timing the client in adaptive mode (see `roundtrip`).
+    trips: Arc<RoundTrips>,
     /// Clients relayed to the server right now.
     sessions: AtomicUsize,
     /// The last attempt to reach the server failed.
@@ -247,6 +250,7 @@ fn serve_client(shared: &Arc<Shared>, client: TcpStream, listen: SocketAddr) {
         Arc::clone(&shared.moves_in),
         Arc::clone(&shared.smoothing),
         shared.clip.as_ref(),
+        Some(&shared.trips),
     ) {
         Ok(s) => eprintln!(
             "client {peer} closed: moves received {} sent {}",
@@ -1294,6 +1298,7 @@ fn serve(opts: Options) -> (ExitCode, Option<PathBuf>) {
         rate_hz: rates.hz_shared(),
         moves_in,
         smoothing,
+        trips: rates.round_trips(),
         sessions: AtomicUsize::new(0),
         unreachable: AtomicBool::new(false),
         attempts: Mutex::new(Attempts::default()),

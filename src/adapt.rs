@@ -5,7 +5,9 @@
 //! display server falls behind, unread bytes pile up on its end of that
 //! socket. `detect` finds that socket from the connection to our listen
 //! port; after that the queue (Recv-Q) is read through NETLINK_SOCK_DIAG,
-//! which needs no extra privileges.
+//! which needs no extra privileges. Where no such socket is found (Windows,
+//! macOS, or a Linux desktop `detect` does not know), the backlog is how
+//! late the client answers the probes `roundtrip` sends it instead.
 //!
 //! The rate is any whole number of Hz between the configured bounds. The
 //! backlog is sampled every `TICK`; once `VERDICT_SAMPLES` samples were taken
@@ -34,6 +36,7 @@ use std::time::{Duration, Instant};
 use crate::config::interval_us;
 use crate::detect::{self, Signal};
 use crate::diag::SockDiag;
+use crate::roundtrip::RoundTrips;
 use crate::trace::{Event, TRACE};
 
 /// How often the backlog is sampled.
@@ -377,6 +380,29 @@ impl Rediscover {
 /// The signal adaptive mode measures, as text, for the tray.
 pub type SharedSignal = Arc<Mutex<Option<String>>>;
 
+/// The signal used when no display server socket is found.
+pub fn round_trip_signal(why: &str) -> String {
+    format!("round trip to the Synergy client (no display server socket: {why})")
+}
+
+/// What a backlog sample counts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Unit {
+    /// Unread bytes on the display server's socket.
+    Bytes,
+    /// Microseconds the client was late answering a probe.
+    Micros,
+}
+
+impl Unit {
+    pub fn suffix(self) -> &'static str {
+        match self {
+            Unit::Bytes => "B",
+            Unit::Micros => "us",
+        }
+    }
+}
+
 pub struct Probe {
     listen: SocketAddr,
     inodes: Vec<u32>,
@@ -384,16 +410,19 @@ pub struct Probe {
     found: Option<Result<Signal, String>>,
     diag: Option<SockDiag>,
     shown: SharedSignal,
+    trips: Arc<RoundTrips>,
+    unit: Unit,
 }
 
 impl Probe {
     /// Watches the client connected to `listen`.
     pub fn new(listen: SocketAddr) -> Self {
-        Self::showing(listen, SharedSignal::default())
+        Self::showing(listen, SharedSignal::default(), RoundTrips::new())
     }
 
-    /// Like `new`, and keeps `shown` set to the signal found last.
-    pub fn showing(listen: SocketAddr, shown: SharedSignal) -> Self {
+    /// Like `new`, and keeps `shown` set to the signal found last; without
+    /// a display server socket it turns on and reads `trips`.
+    pub fn showing(listen: SocketAddr, shown: SharedSignal, trips: Arc<RoundTrips>) -> Self {
         Self {
             listen,
             inodes: Vec::new(),
@@ -401,21 +430,33 @@ impl Probe {
             found: None,
             diag: None,
             shown,
+            trips,
+            unit: Unit::Bytes,
         }
     }
 
     fn discover(&mut self) {
         let found = detect::detect(self.listen);
         if self.found.as_ref() != Some(&found) {
-            match &found {
-                Ok(s) => eprintln!("adaptive signal: {s}"),
-                Err(why) => eprintln!("adaptive signal: none ({why})"),
-            }
-            let text = found.as_ref().ok().map(|s| s.to_string());
-            *self.shown.lock().unwrap_or_else(|e| e.into_inner()) = text;
+            let text = match &found {
+                Ok(s) => s.to_string(),
+                Err(why) => round_trip_signal(why),
+            };
+            eprintln!("adaptive signal: {text}");
+            *self.shown.lock().unwrap_or_else(|e| e.into_inner()) = Some(text);
         }
         self.inodes = found.as_ref().map(|s| s.inodes.clone()).unwrap_or_default();
         self.found = Some(found);
+    }
+
+    /// What the last sample counted.
+    pub fn unit(&self) -> Unit {
+        self.unit
+    }
+
+    /// Stops the probes; the rate thread calls it when it stops adapting.
+    pub fn stop(&self) {
+        self.trips.set_probing(false);
     }
 
     pub fn sample(&mut self) -> Option<u64> {
@@ -425,8 +466,12 @@ impl Probe {
             self.discover();
         }
         if self.inodes.is_empty() {
-            return None;
+            self.trips.set_probing(true);
+            self.unit = Unit::Micros;
+            return self.trips.sample(now);
         }
+        self.trips.set_probing(false);
+        self.unit = Unit::Bytes;
         let backlog = self.read_backlog();
         match backlog {
             Some(_) => self.schedule.read_ok(),
@@ -474,6 +519,7 @@ pub struct Rates {
     commands: Sender<Command>,
     signal: SharedSignal,
     hz: Arc<AtomicU32>,
+    trips: Arc<RoundTrips>,
 }
 
 impl Rates {
@@ -489,6 +535,11 @@ impl Rates {
     /// The rate in use as it changes, set together with the interval.
     pub fn hz_shared(&self) -> Arc<AtomicU32> {
         Arc::clone(&self.hz)
+    }
+
+    /// The probes the relay sends while no display server socket is found.
+    pub fn round_trips(&self) -> Arc<RoundTrips> {
+        Arc::clone(&self.trips)
     }
 
     /// The signal adaptive mode measures, if one was found.
@@ -550,6 +601,8 @@ pub fn spawn(
     };
     let hz = Arc::new(AtomicU32::new(start_hz));
     let current = Arc::clone(&hz);
+    let trips = RoundTrips::new();
+    let probe_trips = Arc::clone(&trips);
     let _ = commands.send(first);
     thread::spawn(move || {
         let mut listen = listen;
@@ -572,7 +625,9 @@ pub fn spawn(
                     trace_rate(from, ctl.current_hz(), "adaptive-start");
                     let probe = match running.take() {
                         Some((_, probe)) => probe,
-                        None => Probe::showing(listen, Arc::clone(&shown)),
+                        None => {
+                            Probe::showing(listen, Arc::clone(&shown), Arc::clone(&probe_trips))
+                        }
                     };
                     running = Some((ctl, probe));
                     let now = Instant::now();
@@ -586,7 +641,9 @@ pub fn spawn(
                     let from = interval_us.swap(crate::config::interval_us(hz), Ordering::Relaxed);
                     current.store(hz, Ordering::Relaxed);
                     trace_rate(from, hz, "fixed");
-                    running = None;
+                    if let Some((_, probe)) = running.take() {
+                        probe.stop();
+                    }
                     *shown.lock().unwrap_or_else(|e| e.into_inner()) = None;
                     continue;
                 }
@@ -594,12 +651,17 @@ pub fn spawn(
                     listen = addr;
                     if let Some((_, probe)) = running.as_mut() {
                         *shown.lock().unwrap_or_else(|e| e.into_inner()) = None;
-                        *probe = Probe::showing(listen, Arc::clone(&shown));
+                        probe.stop();
+                        *probe =
+                            Probe::showing(listen, Arc::clone(&shown), Arc::clone(&probe_trips));
                     }
                     continue;
                 }
                 Err(RecvTimeoutError::Timeout) => {}
-                Err(RecvTimeoutError::Disconnected) => return,
+                Err(RecvTimeoutError::Disconnected) => {
+                    probe_trips.set_probing(false);
+                    return;
+                }
             }
             let Some((ctl, probe)) = running.as_mut() else {
                 continue;
@@ -667,7 +729,7 @@ pub fn spawn(
             let eventful = sum.active > 0 || sum.low_hz.is_some_and(|l| l != sum.high_hz);
             if now >= next_log && eventful {
                 eprintln!(
-                    "adapt last {}s: polling rate {}Hz ({}..{}Hz), backlog in {}/{} moving samples max {}B, unreadable {}/{}",
+                    "adapt last {}s: polling rate {}Hz ({}..{}Hz), backlog in {}/{} moving samples max {}{}, unreadable {}/{}",
                     LOG_EVERY.as_secs(),
                     ctl.current_hz(),
                     sum.low_hz.unwrap_or(ctl.current_hz()),
@@ -675,6 +737,7 @@ pub fn spawn(
                     sum.busy,
                     sum.active,
                     sum.max_backlog,
+                    probe.unit().suffix(),
                     sum.blind,
                     sum.ticks
                 );
@@ -689,6 +752,7 @@ pub fn spawn(
         commands,
         signal,
         hz,
+        trips,
     }
 }
 

@@ -68,15 +68,11 @@ pub const QUIT_RELAY_EXIT: u8 = 3;
 
 /// Modes this build can run.
 pub fn modes() -> &'static [Mode] {
-    if config::FIXED_ONLY {
-        &[Mode::Fixed]
-    } else {
-        &[Mode::Adaptive, Mode::Fixed]
-    }
+    &[Mode::Adaptive, Mode::Fixed]
 }
 
 fn default_mode() -> Mode {
-    modes()[0]
+    config::DEFAULT_MODE
 }
 
 /// What the window edits. `min_polling_rate` and `max_polling_rate` keep
@@ -272,7 +268,6 @@ impl Field {
     pub fn is_shown(self, form: &Form) -> bool {
         match self {
             Field::Range => form.mode == Mode::Adaptive,
-            // With one mode to pick from (Windows, macOS) the row is left out.
             Field::Mode => modes().len() > 1,
             Field::Clipboard => cfg!(target_os = "linux"),
             _ => true,
@@ -1251,38 +1246,24 @@ mod tests {
         assert_eq!((f.min_polling_rate, f.max_polling_rate), (125, 1000));
         assert_eq!(f.to_settings().unwrap().mode, Mode::Fixed);
         f.mode = Mode::Adaptive;
-        if config::FIXED_ONLY {
-            assert_eq!(f.to_settings().unwrap_err(), ADAPTIVE_REFUSED);
-            assert_eq!((f.min_polling_rate, f.max_polling_rate), (125, 1000));
-            return;
-        }
         let s = f.to_settings().unwrap();
         assert_eq!((s.min_polling_rate, s.max_polling_rate), (125, 1000));
     }
 
-    /// The error for adaptive mode where it is not available.
-    const ADAPTIVE_REFUSED: &str = if cfg!(target_os = "macos") {
-        "mode adaptive is not available on macOS, use fixed"
-    } else {
-        "mode adaptive is not available on Windows, use fixed"
-    };
-
-    #[cfg(any(windows, target_os = "macos"))]
     #[test]
-    fn adaptive_is_refused_on_windows_and_macos() {
-        assert_eq!(modes(), [Mode::Fixed]);
-        assert_eq!(Form::default().mode, Mode::Fixed);
-        let e = form(Mode::Adaptive, 500, 125, 4000)
-            .to_settings()
-            .unwrap_err();
-        assert_eq!(e, ADAPTIVE_REFUSED);
+    fn both_modes_are_offered_and_the_default_follows_the_system() {
+        assert_eq!(modes(), [Mode::Adaptive, Mode::Fixed]);
+        let fixed_first = cfg!(any(windows, target_os = "macos"));
+        assert_eq!(Form::default().mode == Mode::Fixed, fixed_first);
+        let s = form(Mode::Adaptive, 500, 125, 4000).to_settings().unwrap();
+        assert_eq!(s.mode, Mode::Adaptive);
         let raw = RawConfig {
             mode: Some("adaptive".into()),
             polling_rate: Some(500),
             ..RawConfig::default()
         };
         let f = Form::from_raw(&raw);
-        assert_eq!((f.mode, f.polling_rate), (Mode::Fixed, 500));
+        assert_eq!((f.mode, f.polling_rate), (Mode::Adaptive, 500));
     }
 
     #[test]
@@ -1290,25 +1271,17 @@ mod tests {
         let e = form(Mode::Adaptive, 4000, 250, 2000)
             .to_settings()
             .unwrap_err();
-        if config::FIXED_ONLY {
-            assert_eq!(e, ADAPTIVE_REFUSED);
-        } else {
-            assert_eq!(
-                e,
-                "polling_rate 4000 is outside min_polling_rate..max_polling_rate (250..2000)"
-            );
-        }
+        assert_eq!(
+            e,
+            "polling_rate 4000 is outside min_polling_rate..max_polling_rate (250..2000)"
+        );
         let e = form(Mode::Adaptive, 500, 1000, 250)
             .to_settings()
             .unwrap_err();
-        if config::FIXED_ONLY {
-            assert_eq!(e, ADAPTIVE_REFUSED);
-        } else {
-            assert_eq!(
-                e,
-                "min_polling_rate 1000 is larger than max_polling_rate 250"
-            );
-        }
+        assert_eq!(
+            e,
+            "min_polling_rate 1000 is larger than max_polling_rate 250"
+        );
 
         let mut f = form(Mode::Fixed, 1000, 250, 2000);
         f.upstream = "  ".into();
@@ -1392,7 +1365,7 @@ mod tests {
         .unwrap();
         let (f, e) = load_form(&path);
         let e = e.unwrap();
-        let want = if config::FIXED_ONLY {
+        let want = if config::DEFAULT_MODE == Mode::Fixed {
             "max_polling_rate is not used in fixed mode"
         } else {
             "polling_rate 4000 is outside"
@@ -1438,16 +1411,7 @@ mod tests {
         assert!(save_form(&path, &bad).is_err());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
 
-        let mut good = if config::FIXED_ONLY {
-            form(
-                Mode::Fixed,
-                2000,
-                config::DEFAULT_MIN_POLLING_RATE,
-                config::DEFAULT_MAX_POLLING_RATE,
-            )
-        } else {
-            form(Mode::Adaptive, 500, 125, 4000)
-        };
+        let mut good = form(Mode::Adaptive, 500, 125, 4000);
         save_form(&path, &good).unwrap();
         assert_eq!(load_form(&path), (good.clone(), None));
         good.smoothing = false;
@@ -1757,7 +1721,7 @@ mod tests {
         if modes().len() > 1 {
             want.push("mode");
         }
-        if modes()[0] == Mode::Adaptive {
+        if default_mode() == Mode::Adaptive {
             want.extend(["min_polling_rate", "max_polling_rate", t(Key::MaxSummary)]);
         }
         if cfg!(target_os = "linux") {
@@ -2013,7 +1977,10 @@ mod tests {
             Field::of_error("min_polling_rate 1000 is larger than max_polling_rate 250"),
             Some(Field::Range)
         );
-        assert_eq!(Field::of_error(ADAPTIVE_REFUSED), Some(Field::Mode));
+        assert_eq!(
+            Field::of_error("mode must be adaptive or fixed, got x"),
+            Some(Field::Mode)
+        );
         assert_eq!(
             Field::of_error("/x/config.yaml: polling_rate 4000 is outside"),
             None,
