@@ -121,14 +121,21 @@ synergy-middle 은 하나만 돕니다. 도는 중에 다시 띄우면(로그인
 
 ### Linux
 
-[Releases](https://github.com/jollaman999/synergy-middle/releases) 에서
-`synergy-middle-vX.Y.Z-x86_64-linux.tar.gz` 를 내려받습니다. glibc 2.31 기준으로
-빌드해서 2020년 무렵 이후의 x86_64 리눅스 데스크톱(Ubuntu 20.04, Debian 11 이후)에서
-돌아갑니다. 설정 창은 열 때 시스템의 X11, Wayland, OpenGL 라이브러리를 씁니다.
+[Releases](https://github.com/jollaman999/synergy-middle/releases) 에서 CPU 에 맞는
+압축 파일을 내려받습니다(`uname -m` 이 CPU 를 알려 줍니다).
+
+| CPU | 압축 파일 |
+|-----|-----------|
+| x86_64 | `synergy-middle-vX.Y.Z-x86_64-linux.tar.gz` |
+| aarch64 (ARM64) | `synergy-middle-vX.Y.Z-aarch64-linux.tar.gz` |
+
+둘 다 glibc 2.31 기준으로 빌드해서 2020년 무렵 이후의 리눅스 데스크톱(Ubuntu 20.04,
+Debian 11 이후)에서 돌아갑니다. 설정 창은 열 때 시스템의 X11, Wayland, OpenGL
+라이브러리를 씁니다.
 
 ```sh
-tar xzf synergy-middle-v*-x86_64-linux.tar.gz
-cd synergy-middle-v*-x86_64-linux
+tar xzf synergy-middle-v*-$(uname -m)-linux.tar.gz
+cd synergy-middle-v*-$(uname -m)-linux
 ./install.sh
 ```
 
@@ -158,8 +165,15 @@ XEmbed 트레이로도 띄웁니다. 확장이 없는 순정 GNOME 에는 트레
 
 ### Windows
 
-`synergy-middle-vX.Y.Z-x86_64-windows.zip` 을 내려받아 풀고 PowerShell 에서
-`install.ps1` 을 실행합니다(`powershell -ExecutionPolicy Bypass -File install.ps1`).
+CPU 에 맞는 압축 파일을 내려받습니다(PowerShell 에서 `$env:PROCESSOR_ARCHITECTURE` 가
+`AMD64` 나 `ARM64` 를 알려 줍니다).
+
+| CPU | 압축 파일 |
+|-----|-----------|
+| x86_64 (AMD64) | `synergy-middle-vX.Y.Z-x86_64-windows.zip` |
+| aarch64 (ARM64) | `synergy-middle-vX.Y.Z-aarch64-windows.zip` |
+
+풀고 PowerShell 에서 `install.ps1` 을 실행합니다(`powershell -ExecutionPolicy Bypass -File install.ps1`).
 프로그램을 `%LOCALAPPDATA%\Programs\synergy-middle` 에 복사하고,
 `%APPDATA%\synergy-middle\config.yaml` 을 fixed 모드로 만들고, 로그인할 때 자동으로
 띄우고, 시작 메뉴에 "synergy-middle settings" 를 `synergy-middle.ico` 아이콘으로
@@ -180,16 +194,26 @@ cargo build --release
 ```sh
 make test
 make install        # cargo build --release 뒤 ./install.sh
-make release        # dist/ 에 Linux 와 Windows 압축 파일
+make release        # dist/ 에 x86_64·aarch64 압축 파일과 SHA256SUMS
 ```
 
 `make release` 는 `scripts/build-release.sh` 를 돌리고, 이 스크립트는 docker 로
-`Dockerfile`(BuildKit)에서 두 바이너리를 빌드합니다. 바이너리만 꺼내려면:
+`Dockerfile`(BuildKit)에서 Linux 와 Windows 바이너리를 x86_64 와 aarch64 로 빌드합니다.
+`./scripts/build-release.sh linux-aarch64`(또는 `make release TARGETS=linux-aarch64`)는
+압축 파일 하나만 만들고, `linux`, `windows`, `x86_64`, `aarch64` 는 그에 맞는 둘을
+만듭니다. aarch64 Linux 는 Debian 의 gcc-aarch64-linux-gnu 로, aarch64 Windows 는
+버전과 체크섬을 고정한 [llvm-mingw](https://github.com/mstorsjo/llvm-mingw) 로 크로스
+빌드합니다. 바이너리만 꺼내려면:
 
 ```sh
-docker build --target linux -o dist/out .     # dist/out/synergy-middle
-docker build --target windows -o dist/out .   # dist/out/synergy-middle.exe
+docker build --target linux-x86_64 -o dist/out .      # dist/out/synergy-middle
+docker build --target linux-aarch64 -o dist/out .     # dist/out/synergy-middle
+docker build --target windows-x86_64 -o dist/out .    # dist/out/synergy-middle.exe
+docker build --target windows-aarch64 -o dist/out .   # dist/out/synergy-middle.exe
 ```
+
+`linux` 와 `windows` 도 x86_64 단계의 이름으로 그대로 됩니다.
+`make docker-linux-aarch64` 같은 `Makefile` 의 `docker-*` 대상도 같은 명령을 돌립니다.
 
 ## 설정
 

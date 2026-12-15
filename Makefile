@@ -6,16 +6,23 @@ CARGO ?= cargo
 DOCKER ?= docker
 # Arguments for `make run` and `make install`.
 ARGS ?=
-# Where docker-linux and docker-windows put the binary.
+# Where the docker-* targets put the binary.
 OUT ?= dist/out
-# The commit the info window shows for docker-linux and docker-windows.
+# What `make release` builds: any of linux-x86_64 linux-aarch64
+# windows-x86_64 windows-aarch64, or linux, windows, x86_64, aarch64 for two
+# of them. Empty builds all four.
+TARGETS ?=
+# The commit the info window shows for the docker-* targets.
 COMMIT := $(shell git rev-parse --short HEAD 2>/dev/null || echo unknown)
 
+DOCKER_TARGETS := docker-linux-x86_64 docker-linux-aarch64 \
+	docker-windows-x86_64 docker-windows-aarch64
+
 .PHONY: help build test check fmt run install release release-linux \
-	release-windows docker-linux docker-windows icons clean
+	release-windows $(DOCKER_TARGETS) docker-linux docker-windows icons clean
 
 help:
-	@echo "usage: make [target] [ARGS=...]"
+	@echo "usage: make [target] [ARGS=...] [TARGETS=...]"
 	@echo
 	@echo "  help             this list (default)"
 	@echo "  build            cargo build --release"
@@ -27,11 +34,16 @@ help:
 	@echo "                   (e.g. make run ARGS=--settings)"
 	@echo "  install          build, then ./install.sh \$$ARGS"
 	@echo "                   (e.g. make install ARGS=--systemd)"
-	@echo "  release          Linux and Windows archives in dist/ (docker)"
-	@echo "  release-linux    the Linux archive only"
-	@echo "  release-windows  the Windows archive only"
-	@echo "  docker-linux     only the Linux binary, into $(OUT)/ (docker)"
-	@echo "  docker-windows   only the Windows binary, into $(OUT)/ (docker)"
+	@echo "  release          the Linux and Windows archives for x86_64 and"
+	@echo "                   aarch64 in dist/ (docker); TARGETS=... picks"
+	@echo "                   some (e.g. make release TARGETS=linux-aarch64)"
+	@echo "  release-linux    the two Linux archives only"
+	@echo "  release-windows  the two Windows archives only"
+	@echo "  docker-linux-x86_64, docker-linux-aarch64,"
+	@echo "  docker-windows-x86_64, docker-windows-aarch64"
+	@echo "                   only that binary, into $(OUT)/ (docker)"
+	@echo "  docker-linux     same as docker-linux-x86_64"
+	@echo "  docker-windows   same as docker-windows-x86_64"
 	@echo "  icons            redraw contrib/synergy-middle.ico"
 	@echo "  clean            cargo clean (dist/ is kept)"
 
@@ -67,7 +79,7 @@ install: build
 	./install.sh $(ARGS)
 
 release:
-	./scripts/build-release.sh
+	./scripts/build-release.sh $(TARGETS)
 
 release-linux:
 	./scripts/build-release.sh linux
@@ -75,11 +87,12 @@ release-linux:
 release-windows:
 	./scripts/build-release.sh windows
 
-docker-linux:
-	$(DOCKER) build --build-arg SYNERGY_MIDDLE_COMMIT=$(COMMIT) --target linux -o $(OUT) .
+$(DOCKER_TARGETS):
+	$(DOCKER) build --build-arg SYNERGY_MIDDLE_COMMIT=$(COMMIT) --target $(@:docker-%=%) -o $(OUT) .
 
-docker-windows:
-	$(DOCKER) build --build-arg SYNERGY_MIDDLE_COMMIT=$(COMMIT) --target windows -o $(OUT) .
+docker-linux: docker-linux-x86_64
+
+docker-windows: docker-windows-x86_64
 
 icons:
 	$(CARGO) run --example make_icons -- contrib/synergy-middle.ico

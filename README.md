@@ -136,15 +136,21 @@ opens it from the command line).
 
 ### Linux
 
-Download `synergy-middle-vX.Y.Z-x86_64-linux.tar.gz` from
-[Releases](https://github.com/jollaman999/synergy-middle/releases). It is
-built against glibc 2.31 and runs on x86_64 Linux desktops from about 2020 on
-(Ubuntu 20.04, Debian 11 and later). The settings window loads X11, Wayland
-and OpenGL from the system when it opens.
+Download the archive for your CPU (`uname -m` prints it) from
+[Releases](https://github.com/jollaman999/synergy-middle/releases):
+
+| CPU | Archive |
+|-----|---------|
+| x86_64 | `synergy-middle-vX.Y.Z-x86_64-linux.tar.gz` |
+| aarch64 (ARM64) | `synergy-middle-vX.Y.Z-aarch64-linux.tar.gz` |
+
+Both are built against glibc 2.31 and run on Linux desktops from about 2020
+on (Ubuntu 20.04, Debian 11 and later). The settings window loads X11,
+Wayland and OpenGL from the system when it opens.
 
 ```sh
-tar xzf synergy-middle-v*-x86_64-linux.tar.gz
-cd synergy-middle-v*-x86_64-linux
+tar xzf synergy-middle-v*-$(uname -m)-linux.tar.gz
+cd synergy-middle-v*-$(uname -m)-linux
 ./install.sh
 ```
 
@@ -178,8 +184,15 @@ again and quit synergy-middle from the tray.
 
 ### Windows
 
-Download `synergy-middle-vX.Y.Z-x86_64-windows.zip`, unpack it and run
-`install.ps1` in PowerShell
+Download the archive for your CPU (`$env:PROCESSOR_ARCHITECTURE` in
+PowerShell prints `AMD64` or `ARM64`):
+
+| CPU | Archive |
+|-----|---------|
+| x86_64 (AMD64) | `synergy-middle-vX.Y.Z-x86_64-windows.zip` |
+| aarch64 (ARM64) | `synergy-middle-vX.Y.Z-aarch64-windows.zip` |
+
+Unpack it and run `install.ps1` in PowerShell
 (`powershell -ExecutionPolicy Bypass -File install.ps1`). It copies the
 program to `%LOCALAPPDATA%\Programs\synergy-middle`, creates
 `%APPDATA%\synergy-middle\config.yaml` in fixed mode, starts it at login and
@@ -201,16 +214,28 @@ The `Makefile` wraps the same steps; `make` lists the targets:
 ```sh
 make test
 make install        # cargo build --release, then ./install.sh
-make release        # Linux and Windows archives in dist/
+make release        # x86_64 and aarch64 archives and SHA256SUMS in dist/
 ```
 
-`make release` runs `scripts/build-release.sh`, which builds both binaries
-with docker from the `Dockerfile` (BuildKit). To take out only a binary:
+`make release` runs `scripts/build-release.sh`, which builds the Linux and
+Windows binaries for x86_64 and aarch64 with docker from the `Dockerfile`
+(BuildKit). `./scripts/build-release.sh linux-aarch64` (or
+`make release TARGETS=linux-aarch64`) builds one archive; `linux`, `windows`,
+`x86_64` and `aarch64` pick two. aarch64 Linux is cross-built with Debian's
+gcc-aarch64-linux-gnu, aarch64 Windows with
+[llvm-mingw](https://github.com/mstorsjo/llvm-mingw) at a fixed version and
+checksum. To take out only a binary:
 
 ```sh
-docker build --target linux -o dist/out .     # dist/out/synergy-middle
-docker build --target windows -o dist/out .   # dist/out/synergy-middle.exe
+docker build --target linux-x86_64 -o dist/out .      # dist/out/synergy-middle
+docker build --target linux-aarch64 -o dist/out .     # dist/out/synergy-middle
+docker build --target windows-x86_64 -o dist/out .    # dist/out/synergy-middle.exe
+docker build --target windows-aarch64 -o dist/out .   # dist/out/synergy-middle.exe
 ```
+
+`linux` and `windows` still work as names of the x86_64 stages.
+`make docker-linux-aarch64` and the other `docker-*` targets of the `Makefile`
+run the same commands.
 
 ## Configuration
 
