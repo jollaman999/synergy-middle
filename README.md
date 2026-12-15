@@ -84,10 +84,20 @@ Turning it off made the pointer speed the same at every polling rate.
   tray shows the rate in use. Rate changes are logged at most once per 5 s;
   the changes in between are summed up in the next line, with the range they
   covered. Each change of the watched client or desktop is logged too.
-- The thread that sends to the client asks for a higher priority so ticks
-  stay on time while the CPU is busy: on Linux SCHED_RR through rtkit, or a
-  lower nice value if realtime is refused; on Windows the MMCSS "Games" task.
-  The result is logged as `thread priority: ...`.
+- Both relay threads (moves to the client, clicks and keys to the server) ask
+  for a higher priority so ticks stay on time while the CPU is busy: on Linux
+  SCHED_RR through rtkit, or a lower nice value if realtime is refused; on
+  Windows the MMCSS "Games" task. The result is logged as
+  `thread priority: ...`.
+- The Synergy client connected to the relay is raised too, so it turns the
+  moves into input events without waiting for its turn. On Linux every thread
+  of the client gets rtkit's lowest nice value (MinNiceLevel, not realtime),
+  when it connects and every 5 s after for threads it starts later. Each
+  thread is asked for once, and at most 12 requests per 20 s are spent so
+  rtkit's per-user limit (about 25 per 20 s) is left for the sound server. A
+  client of another user or on another machine is left alone. On Windows the
+  relay and the client process go to the High priority class. The result is
+  logged as `client priority: ...` (and `process priority: ...` on Windows).
 - Every minute it logs how many moves came in and went out and the current
   rate.
 

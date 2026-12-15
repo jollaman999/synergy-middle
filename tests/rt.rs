@@ -42,6 +42,55 @@ fn rttime_limits() -> String {
         .join(" ")
 }
 
+/// Waits, at most 25 s, until rtkit takes requests from this user again.
+/// Its limit (about 25 per 20 s) is shared by every process of the user,
+/// and the tests before this one may have used it up. The probe asks for
+/// nice 0 for the calling thread.
+fn wait_for_rtkit() {
+    const RTKIT: &str = "org.freedesktop.RealtimeKit1";
+    let Ok(bus) = zbus::blocking::Connection::system() else {
+        return;
+    };
+    // SAFETY: gettid has no preconditions.
+    let tid = unsafe { gettid() } as u64;
+    let t0 = Instant::now();
+    while t0.elapsed() < Duration::from_secs(25) {
+        let r = bus.call_method(
+            Some(RTKIT),
+            "/org/freedesktop/RealtimeKit1",
+            Some(RTKIT),
+            "MakeThreadHighPriority",
+            &(tid, 0i32),
+        );
+        match r {
+            Err(e) if e.to_string().contains("busy") => thread::sleep(Duration::from_secs(1)),
+            _ => break,
+        }
+    }
+    if t0.elapsed() > Duration::from_secs(1) {
+        println!("waited {:?} for rtkit's rate limit", t0.elapsed());
+    }
+}
+
+/// Threads of this process under SCHED_RR.
+fn realtime_threads() -> Vec<c_int> {
+    std::fs::read_dir("/proc/self/task")
+        .unwrap()
+        .flatten()
+        .filter_map(|e| e.file_name().to_str()?.parse().ok())
+        // SAFETY: plain syscall on a thread id of this process.
+        .filter(|&t| unsafe { sched_getscheduler(t) } & !SCHED_RESET_ON_FORK == SCHED_RR)
+        .collect()
+}
+
+/// utime + stime of thread `tid` of this process, in clock ticks.
+fn cpu_ticks(tid: c_int) -> u64 {
+    let stat = std::fs::read_to_string(format!("/proc/self/task/{tid}/stat")).unwrap();
+    let rest = stat.rsplit_once(')').unwrap().1;
+    let f: Vec<&str> = rest.split_whitespace().collect();
+    f[11].parse::<u64>().unwrap() + f[12].parse::<u64>().unwrap()
+}
+
 /// Sends moves every `every` until `until`.
 fn flood(server: &mut TcpStream, every: Duration, until: Instant) {
     let mut i: i16 = 0;
@@ -58,6 +107,7 @@ fn flood(server: &mut TcpStream, every: Duration, until: Instant) {
 
 #[test]
 fn relay_thread_runs_realtime_and_survives_moves() {
+    wait_for_rtkit();
     let server_l = TcpListener::bind("127.0.0.1:0").unwrap();
     let relay_l = TcpListener::bind("127.0.0.1:0").unwrap();
     let upstream = server_l.local_addr().unwrap();
@@ -104,8 +154,29 @@ fn relay_thread_runs_realtime_and_survives_moves() {
     };
     println!("thread priority: {outcome}");
 
+    let mut upward = None;
     match &outcome {
         Outcome::Realtime { priority } => {
+            // Both relay threads ask; the outcome seen may be either's.
+            let t0 = Instant::now();
+            let up = loop {
+                let others = realtime_threads()
+                    .into_iter()
+                    .filter(|&t| t != tid)
+                    .collect::<Vec<_>>();
+                if !others.is_empty() && realtime_threads().contains(&tid) {
+                    assert_eq!(others.len(), 1, "realtime threads {others:?}");
+                    break others[0];
+                }
+                assert!(
+                    t0.elapsed() < Duration::from_secs(3),
+                    "relay {tid} and one more thread should be realtime: {:?}",
+                    realtime_threads()
+                );
+                thread::sleep(Duration::from_millis(5));
+            };
+            println!("upward thread {up} is realtime too");
+            upward = Some((up, cpu_ticks(up)));
             // SAFETY: plain syscalls on a thread of this process.
             let policy = unsafe { sched_getscheduler(tid) };
             assert_eq!(
@@ -146,6 +217,11 @@ fn relay_thread_runs_realtime_and_survives_moves() {
         Duration::from_micros(150),
         Instant::now() + Duration::from_millis(3200),
     );
+    // The client sent nothing; the upward thread slept in read throughout.
+    if let Some((up, before)) = upward {
+        let used = cpu_ticks(up) - before;
+        assert!(used <= 2, "upward thread used {used} ticks while idle");
+    }
     drop(server);
     let stats = relay_thread.join().unwrap().unwrap();
     assert!(reader.join().unwrap() > 0);

@@ -40,6 +40,7 @@ pub fn serve(
     let up_client = client.try_clone()?;
     let up_server = server.try_clone()?;
     let upward = thread::spawn(move || {
+        crate::rt::raise_this_thread();
         let (mut from, mut to) = (up_client, up_server);
         let _ = io::copy(&mut from, &mut to);
         let _ = to.shutdown(Shutdown::Both);

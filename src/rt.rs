@@ -1,17 +1,21 @@
-//! Raising the priority of the thread that sends moves to the client.
+//! Raising the priority of the relay threads: the one that sends moves to
+//! the client and the one that copies the client's clicks and keys to the
+//! server.
 //!
-//! That thread wakes once per tick. Under CPU load an ordinary thread waits
-//! behind others for its turn and the move goes out late.
+//! The first wakes once per tick. Under CPU load an ordinary thread waits
+//! behind others for its turn and the move goes out late. The second wakes
+//! only when the client sends something.
 //!
-//! On Linux the thread is made SCHED_RR through rtkit, the service desktop
+//! On Linux each thread is made SCHED_RR through rtkit, the service desktop
 //! sound servers use for the same purpose, or failing that given a lower
 //! nice value. rtkit only does this for a process whose RLIMIT_RTTIME is at
 //! most its RTTimeUSecMax: a realtime thread that runs that long without
 //! blocking is stopped by the kernel instead of starving the machine. The
-//! relay thread blocks in `ppoll` between ticks. rtkit sets
-//! SCHED_RESET_ON_FORK, so child processes start with ordinary priority.
+//! relay threads block in `ppoll` between ticks and in `read` between
+//! clicks. rtkit sets SCHED_RESET_ON_FORK, so child processes start with
+//! ordinary priority.
 //!
-//! On Windows the thread joins the MMCSS "Games" task at high priority, or
+//! On Windows each thread joins the MMCSS "Games" task at high priority, or
 //! failing that gets THREAD_PRIORITY_HIGHEST. Either is undone when the
 //! thread ends.
 

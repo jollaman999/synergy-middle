@@ -174,6 +174,7 @@ fn serve_client(shared: &Shared, client: TcpStream, listen: SocketAddr) {
     shared.sessions.fetch_add(1, Ordering::Relaxed);
     shared.changed();
     eprintln!("client {peer} connected to upstream {upstream} ({addr})");
+    let _priority = crate::client_priority::watch(&client);
     match relay::serve(
         client,
         server,

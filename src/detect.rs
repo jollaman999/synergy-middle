@@ -70,6 +70,29 @@ impl fmt::Display for Signal {
     }
 }
 
+/// Who holds the other end of a connection the relay accepted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Peer {
+    /// A process of this user on this machine.
+    Local(Process),
+    /// A socket on this machine that the user with this uid owns.
+    OtherUser(u32),
+    /// No socket on this machine has that address.
+    Remote,
+}
+
+/// Finds the process at the other end of the connection whose ends are
+/// `ours` (the relay's side) and `theirs`. Works in either mode.
+pub fn peer(ours: SocketAddr, theirs: SocketAddr) -> Result<Peer, String> {
+    #[cfg(target_os = "linux")]
+    return linux::peer(ours, theirs);
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (ours, theirs);
+        Err("not supported on this system".into())
+    }
+}
+
 /// Looks for the client connected to `listen` and the sockets its cursor
 /// moves wait in. The error says why nothing was found.
 pub fn detect(listen: SocketAddr) -> Result<Signal, String> {
@@ -84,7 +107,7 @@ pub fn detect(listen: SocketAddr) -> Result<Signal, String> {
 
 #[cfg(target_os = "linux")]
 mod linux {
-    use super::{Channel, Process, Signal};
+    use super::{Channel, Peer, Process, Signal};
     use std::collections::{HashMap, HashSet};
     use std::ffi::OsStr;
     use std::io;
@@ -116,6 +139,7 @@ mod linux {
     const UNIX_DIAG_MSG: usize = 16;
     /// struct inet_diag_msg up to and including idiag_inode.
     const INET_DIAG_MSG: usize = 72;
+    const INET_UID_AT: usize = 64;
     const INET_INODE_AT: usize = 68;
 
     unsafe extern "C" {
@@ -130,6 +154,7 @@ mod linux {
         pub src: SocketAddr,
         pub dst: SocketAddr,
         pub inode: u32,
+        pub uid: u32,
     }
 
     #[derive(Debug, Clone, PartialEq, Eq)]
@@ -232,6 +257,59 @@ mod linux {
             std::process::id(),
             &runtime_dir(),
         )
+    }
+
+    pub fn peer(ours: SocketAddr, theirs: SocketAddr) -> Result<Peer, String> {
+        let failed = |e: io::Error| format!("socket diagnostics failed: {e}");
+        let mut nl = Netlink::open().map_err(failed)?;
+        let mut tcp = Vec::new();
+        for family in [AF_INET, AF_INET6] {
+            let msgs = nl.dump(&inet_request(family)).map_err(failed)?;
+            tcp.extend(msgs.iter().filter_map(|m| parse_inet(m)));
+        }
+        let me = std::process::id();
+        let uid = std::fs::metadata("/proc/self").map_or(0, |m| m.uid());
+        match peer_socket(ours, theirs, &tcp, uid) {
+            PeerSock::Mine(inode) => {
+                let procs = Procs::scan();
+                procs
+                    .owners(inode)
+                    .iter()
+                    .find(|&&p| p != me)
+                    .map(|&p| Peer::Local(procs.process(p)))
+                    .ok_or_else(|| format!("cannot find the process holding {theirs}"))
+            }
+            PeerSock::Other(uid) => Ok(Peer::OtherUser(uid)),
+            PeerSock::Remote => Ok(Peer::Remote),
+        }
+    }
+
+    /// The socket at the other end of a connection, as `peer_socket` sees it.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(super) enum PeerSock {
+        /// Owned by the given user; its inode.
+        Mine(u32),
+        /// Owned by another user; that uid.
+        Other(u32),
+        /// Not on this machine.
+        Remote,
+    }
+
+    /// Looks among `tcp` for the far end of the connection from `ours` to
+    /// `theirs`, and whether user `uid` owns it.
+    pub(super) fn peer_socket(
+        ours: SocketAddr,
+        theirs: SocketAddr,
+        tcp: &[TcpSock],
+        uid: u32,
+    ) -> PeerSock {
+        let canon = |a: SocketAddr| SocketAddr::new(a.ip().to_canonical(), a.port());
+        let (ours, theirs) = (canon(ours), canon(theirs));
+        match tcp.iter().find(|s| s.src == theirs && s.dst == ours) {
+            None => PeerSock::Remote,
+            Some(s) if s.uid != uid => PeerSock::Other(s.uid),
+            Some(s) => PeerSock::Mine(s.inode),
+        }
     }
 
     fn runtime_dir() -> String {
@@ -485,6 +563,7 @@ mod linux {
             src: SocketAddr::new(ip_at(family, &m[8..])?, sport),
             dst: SocketAddr::new(ip_at(family, &m[24..])?, dport),
             inode: u32_at(m, INET_INODE_AT)?,
+            uid: u32_at(m, INET_UID_AT)?,
         })
     }
 
@@ -645,6 +724,7 @@ mod linux {
                     src: "127.0.0.1:44350".parse().unwrap(),
                     dst: "127.0.0.1:24800".parse().unwrap(),
                     inode: 42,
+                    uid: 0,
                 })
             );
             let mapped = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 127, 0, 0, 1];
@@ -659,7 +739,56 @@ mod linux {
                 src: src.parse().unwrap(),
                 dst: dst.parse().unwrap(),
                 inode,
+                uid: 1000,
             }
+        }
+
+        #[test]
+        fn reads_the_owner_uid() {
+            let mut m = inet_msg(AF_INET, &[127, 0, 0, 1], 44350, &[127, 0, 0, 1], 24800, 42);
+            m[INET_UID_AT..INET_UID_AT + 4].copy_from_slice(&1001u32.to_ne_bytes());
+            assert_eq!(parse_inet(&m).unwrap().uid, 1001);
+        }
+
+        #[test]
+        fn the_peer_is_the_far_end_of_this_connection() {
+            let ours: SocketAddr = "127.0.0.1:24800".parse().unwrap();
+            let mut other = tcp("127.0.0.1:40002", "127.0.0.1:24800", 30);
+            other.uid = 1001;
+            let socks = [
+                tcp("127.0.0.1:40000", "127.0.0.1:24800", 10),
+                tcp("127.0.0.1:24800", "127.0.0.1:40000", 11),
+                other,
+                tcp("127.0.0.1:24800", "127.0.0.1:40002", 31),
+                tcp("127.0.0.1:24800", "192.0.2.5:40003", 32),
+            ];
+            let at = |s: &str| peer_socket(ours, s.parse().unwrap(), &socks, 1000);
+            assert_eq!(at("127.0.0.1:40000"), PeerSock::Mine(10));
+            assert_eq!(at("127.0.0.1:40002"), PeerSock::Other(1001));
+            assert_eq!(at("192.0.2.5:40003"), PeerSock::Remote);
+            // Our end seen as IPv4 mapped IPv6 on a dual stack listener.
+            let mapped: SocketAddr = "[::ffff:127.0.0.1]:24800".parse().unwrap();
+            let theirs: SocketAddr = "[::ffff:127.0.0.1]:40000".parse().unwrap();
+            assert_eq!(
+                peer_socket(mapped, theirs, &socks, 1000),
+                PeerSock::Mine(10)
+            );
+        }
+
+        #[test]
+        fn finds_the_process_at_the_far_end() {
+            let l = TcpListener::bind("127.0.0.1:0").unwrap();
+            let c = TcpStream::connect(l.local_addr().unwrap()).unwrap();
+            let (s, _) = l.accept().unwrap();
+            let theirs = s.peer_addr().unwrap();
+            // The far end is in this process, which `peer` never picks.
+            assert_eq!(
+                peer(s.local_addr().unwrap(), theirs),
+                Err(format!("cannot find the process holding {theirs}"))
+            );
+            let far: SocketAddr = "192.0.2.5:40003".parse().unwrap();
+            assert_eq!(peer(s.local_addr().unwrap(), far), Ok(Peer::Remote));
+            drop(c);
         }
 
         #[test]
