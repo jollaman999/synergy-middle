@@ -1,5 +1,5 @@
 //! Keeps only the newest absolute move per tick, or with smoothing sends the
-//! position read off a timeline of the moves one tick late.
+//! position read off a timeline of the moves.
 //!
 //! Moves are absolute, so dropping the ones in between still lands the
 //! cursor on the right spot. While moves keep coming they go out on a fixed
@@ -12,13 +12,15 @@
 //! releases the waiting move so that clicks and keys happen at the position
 //! the user saw.
 //!
-//! With smoothing each tick sends the position one interval before the tick
-//! on the timeline kept by `resample`, so moves that the network delivered
-//! bunched up go out spread over the ticks they belong to. A position equal
-//! to the one sent last is not sent again. The ticks go on until the newest
-//! move has gone out, at most one tick later than without smoothing. Another
-//! message first releases the newest move itself, not a position on the way
-//! to it, and the timeline starts over after it.
+//! With smoothing each tick sends the position on the timeline kept by
+//! `resample`, read off a lag behind the moment the tick runs. While moves
+//! come evenly the lag is zero and the tick sends the newest move, as without
+//! smoothing. While the network delivers them bunched up the lag grows to at
+//! most two ticks, so they go out spread over the ticks they belong to. A
+//! position equal to the one sent last is not sent again. The ticks go on
+//! until the newest move has gone out, at most two ticks later than without
+//! smoothing. Another message first releases the newest move itself, not a
+//! position on the way to it, and the timeline starts over after it.
 
 use std::time::{Duration, Instant};
 
@@ -134,15 +136,11 @@ impl Coalescer {
         if !self.is_due(now) {
             return None;
         }
-        let tick = match self.due {
-            Some(d) if d + interval > now => d,
-            _ => now,
-        };
         self.advance(now, interval);
         let Some(t) = self.smooth.as_mut() else {
             return self.flush(now);
         };
-        let pos = t.at(tick.checked_sub(interval).unwrap_or(tick))?;
+        let pos = t.read_off(now, interval)?;
         self.send(pos)
     }
 
@@ -182,6 +180,7 @@ impl Coalescer {
 mod tests {
     use super::*;
     use crate::frame::abs_move;
+    use crate::resample::CALM;
 
     const IV: Duration = Duration::from_millis(4);
 
@@ -330,11 +329,15 @@ mod tests {
         assert_eq!(c.deadline(late), Some(late), "deadline hides the lateness");
     }
 
-    /// Runs `c` the way the relay does: each read at its time in
+    /// Runs `c` the way the relay does from `t0`: each read at its time in
     /// microseconds, then the tick if one is due, waking at the deadline in
     /// between. Returns the x of every move sent and when.
-    fn drive(c: &mut Coalescer, iv: Duration, reads: &[(u64, &[i16])]) -> Vec<(u64, i16)> {
-        let t0 = Instant::now();
+    fn drive_from(
+        c: &mut Coalescer,
+        t0: Instant,
+        iv: Duration,
+        reads: &[(u64, Vec<i16>)],
+    ) -> Vec<(u64, i16)> {
         let mut out = Vec::new();
         let mut next = 0;
         let mut now = t0;
@@ -348,7 +351,7 @@ mod tests {
             }
             .max(now);
             if read_at.is_some_and(|r| r <= now) {
-                for &x in reads[next].1 {
+                for &x in &reads[next].1 {
                     c.on_move(abs_move(x, 0), now);
                 }
                 next += 1;
@@ -361,109 +364,184 @@ mod tests {
         }
     }
 
+    fn drive(c: &mut Coalescer, iv: Duration, reads: &[(u64, Vec<i16>)]) -> Vec<(u64, i16)> {
+        drive_from(c, Instant::now(), iv, reads)
+    }
+
     fn smoothing() -> Coalescer {
         let mut c = Coalescer::new();
         c.set_smoothing(true, Instant::now());
         c
     }
 
-    /// A mouse moving 10 a millisecond whose moves the network delivers
-    /// four at a time every 4 ms, relayed at 500 Hz.
-    const BUNCHED: [(u64, &[i16]); 4] = [
-        (0, &[0]),
-        (4000, &[10, 20, 30, 40]),
-        (8000, &[50, 60, 70, 80]),
-        (12000, &[90, 100, 110, 120]),
-    ];
-
-    #[test]
-    fn a_bunched_read_goes_out_over_the_following_ticks() {
-        let iv = Duration::from_millis(2);
-        let sent = drive(&mut smoothing(), iv, &BUNCHED);
-        assert_eq!(
-            sent,
-            [
-                (0, 0),
-                (4000, 20),
-                (6000, 40),
-                (8000, 60),
-                (10000, 80),
-                (12000, 100),
-                (14000, 120)
-            ]
-        );
+    fn lag(c: &Coalescer) -> Duration {
+        c.smooth.as_ref().unwrap().lag()
     }
 
-    #[test]
-    fn smoothing_off_sends_the_newest_move_per_tick() {
-        let iv = Duration::from_millis(2);
-        let sent = drive(&mut Coalescer::new(), iv, &BUNCHED);
-        assert_eq!(sent, [(0, 0), (4000, 40), (8000, 80), (12000, 120)]);
-    }
-
-    #[test]
-    fn the_newest_move_goes_out_at_most_one_tick_late() {
-        let reads: [(u64, &[i16]); 3] = [(0, &[0]), (1000, &[10]), (1500, &[20])];
-        let mut c = smoothing();
-        assert_eq!(drive(&mut c, IV, &reads), [(0, 0), (8000, 20)]);
-        assert_eq!(c.deadline(Instant::now()), None, "idle once it is out");
-        let off = drive(&mut Coalescer::new(), IV, &reads);
-        assert_eq!(off, [(0, 0), (4000, 20)]);
-    }
-
-    #[test]
-    fn a_steady_stream_with_late_reads_keeps_the_clock() {
-        // A move every millisecond, every other read 0.4 ms late.
-        let reads: Vec<(u64, Vec<i16>)> = (0..10u64)
+    /// `n` reads every `every_us` of `per_read` moves, a mouse moving 10
+    /// every `us_per_move` so that the moves of a read are the ones made
+    /// since the previous read, starting at `from_us` and from `from_x`.
+    fn reads(
+        (from_us, from_x): (u64, i16),
+        n: u64,
+        every_us: u64,
+        per_read: u64,
+    ) -> Vec<(u64, Vec<i16>)> {
+        (0..n)
             .map(|i| {
-                let late = if i >= 2 && i % 2 == 0 { 400 } else { 0 };
-                (i * 1000 + late, vec![i as i16 * 10])
+                let x = |j: u64| from_x + ((i * per_read + j) * 10) as i16;
+                (from_us + i * every_us, (1..=per_read).map(x).collect())
             })
-            .collect();
-        let reads: Vec<(u64, &[i16])> = reads.iter().map(|(t, m)| (*t, &m[..])).collect();
-        let sent = drive(&mut smoothing(), Duration::from_millis(1), &reads);
-        assert_eq!(
-            sent,
-            [
-                (0, 0),
-                (2000, 10),
-                (3000, 17),
-                (4000, 30),
-                (5000, 37),
-                (6000, 50),
-                (7000, 57),
-                (8000, 70),
-                (9000, 77),
-                (10000, 90)
-            ]
-        );
+            .collect()
+    }
+
+    fn steps(sent: &[(u64, i16)]) -> Vec<(u64, i16, u64)> {
+        sent.windows(2)
+            .map(|w| (w[1].0, w[1].1 - w[0].1, w[1].0 - w[0].0))
+            .collect()
     }
 
     #[test]
-    fn another_message_gets_the_newest_move_not_a_position_on_the_way() {
-        let t0 = Instant::now();
-        let iv = Duration::from_millis(2);
-        let at = |us: u64| t0 + Duration::from_micros(us);
-        let start = |c: &mut Coalescer| {
-            c.on_move(abs_move(0, 0), at(0));
-            c.on_tick(at(0), iv).unwrap();
-            for x in [10, 20, 30, 40] {
-                c.on_move(abs_move(x, 0), at(4000));
-            }
-        };
-        let mut plain = smoothing();
-        start(&mut plain);
-        assert_eq!(plain.on_tick(at(4000), iv), Some(abs_move(20, 0)));
+    fn moves_that_come_evenly_go_out_as_without_smoothing() {
+        let late: Vec<(u64, Vec<i16>)> = reads((0, 0), 200, 1000, 1)
+            .into_iter()
+            .enumerate()
+            .map(|(i, (t, m))| (if i % 2 == 0 { t + 400 } else { t }, m))
+            .collect();
+        let cases = [
+            (
+                "1000 Hz mouse at 1000 Hz",
+                1000,
+                reads((0, 0), 300, 1000, 1),
+            ),
+            ("1000 Hz mouse at 250 Hz", 4000, reads((0, 0), 300, 1000, 1)),
+            ("every 0.3 ms at 1000 Hz", 1000, reads((0, 0), 1000, 300, 1)),
+            ("every 0.3 ms at 4000 Hz", 250, reads((0, 0), 1000, 300, 1)),
+            (
+                "8000 Hz mouse, two a read",
+                1000,
+                reads((0, 0), 1000, 250, 2),
+            ),
+            ("every other read 0.4 ms late", 1000, late),
+        ];
+        for (what, iv_us, reads) in cases {
+            let iv = Duration::from_micros(iv_us);
+            let mut c = smoothing();
+            let on = drive(&mut c, iv, &reads);
+            let off = drive(&mut Coalescer::new(), iv, &reads);
+            assert_eq!(on, off, "{what}");
+            assert!(on.len() > 50, "{what}: {}", on.len());
+            assert_eq!(lag(&c), Duration::ZERO, "{what}");
+        }
+    }
 
+    #[test]
+    fn bunched_moves_go_out_on_every_tick() {
+        // Four moves every 4 ms through 2 ms, and two moves every 1.99 ms
+        // through 1 ms: reads two ticks apart, the second sliding past the
+        // ticks so that they fall just before a read as well as just after.
+        // Without smoothing every other tick has nothing new and the next
+        // jumps a whole read. The lag is the spread of a read.
+        for (what, iv_us, reads, step, spread) in [
+            (
+                "4 every 4 ms at 500 Hz",
+                2000,
+                reads((0, 0), 50, 4000, 4),
+                20..=20,
+                4000,
+            ),
+            (
+                "2 every 1.99 ms at 1000 Hz",
+                1000,
+                reads((0, 0), 200, 1990, 2),
+                9..=11,
+                1990,
+            ),
+        ] {
+            let iv = Duration::from_micros(iv_us);
+            let mut c = smoothing();
+            let sent = drive(&mut c, iv, &reads);
+            assert_eq!(lag(&c), Duration::from_micros(spread), "{what}");
+            assert_eq!(
+                sent.last().unwrap().1,
+                *reads.last().unwrap().1.last().unwrap()
+            );
+            let steady: Vec<_> = steps(&sent).into_iter().filter(|s| s.0 >= 15_000).collect();
+            assert!(steady.len() > 40, "{what}: {steady:?}");
+            for (at, dx, gap) in &steady {
+                assert!(step.contains(dx), "{what}: step {dx} at {at}");
+                assert_eq!(*gap, iv_us, "{what}: gap at {at}");
+            }
+            let off = steps(&drive(&mut Coalescer::new(), iv, &reads));
+            let mut jumps = off.iter().filter(|s| s.0 >= 15_000);
+            assert!(jumps.all(|s| s.1 >= 2 * step.start()), "{what}: {off:?}");
+        }
+    }
+
+    #[test]
+    fn the_lag_goes_back_to_zero_once_moves_come_evenly() {
+        // 0.2 s of two moves every 2 ms, then 0.8 s of one every 1 ms, the
+        // mouse moving 10 a millisecond throughout.
+        let iv = Duration::from_millis(1);
+        let mut all = reads((0, 0), 100, 2000, 2);
+        all.extend(reads((199_000, 2000), 800, 1000, 1));
         let mut c = smoothing();
-        start(&mut c);
-        assert_eq!(c.flush(at(4000)), Some(abs_move(40, 0)));
-        assert!(!c.is_due(at(4000)));
-        assert_eq!(c.deadline(at(4000)), None);
-        c.on_move(abs_move(50, 0), at(5000));
-        assert_eq!(c.on_tick(at(5000), iv), None, "still at 40 a tick ago");
-        assert_eq!(c.on_tick(at(7000), iv), Some(abs_move(50, 0)));
-        assert_eq!((c.received, c.sent), (6, 3));
+        let sent = drive(&mut c, iv, &all);
+        assert_eq!(lag(&c), Duration::ZERO);
+        for (at, dx, _) in steps(&sent) {
+            assert!(dx >= 0, "step {dx} at {at}");
+            assert!(at < 10_000 || dx <= 12, "step {dx} at {at}");
+        }
+        let calm = 198_000 + CALM.as_micros() as u64;
+        let caught_up = calm + 20_000;
+        for (at, x) in sent.iter().filter(|s| s.0 >= caught_up) {
+            let newest = all.iter().rfind(|r| r.0 <= *at).unwrap().1[0];
+            assert_eq!(*x, newest, "at {at}");
+        }
+        let lagging = sent.iter().filter(|s| s.0 > 4000 && s.0 < calm);
+        for (at, x) in lagging {
+            assert_eq!(u64::from(x.unsigned_abs()), at / 100, "2 ms behind at {at}");
+        }
+    }
+
+    #[test]
+    fn another_message_gets_the_newest_move_while_lagging() {
+        let t0 = Instant::now();
+        let iv = Duration::from_millis(1);
+        let at = |us: u64| t0 + Duration::from_micros(us);
+        let mut c = smoothing();
+        drive_from(&mut c, t0, iv, &reads((0, 0), 10, 2000, 2));
+        assert_eq!(lag(&c), 2 * iv);
+        for x in [210, 220] {
+            c.on_move(abs_move(x, 0), at(20_000));
+        }
+        let before = c.on_tick(at(20_000), iv).map(|m| pos_of(&m).0);
+        assert!(before.is_none_or(|x| x < 220), "{before:?}");
+        assert_eq!(c.flush(at(20_300)), Some(abs_move(220, 0)));
+        let after = drive_from(&mut c, t0, iv, &reads((22_000, 220), 5, 2000, 2));
+        assert_eq!(after.last().unwrap().1, 320);
+        assert!(after[0].1 > 220, "{after:?}");
+        for (at, dx, _) in steps(&after) {
+            assert!(dx > 0, "step {dx} at {at}");
+        }
+    }
+
+    #[test]
+    fn the_newest_move_goes_out_at_most_two_ticks_later() {
+        for iv_us in [1000, 4000] {
+            let iv = Duration::from_micros(iv_us);
+            let every = iv_us * 2;
+            let reads = reads((0, 0), 30, every, every / 1000);
+            let last_read = reads.last().unwrap().0;
+            let mut c = smoothing();
+            let on = *drive(&mut c, iv, &reads).last().unwrap();
+            let off = *drive(&mut Coalescer::new(), iv, &reads).last().unwrap();
+            assert_eq!(lag(&c), 2 * iv);
+            assert_eq!(on.1, off.1);
+            assert!(off.0 <= last_read + iv_us, "{off:?}");
+            assert!(on.0 <= off.0 + 2 * iv_us, "{on:?} {off:?}");
+            assert!(on.0 >= last_read + 2 * iv_us, "{on:?}");
+        }
     }
 
     #[test]
@@ -479,8 +557,8 @@ mod tests {
         assert_eq!(c.flush(at(4000)), Some(abs_move(20, 0)));
         c.on_move(abs_move(30, 0), at(4000));
         c.on_move(abs_move(40, 0), at(4000));
-        assert_eq!(c.on_tick(at(4000), iv), None);
-        assert_eq!(c.on_tick(at(6000), iv), Some(abs_move(40, 0)));
+        assert_eq!(c.on_tick(at(4000), iv), Some(abs_move(40, 0)));
+        assert_eq!(c.deadline(at(4000)), None);
     }
 
     #[test]
@@ -507,15 +585,13 @@ mod tests {
         let mut c = smoothing();
         c.on_move(abs_move(0, 0), at(0));
         c.on_tick(at(0), iv).unwrap();
-        for x in [10, 20, 30, 40] {
-            c.on_move(abs_move(x, 0), at(4000));
-        }
-        assert_eq!(c.on_tick(at(4000), iv), Some(abs_move(20, 0)));
-        c.set_smoothing(false, at(4500));
+        c.on_move(abs_move(10, 0), at(500));
+        c.on_move(abs_move(20, 0), at(900));
+        c.set_smoothing(false, at(1000));
         assert!(!c.smoothing());
-        assert_eq!(c.deadline(at(4500)), Some(at(6000)));
-        assert_eq!(c.on_tick(at(6000), iv), Some(abs_move(40, 0)));
-        assert_eq!(c.deadline(at(6000)), None);
+        assert_eq!(c.deadline(at(1000)), Some(at(2000)));
+        assert_eq!(c.on_tick(at(2000), iv), Some(abs_move(20, 0)));
+        assert_eq!(c.deadline(at(2000)), None);
     }
 
     #[test]
@@ -535,8 +611,8 @@ mod tests {
         assert_eq!(c.deadline(at(2000)), None);
         c.on_move(abs_move(30, 0), at(3000));
         c.on_move(abs_move(40, 0), at(3000));
-        assert_eq!(c.on_tick(at(4000), iv), Some(abs_move(30, 0)));
-        assert_eq!(c.on_tick(at(6000), iv), Some(abs_move(40, 0)));
+        assert_eq!(c.on_tick(at(4000), iv), Some(abs_move(40, 0)));
+        assert_eq!(c.deadline(at(4000)), None);
     }
 
     #[test]

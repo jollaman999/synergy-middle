@@ -536,8 +536,9 @@ mode: {mode}
 
 # smoothing: true or false. Moves the network delivers bunched up are spread
 # out again over the ticks they belong to, instead of only the newest one
-# going out, so the cursor keeps an even pace. It costs one tick of delay
-# (1 ms at 1000 Hz).
+# going out, so the cursor keeps an even pace. Only while moves come bunched
+# is the cursor held back, by up to two ticks (2 ms at 1000 Hz); while they
+# come evenly there is no delay.
 smoothing: {smoothing}
 ",
         upstream = yaml_text(&s.upstream),

@@ -416,18 +416,21 @@ fn smoothing_spreads_bunched_moves_over_the_ticks() {
     // A mouse moving 1 a millisecond whose moves arrive 4 at a time every
     // 4 ms, through a 2 ms interval. Without smoothing every other tick has
     // nothing new and the next one jumps 4: one move per 4 ms. With
-    // smoothing each read is spread back over the 4 ms before it and read off
-    // one tick late, so a move goes out on every tick. That holds while the
-    // ticks fall soon after the reads, as they do when the first read starts
-    // the clock. A read that comes late moves the clock along with it, and a
-    // tick that falls just before the reads reads off the newest move of the
-    // last one at once, which leaves one move per read again. So the median
-    // gap between arrivals is checked to be one interval only up to the
-    // first write more than 0.25 ms late, and only when the wake-up delays
-    // on this machine stay under a quarter of the interval. Positions only
-    // go forward in any case. Turned off on the same connection, the relay is
-    // back to one move per write, 4 apart. The final move arrives exactly in
-    // both cases: `stamped_moves` waits for it.
+    // smoothing the second bunched read raises the lag to two ticks, the
+    // spread of a read, so a move goes out on every tick wherever the ticks
+    // fall between the reads; after the first 20 ms the median gap between
+    // arrivals is one interval and the median step 2, as long as the
+    // wake-up delays on this machine stay under a quarter of the interval.
+    // Positions only go forward in any case.
+    //
+    // Then one move every millisecond for 0.8 s: the lag is kept for half a
+    // second after the last bunched read and then shrinks to zero. Positions
+    // still only go forward. A single move after a 20 ms rest then goes out
+    // at once, as without smoothing, instead of two ticks later.
+    //
+    // Turned off on the same connection, the relay is back to one move per
+    // write, 4 apart. The final move arrives exactly in all cases:
+    // `stamped_moves` waits for it.
     let interval = Duration::from_millis(2);
     let smoothing = Arc::new(AtomicBool::new(true));
     let (mut client, server) = setup_with(interval.as_micros() as u64, Arc::clone(&smoothing));
@@ -436,51 +439,97 @@ fn smoothing_spreads_bunched_moves_over_the_ticks() {
     let feeder = bunched(server, 0, 150, 4, last.clone());
     let got = stamped_moves(&mut client, &last);
     let (server, written) = feeder.join().unwrap();
-    let noise = noise.finish();
     assert_eq!(got.last().unwrap().0, last);
 
-    let late = written
-        .iter()
-        .find(|(late, _)| *late > Duration::from_micros(250))
-        .map(|(_, at)| *at);
+    let start = written[0].1 + Duration::from_millis(20);
     let moves: Vec<(i16, Instant)> = got[..got.len() - 1]
         .iter()
         .map(|(f, t)| (i16::from_be_bytes([f[8], f[9]]), *t))
         .collect();
-    let mut steps: Vec<i16> = moves.windows(2).map(|w| w[1].0 - w[0].0).collect();
-    let mut gaps: Vec<Duration> = moves
-        .windows(2)
-        .filter(|w| late.is_none_or(|l| w[1].1 < l))
-        .map(|w| w[1].1 - w[0].1)
-        .collect();
+    let steady = || moves.windows(2).filter(|w| w[0].1 >= start);
+    let mut steps: Vec<i16> = steady().map(|w| w[1].0 - w[0].0).collect();
+    let mut gaps: Vec<Duration> = steady().map(|w| w[1].1 - w[0].1).collect();
+    let back = moves.windows(2).filter(|w| w[1].0 < w[0].0).count();
     gaps.sort();
     steps.sort();
+    let late = written
+        .iter()
+        .filter(|(late, _)| *late > Duration::from_micros(250))
+        .count();
+
+    let mut server = server;
+    let even_ms: u32 = 800;
+    let even = thread::spawn(move || {
+        let t0 = Instant::now();
+        let mut late = Duration::ZERO;
+        for i in 0..even_ms {
+            let due = t0 + Duration::from_millis(u64::from(i));
+            spin_until(due);
+            server.write_all(&abs_move(2000 + i as i16, 0)).unwrap();
+            if i >= 250 {
+                late = late.max(Instant::now() - due);
+            }
+        }
+        server.write_all(&abs_move(i16::MAX, 1)).unwrap();
+        (server, late)
+    });
+    let got_even = stamped_moves(&mut client, &abs_move(i16::MAX, 1));
+    let (mut server, even_late) = even.join().unwrap();
+    let even_x: Vec<i16> = got_even[..got_even.len() - 1]
+        .iter()
+        .map(|(f, _)| i16::from_be_bytes([f[8], f[9]]))
+        .skip_while(|x| *x > 2000 + even_ms as i16)
+        .collect();
+    let even_back = even_x.windows(2).filter(|w| w[1] < w[0]).count();
+    thread::sleep(Duration::from_millis(20));
+    let written_at = Instant::now();
+    server.write_all(&abs_move(3000, 0)).unwrap();
+    let rested = stamped_moves(&mut client, &abs_move(3000, 0))
+        .last()
+        .unwrap()
+        .1
+        - written_at;
+    let noise = noise.finish();
+
     let why = format!(
-        "{} moves, {} of {} gaps before the first late write, steps from {:?} to {:?}, \
-         wake-up delay p50 {:?} p90 {:?} max {:?}",
+        "{} moves, {late} of {} writes over 0.25 ms late, gaps p10 {:?} p50 {:?} p90 {:?}, \
+         steps p10 {} p50 {} p90 {}, back {back} then {even_back}, after a rest {rested:?} \
+         (writes from 0.25 s on up to {even_late:?} late), wake-up delay p50 {:?} p90 {:?} max {:?}",
         moves.len(),
-        gaps.len(),
-        steps.len(),
-        steps.first(),
-        steps.last(),
+        written.len(),
+        gaps[gaps.len() / 10],
+        gaps[gaps.len() / 2],
+        gaps[gaps.len() * 9 / 10],
+        steps[steps.len() / 10],
+        steps[steps.len() / 2],
+        steps[steps.len() * 9 / 10],
         noise.p50,
         noise.p90,
         noise.max
     );
-    assert!(steps[0] > 0, "positions must only go forward; {why}");
-    if gaps.len() * 3 < steps.len() {
-        eprintln!("smoothing median gap: skipped, a write came late early on; {why}");
-    } else if !skip("smoothing median gap", noise.max * 2, &noise, interval) {
+    eprintln!("smoothing: {why}");
+    assert_eq!(back, 0, "positions must only go forward; {why}");
+    assert_eq!(even_back, 0, "positions must only go forward; {why}");
+    if !skip("smoothing median gap", noise.max * 2, &noise, interval) {
         let gap = gaps[gaps.len() / 2];
         let slack = noise.p50 * 2;
         assert!(
             gap.abs_diff(interval) < Duration::from_micros(250) + slack,
             "median gap {gap:?}; {why}"
         );
+        assert_eq!(steps[steps.len() / 2], 2, "median step; {why}");
+    }
+    if even_late > interval / 2 {
+        eprintln!("smoothing after a rest: skipped, late writes looked bunched; {why}");
+    } else if !skip("smoothing after a rest", noise.max * 2, &noise, interval) {
+        assert!(
+            rested < interval / 2 + noise.max * 2,
+            "lag not back to zero; {why}"
+        );
     }
 
     smoothing.store(false, Ordering::Relaxed);
-    let last = abs_move(i16::MAX, 1);
+    let last = abs_move(i16::MAX, 2);
     let feeder = bunched(server, 1000, 50, 4, last.clone());
     let got = stamped_moves(&mut client, &last);
     let _server = feeder.join().unwrap();

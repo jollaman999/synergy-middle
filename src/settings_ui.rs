@@ -39,8 +39,8 @@ pub const FIXED_HELP: &str = "Always uses polling_rate.";
 pub const RANGE_HELP: &str = "The range adaptive mode moves within, in whole Hz.";
 pub const SMOOTHING_LABEL: &str = "Smooth out network jitter";
 pub const SMOOTHING_HELP: &str = "Spreads moves the network delivers bunched up evenly over the \
-     ticks instead of sending only the newest. The cursor keeps an even pace one tick later \
-     (1 ms at 1000 Hz).";
+     ticks instead of sending only the newest. Only while moves come bunched is the cursor held \
+     back, by up to two ticks (2 ms at 1000 Hz); while they come evenly there is no delay.";
 pub const SAVED: &str = "Saved - applied by the running relay within a second";
 pub const UPSTREAM_REQUIRED: &str = "upstream is required: the Synergy server as HOST:PORT";
 pub const QUIT_RELAY_LABEL: &str = "Quit synergy-middle";
