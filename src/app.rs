@@ -19,7 +19,7 @@ use crate::adapt::{self, Controller, Rates};
 use crate::config::{self, Mode, RawConfig, Settings};
 use crate::relay;
 use crate::settings_ui;
-use crate::tray::{self, State, TrayAction, TrayHandle, TrayStatus};
+use crate::tray::{self, State, TrayAction, TrayStatus};
 
 /// How often the config file is checked for changes.
 pub const WATCH_EVERY: Duration = Duration::from_millis(500);
@@ -632,6 +632,19 @@ impl Relay {
     }
 }
 
+/// Shows the tray and passes what is chosen in it to the main loop.
+fn start_tray(status: &TrayStatus, events: Sender<Event>) -> tray::Tray {
+    let (actions, chosen) = mpsc::channel();
+    thread::spawn(move || {
+        for a in chosen {
+            if events.send(Event::Tray(a)).is_err() {
+                break;
+            }
+        }
+    });
+    tray::Tray::start(status, actions)
+}
+
 /// The settings window started from the tray.
 struct SettingsWindow {
     path: Option<PathBuf>,
@@ -797,23 +810,7 @@ pub fn run(opts: Options) -> ExitCode {
     };
 
     let mut shown = relay.status();
-    let tray: Option<TrayHandle> = if opts.tray {
-        let (actions, chosen) = mpsc::channel();
-        let handle = tray::spawn(shown.clone(), actions);
-        if let Some(h) = &handle {
-            eprintln!("tray: {}", h.kind());
-            thread::spawn(move || {
-                for a in chosen {
-                    if events.send(Event::Tray(a)).is_err() {
-                        break;
-                    }
-                }
-            });
-        }
-        handle
-    } else {
-        None
-    };
+    let mut tray = opts.tray.then(|| start_tray(&shown, events));
 
     let mut next_poll = Instant::now() + WATCH_EVERY;
     loop {
@@ -839,6 +836,9 @@ pub fn run(opts: Options) -> ExitCode {
             }
         }
         let status = relay.status();
+        if let Some(t) = &mut tray {
+            t.retry(&status, Instant::now());
+        }
         if status != shown {
             if let Some(t) = &tray {
                 t.update(status.clone());

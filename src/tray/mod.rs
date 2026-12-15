@@ -8,6 +8,7 @@
 //! the relay keeps running without one.
 
 use std::sync::mpsc::Sender;
+use std::time::{Duration, Instant};
 
 use crate::config::Mode;
 
@@ -147,16 +148,21 @@ impl TrayHandle {
 }
 
 /// Shows the tray icon. Actions chosen in it arrive on `actions`.
-#[cfg(target_os = "linux")]
 pub fn spawn(initial: TrayStatus, actions: Sender<TrayAction>) -> Option<TrayHandle> {
-    let display = std::env::var("DISPLAY").ok().filter(|d| !d.is_empty());
-    match open_linux(initial, actions, display.as_deref()) {
+    match try_spawn(initial, actions) {
         Ok(handle) => Some(handle),
         Err(reason) => {
             eprintln!("tray: not shown: {reason}");
             None
         }
     }
+}
+
+/// Like `spawn`, but says why no tray could be shown instead of logging it.
+#[cfg(target_os = "linux")]
+pub fn try_spawn(initial: TrayStatus, actions: Sender<TrayAction>) -> Result<TrayHandle, String> {
+    let display = std::env::var("DISPLAY").ok().filter(|d| !d.is_empty());
+    open_linux(initial, actions, display.as_deref())
 }
 
 /// The Linux choice with `DISPLAY` passed in, so it can be tried on a test
@@ -191,22 +197,116 @@ pub fn open_linux(
 }
 
 #[cfg(windows)]
-pub fn spawn(initial: TrayStatus, actions: Sender<TrayAction>) -> Option<TrayHandle> {
-    match windows::spawn(initial, actions) {
-        Ok(h) => Some(TrayHandle {
-            inner: Backend::Windows(h),
-        }),
-        Err(reason) => {
-            eprintln!("tray: not shown: {reason}");
-            None
-        }
-    }
+pub fn try_spawn(initial: TrayStatus, actions: Sender<TrayAction>) -> Result<TrayHandle, String> {
+    windows::spawn(initial, actions).map(|h| TrayHandle {
+        inner: Backend::Windows(h),
+    })
 }
 
 #[cfg(not(any(target_os = "linux", windows)))]
-pub fn spawn(_initial: TrayStatus, _actions: Sender<TrayAction>) -> Option<TrayHandle> {
-    eprintln!("tray: not shown: no tray support on this platform");
-    None
+pub fn try_spawn(_initial: TrayStatus, _actions: Sender<TrayAction>) -> Result<TrayHandle, String> {
+    Err("no tray support on this platform".into())
+}
+
+/// How often to try again while no tray could be shown: often at first,
+/// since a relay started at login can come up before the panel does.
+pub const RETRY_FAST: Duration = Duration::from_secs(2);
+pub const RETRY_FAST_FOR: Duration = Duration::from_secs(60);
+pub const RETRY_SLOW: Duration = Duration::from_secs(30);
+
+/// When to try again to show a tray that could not be shown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Retry {
+    first_failure: Instant,
+    next: Instant,
+}
+
+impl Retry {
+    pub fn new(failed_at: Instant) -> Self {
+        Retry {
+            first_failure: failed_at,
+            next: failed_at + RETRY_FAST,
+        }
+    }
+
+    pub fn due(&self, now: Instant) -> bool {
+        now >= self.next
+    }
+
+    pub fn next(&self) -> Instant {
+        self.next
+    }
+
+    /// How long the tray has been missing at `now`.
+    pub fn waited(&self, now: Instant) -> Duration {
+        now.saturating_duration_since(self.first_failure)
+    }
+
+    pub fn failed_again(&mut self, now: Instant) {
+        let wait = if self.waited(now) < RETRY_FAST_FOR {
+            RETRY_FAST
+        } else {
+            RETRY_SLOW
+        };
+        self.next = now + wait;
+    }
+}
+
+/// The tray of the running relay. When no tray can be shown at start it
+/// keeps trying, and logs only the first failure and the eventual success.
+pub struct Tray {
+    handle: Option<TrayHandle>,
+    actions: Sender<TrayAction>,
+    retry: Option<Retry>,
+}
+
+impl Tray {
+    pub fn start(status: &TrayStatus, actions: Sender<TrayAction>) -> Tray {
+        let mut tray = Tray {
+            handle: None,
+            actions,
+            retry: None,
+        };
+        match try_spawn(status.clone(), tray.actions.clone()) {
+            Ok(h) => {
+                eprintln!("tray: {}", h.kind());
+                tray.handle = Some(h);
+            }
+            Err(reason) => {
+                eprintln!("tray: not shown: {reason}; trying again in the background");
+                tray.retry = Some(Retry::new(Instant::now()));
+            }
+        }
+        tray
+    }
+
+    /// Tries again to show the tray, with `status`, when it is time.
+    pub fn retry(&mut self, status: &TrayStatus, now: Instant) {
+        let Some(retry) = &mut self.retry else {
+            return;
+        };
+        if !retry.due(now) {
+            return;
+        }
+        match try_spawn(status.clone(), self.actions.clone()) {
+            Ok(h) => {
+                eprintln!(
+                    "tray: {} (shown after {} s)",
+                    h.kind(),
+                    retry.waited(now).as_secs()
+                );
+                self.handle = Some(h);
+                self.retry = None;
+            }
+            Err(_) => retry.failed_again(now),
+        }
+    }
+
+    pub fn update(&self, status: TrayStatus) {
+        if let Some(h) = &self.handle {
+            h.update(status);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -255,6 +355,24 @@ mod tests {
                 "Error: polling_rate: 300 is not allowed"
             ]
         );
+    }
+
+    #[test]
+    fn retries_every_2_s_for_a_minute_then_every_30_s() {
+        let t0 = Instant::now();
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        let mut r = Retry::new(t0);
+        assert_eq!(r.next(), at(2));
+        assert!(!r.due(at(1)));
+        assert!(r.due(at(2)));
+        r.failed_again(at(2));
+        assert_eq!(r.next(), at(4));
+        r.failed_again(at(59));
+        assert_eq!(r.next(), at(61));
+        r.failed_again(at(61));
+        assert_eq!(r.next(), at(91));
+        assert!(!r.due(at(90)));
+        assert_eq!(r.waited(at(91)), Duration::from_secs(91));
     }
 
     #[test]
