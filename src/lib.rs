@@ -9,6 +9,7 @@ pub mod diag;
 pub mod frame;
 pub mod i18n;
 pub mod i18n_font;
+pub mod instance;
 pub mod log_file;
 pub mod log_view;
 #[cfg(target_os = "linux")]

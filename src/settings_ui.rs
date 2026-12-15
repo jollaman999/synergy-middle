@@ -19,6 +19,7 @@ use eframe::egui;
 use crate::config::{self, Mode, RATES_HZ, RawConfig, Settings};
 use crate::i18n::{self, Choice, Key, Lang, fill};
 use crate::i18n_font;
+use crate::instance::{self, Hold};
 use crate::log_view;
 use crate::tray::icon;
 
@@ -1047,10 +1048,25 @@ pub fn exit_status(quit_relay: bool) -> u8 {
 }
 
 /// Opens the settings window for `config_path` and returns when it closes.
+/// While another settings window is open it exits at once with 0.
 /// With `quit_button` the window also offers to stop the relay that
 /// started it, and exits with `QUIT_RELAY_EXIT` when that is used.
 pub fn run(config_path: &Path, quit_button: bool) -> ExitCode {
     eprintln!("settings window: {}", config_path.display());
+    let _instance = match instance::hold_named(instance::SETTINGS) {
+        Hold::Held(f) => Some(f),
+        Hold::Taken => {
+            eprintln!(
+                "the settings window is already open (another one holds {}); exiting",
+                instance::shown(instance::SETTINGS)
+            );
+            return ExitCode::SUCCESS;
+        }
+        Hold::Unknown(e) => {
+            eprintln!("cannot tell whether the settings window is already open ({e}); opening");
+            None
+        }
+    };
     // GNOME draws no frame around Wayland windows and this window draws none
     // itself, so there it would open without a title bar. Open it through
     // Xwayland instead, where GNOME frames it like any other window. Only

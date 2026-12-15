@@ -20,6 +20,7 @@ use crate::adapt::{self, Controller, Rates};
 use crate::clipboard::Hub;
 use crate::config::{self, Mode, RawConfig, Settings};
 use crate::i18n::{self, Choice, Lang};
+use crate::instance::{self, Hold};
 use crate::relay;
 use crate::settings_ui;
 use crate::trace::{self, TRACE};
@@ -1000,6 +1001,21 @@ pub fn run(opts: Options) -> ExitCode {
     if let Some(w) = watch.as_mut() {
         w.file = file;
     }
+
+    let _instance = match instance::hold_named(instance::RELAY) {
+        Hold::Held(f) => Some(f),
+        Hold::Taken => {
+            eprintln!(
+                "synergy-middle is already running (another one holds {}); exiting",
+                instance::shown(instance::RELAY)
+            );
+            return ExitCode::SUCCESS;
+        }
+        Hold::Unknown(e) => {
+            eprintln!("cannot tell whether synergy-middle is already running ({e}); starting");
+            None
+        }
+    };
 
     let socket = match TcpListener::bind(cfg.listen) {
         Ok(l) => l,

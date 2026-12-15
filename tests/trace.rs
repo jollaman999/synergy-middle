@@ -243,7 +243,9 @@ fn without_trace_nothing_is_written() {
         Err(_) => Vec::new(),
     };
     assert!(
-        written.iter().all(|n| n == "synergy-middle.log"),
+        written
+            .iter()
+            .all(|n| n == "synergy-middle.log" || n == "instance.lock"),
         "written to the state dir: {written:?}"
     );
 }
