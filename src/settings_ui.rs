@@ -279,9 +279,31 @@ impl SettingsApp {
         }
     }
 
-    pub fn draw(&mut self, ui: &mut egui::Ui) {
-        let red = egui::Color32::from_rgb(220, 50, 50);
+    /// The buttons and what saving did, kept in view below the form.
+    pub fn draw_actions(&mut self, ui: &mut egui::Ui) {
         let green = egui::Color32::from_rgb(40, 160, 70);
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            if ui.button("Save").clicked() {
+                self.save();
+            }
+            if ui.button("Close").clicked() {
+                ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+            if self.quit_button && ui.button(QUIT_RELAY_LABEL).clicked() {
+                self.quit_relay();
+                ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+        });
+        if self.is_saved() {
+            ui.colored_label(green, SAVED);
+        }
+        ui.add_space(4.0);
+    }
+
+    /// The settings, the error and the relay status.
+    pub fn draw_form(&mut self, ui: &mut egui::Ui) {
+        let red = egui::Color32::from_rgb(220, 50, 50);
 
         ui.heading(TITLE);
         ui.weak(format!("Config file: {}", self.path.display()));
@@ -336,23 +358,6 @@ impl SettingsApp {
         ui.weak(SMOOTHING_HELP);
 
         status_ui(ui, &self.status);
-        ui.separator();
-
-        ui.horizontal(|ui| {
-            if ui.button("Save").clicked() {
-                self.save();
-            }
-            if ui.button("Close").clicked() {
-                ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
-            }
-            if self.quit_button && ui.button(QUIT_RELAY_LABEL).clicked() {
-                self.quit_relay();
-                ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
-            }
-        });
-        if self.is_saved() {
-            ui.colored_label(green, SAVED);
-        }
     }
 }
 
@@ -366,17 +371,33 @@ fn rate_combo(ui: &mut egui::Ui, id: &str, value: &mut u32) {
         });
 }
 
+/// Lays out the whole window in `ui`: the relay log along the bottom, the
+/// buttons above it, both always in view, and the form on top, scrolling
+/// only if it does not fit.
+pub fn layout(app: &mut SettingsApp, ui: &mut egui::Ui) {
+    egui::Panel::bottom("log")
+        .resizable(true)
+        .min_size(log_view::MIN_HEIGHT)
+        .default_size(LOG_HEIGHT)
+        .show(ui, log_view::show);
+    egui::Panel::bottom("actions").show(ui, |ui| app.draw_actions(ui));
+    egui::CentralPanel::default().show(ui, |ui| {
+        egui::ScrollArea::vertical().show(ui, |ui| app.draw_form(ui));
+    });
+}
+
 impl eframe::App for SettingsApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        egui::CentralPanel::default().show(ui, |ui| {
-            egui::ScrollArea::vertical()
-                .max_height(ui.available_height() - log_view::MIN_HEIGHT)
-                .show(ui, |ui| self.draw(ui));
-            ui.separator();
-            log_view::show(ui);
-        });
+        layout(self, ui);
     }
 }
+
+/// Height the log panel starts with; the user may drag it.
+pub const LOG_HEIGHT: f32 = 240.0;
+
+/// The window's inner size: room for the adaptive form, the longest one,
+/// without scrolling, and for the log below it.
+pub const WINDOW_SIZE: [f32; 2] = [560.0, 600.0 + LOG_HEIGHT];
 
 const WINDOW_ICON_SIZE: u32 = 64;
 
@@ -394,7 +415,7 @@ pub fn native_options() -> eframe::NativeOptions {
     eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title(TITLE)
-            .with_inner_size([560.0, 780.0])
+            .with_inner_size(WINDOW_SIZE)
             .with_icon(window_icon()),
         ..Default::default()
     }
@@ -764,6 +785,61 @@ mod tests {
         assert!(!app.is_saved());
         std::fs::remove_file(&path).unwrap();
         std::fs::remove_dir(&*dir).unwrap();
+    }
+
+    /// Every text the window draws, with where it is and the part of it
+    /// that may be seen.
+    fn texts(app: &mut SettingsApp) -> Vec<(String, egui::Rect, egui::Rect)> {
+        fn walk(
+            s: &egui::Shape,
+            clip: egui::Rect,
+            out: &mut Vec<(String, egui::Rect, egui::Rect)>,
+        ) {
+            match s {
+                egui::Shape::Vec(v) => v.iter().for_each(|s| walk(s, clip, out)),
+                egui::Shape::Text(t) => out.push((
+                    t.galley.text().to_string(),
+                    t.galley.rect.translate(t.pos.to_vec2()),
+                    clip,
+                )),
+                _ => {}
+            }
+        }
+        let ctx = egui::Context::default();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, WINDOW_SIZE.into());
+        let mut out = Vec::new();
+        // The panels settle on their sizes over the first frames.
+        for _ in 0..3 {
+            let input = egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            };
+            let mut full = ctx.run_ui(input, |ui| layout(app, ui));
+            full.textures_delta.clear();
+            out.clear();
+            for c in &full.shapes {
+                walk(&c.shape, c.clip_rect.intersect(screen), &mut out);
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn the_whole_form_and_the_saved_line_fit_the_window() {
+        let dir = temp_dir("fit");
+        let mut app = SettingsApp::new(&dir.join("config.yaml"));
+        *app.form_mut() = form(modes()[0], 1000, 250, 2000);
+        assert!(app.save(), "{:?}", app.error());
+        let shown = texts(&mut app);
+        for want in ["upstream", SMOOTHING_LABEL, "Save", "Close", SAVED] {
+            assert!(shown.iter().any(|(t, ..)| t == want), "{want:?} not drawn");
+        }
+        for (text, rect, visible) in &shown {
+            assert!(
+                visible.contains_rect(rect.shrink(0.5)),
+                "{text:?} at {rect:?} is cut off by {visible:?}"
+            );
+        }
     }
 
     #[test]
