@@ -125,7 +125,10 @@ mkdir -p "$conf_dir"
 if [ -e "$conf" ]; then
     echo "kept existing $conf"
 else
-    install -m 644 "$example" "$conf"
+    # The example is written for Linux; on macOS the Synergy client shares
+    # the clipboard itself and the relay refuses clipboard: true.
+    sed 's/^clipboard: .*/clipboard: false/' "$example" >"$conf"
+    chmod 644 "$conf"
     echo "created $conf"
 fi
 

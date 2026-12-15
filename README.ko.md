@@ -184,7 +184,7 @@ CPU 에 맞는 압축 파일을 내려받습니다(PowerShell 에서 `$env:PROCE
 
 풀고 PowerShell 에서 `install.ps1` 을 실행합니다(`powershell -ExecutionPolicy Bypass -File install.ps1`).
 프로그램을 `%LOCALAPPDATA%\Programs\synergy-middle` 에 복사하고,
-`%APPDATA%\synergy-middle\config.yaml` 을 fixed 모드로 만들고, 로그인할 때 자동으로
+`%APPDATA%\synergy-middle\config.yaml` 을 fixed 모드, `clipboard: false` 로 만들고, 로그인할 때 자동으로
 띄우고, 시작 메뉴에 "synergy-middle settings" 를 `synergy-middle.ico` 아이콘으로
 넣습니다. `install.ps1 -Uninstall`
 로 지웁니다. Windows 는 fixed 모드로 시작합니다. `mode: adaptive` 로 두면 읽을
@@ -205,7 +205,7 @@ sh install-mac.sh
 ```
 
 `install-mac.sh` 는 `synergy-middle.app` 을 `~/Applications` 에 복사하고,
-`~/Library/Application Support/synergy-middle/config.yaml` 이 없으면 예시로 만들고,
+`~/Library/Application Support/synergy-middle/config.yaml` 이 없으면 예시에서 `clipboard: false` 로 바꿔 만들고,
 `~/Library/LaunchAgents/io.github.jollaman999.synergy-middle.plist` 로 로그인할 때
 띄우게 한 뒤 바로 띄웁니다. 메뉴 막대에 포인터 아이콘이 나옵니다. 그 아이콘의 설정에서
 `upstream` 을 Synergy 서버로 정하고, Synergy 클라이언트의 서버 주소를 `127.0.0.1`

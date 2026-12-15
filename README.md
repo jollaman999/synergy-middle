@@ -210,7 +210,8 @@ PowerShell prints `AMD64` or `ARM64`):
 Unpack it and run `install.ps1` in PowerShell
 (`powershell -ExecutionPolicy Bypass -File install.ps1`). It copies the
 program to `%LOCALAPPDATA%\Programs\synergy-middle`, creates
-`%APPDATA%\synergy-middle\config.yaml` in fixed mode, starts it at login and
+`%APPDATA%\synergy-middle\config.yaml` in fixed mode with `clipboard: false`,
+starts it at login and
 adds a "synergy-middle settings" Start menu entry with the icon from
 `synergy-middle.ico`. `install.ps1 -Uninstall`
 removes it. Windows starts in fixed mode; with `mode: adaptive` the relay
@@ -233,7 +234,7 @@ sh install-mac.sh
 
 `install-mac.sh` copies `synergy-middle.app` to `~/Applications`, creates
 `~/Library/Application Support/synergy-middle/config.yaml` from the example
-if it does not exist yet, starts synergy-middle at login through
+with `clipboard: false` if it does not exist yet, starts synergy-middle at login through
 `~/Library/LaunchAgents/io.github.jollaman999.synergy-middle.plist` and starts
 it right away: a pointer icon appears in the menu bar. Then choose Settings
 from that icon, set `upstream` to your Synergy server, and set the server
