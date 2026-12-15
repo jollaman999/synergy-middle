@@ -394,18 +394,54 @@ pub fn exit_status(quit_relay: bool) -> u8 {
 /// With `quit_button` the window also offers to stop the relay that
 /// started it, and exits with `QUIT_RELAY_EXIT` when that is used.
 pub fn run(config_path: &Path, quit_button: bool) -> ExitCode {
-    let mut app = SettingsApp::new(config_path);
-    if quit_button {
-        app = app.with_quit_button();
+    // GNOME draws no frame around Wayland windows and this window draws none
+    // itself, so there it would open without a title bar. Open it through
+    // Xwayland instead, where GNOME frames it like any other window. Only
+    // this process changes: it is the settings window alone, started before
+    // any other thread.
+    let wayland = std::env::var_os("WAYLAND_DISPLAY");
+    let x11 = std::env::var_os("DISPLAY").is_some_and(|d| !d.is_empty());
+    let desktop = std::env::var("XDG_CURRENT_DESKTOP").ok();
+    let via_x11 =
+        cfg!(target_os = "linux") && wayland.is_some() && prefer_x11(desktop.as_deref(), x11);
+    if via_x11 {
+        // SAFETY: no other thread exists yet in this process.
+        unsafe { std::env::remove_var("WAYLAND_DISPLAY") };
     }
-    let quit = Arc::clone(&app.quit_relay);
-    match eframe::run_native(TITLE, native_options(), Box::new(|_| Ok(Box::new(app)))) {
-        Ok(()) => ExitCode::from(exit_status(quit.load(Ordering::Relaxed))),
+    let mut result = open(config_path, quit_button);
+    if let (Err(e), true) = (&result, via_x11) {
+        eprintln!("cannot open the settings window through X11 ({e}), trying Wayland");
+        if let Some(w) = &wayland {
+            // SAFETY: the failed window left no threads behind that read the environment.
+            unsafe { std::env::set_var("WAYLAND_DISPLAY", w) };
+        }
+        result = open(config_path, quit_button);
+    }
+    match result {
+        Ok(quit) => ExitCode::from(exit_status(quit)),
         Err(e) => {
             eprintln!("cannot open the settings window: {e}");
             ExitCode::FAILURE
         }
     }
+}
+
+/// Runs the window until it closes; true if the user asked to quit the relay.
+fn open(config_path: &Path, quit_button: bool) -> Result<bool, String> {
+    let mut app = SettingsApp::new(config_path);
+    if quit_button {
+        app = app.with_quit_button();
+    }
+    let quit = Arc::clone(&app.quit_relay);
+    eframe::run_native(TITLE, native_options(), Box::new(|_| Ok(Box::new(app))))
+        .map(|()| quit.load(Ordering::Relaxed))
+        .map_err(|e| e.to_string())
+}
+
+/// Whether to open the window through X11 instead of Wayland: on GNOME,
+/// which does not frame Wayland windows, when an X server (Xwayland) is there.
+fn prefer_x11(desktop: Option<&str>, x11: bool) -> bool {
+    x11 && desktop.is_some_and(|d| d.split(':').any(|p| p.eq_ignore_ascii_case("gnome")))
 }
 
 #[cfg(test)]
@@ -621,5 +657,16 @@ mod tests {
         assert!(!app.is_saved());
         std::fs::remove_file(&path).unwrap();
         std::fs::remove_dir(&dir).unwrap();
+    }
+
+    #[test]
+    fn gnome_with_xwayland_opens_through_x11() {
+        assert!(prefer_x11(Some("GNOME"), true));
+        assert!(prefer_x11(Some("ubuntu:GNOME"), true));
+        assert!(prefer_x11(Some("GNOME-Classic:GNOME"), true));
+        assert!(!prefer_x11(Some("ubuntu:GNOME"), false), "no Xwayland");
+        assert!(!prefer_x11(Some("KDE"), true));
+        assert!(!prefer_x11(Some("XFCE"), true));
+        assert!(!prefer_x11(None, true));
     }
 }
