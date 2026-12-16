@@ -161,7 +161,7 @@ impl InfoApp {
         let lang = self.lang;
         let t = |k: Key| k.text(lang);
         let mut asked = None;
-        section(ui, t(Key::SectionProgram), |ui| {
+        settings_ui::group(ui, t(Key::SectionProgram), |ui| {
             rows(ui, "program", |ui, w| {
                 row(ui, w, t(Key::InfoName), &[APP_NAME.into()]);
                 row(
@@ -188,7 +188,7 @@ impl InfoApp {
                 ui.end_row();
             });
         });
-        section(ui, t(Key::SectionRelay), |ui| match &self.found {
+        settings_ui::group(ui, t(Key::SectionRelay), |ui| match &self.found {
             Found::NotRunning => {
                 ui.add(egui::Label::new(egui::RichText::new(t(Key::InfoNotRunning)).weak()).wrap());
             }
@@ -335,18 +335,6 @@ pub fn clipboard_text(lang: Lang, clip: &ClipState) -> String {
         Some(why) => fill(key.text(lang), &[("why", why)]),
         None => key.text(lang).to_string(),
     }
-}
-
-/// A titled group.
-fn section(ui: &mut egui::Ui, title: &str, add: impl FnOnce(&mut egui::Ui)) {
-    ui.add_space(4.0);
-    ui.label(egui::RichText::new(title).strong());
-    egui::Frame::group(ui.style())
-        .inner_margin(egui::Margin::symmetric(12, 8))
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            add(ui);
-        });
 }
 
 /// A grid of names and values. `add` gets the width left for the values.

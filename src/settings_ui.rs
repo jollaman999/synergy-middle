@@ -826,21 +826,29 @@ const LABEL_WIDTH: f32 = 120.0;
 const INPUT_WIDTH: f32 = 200.0;
 const COLUMN_GAP: f32 = 14.0;
 
-/// A titled group of rows. `add` gets the width left for the third column.
-fn section(ui: &mut egui::Ui, title: &str, add: impl FnOnce(&mut egui::Ui, f32)) {
+/// A title and below it a frame as wide as `ui` holding what `add` draws.
+/// The sections of the settings and the info window.
+pub(crate) fn group(ui: &mut egui::Ui, title: &str, add: impl FnOnce(&mut egui::Ui)) {
     ui.add_space(4.0);
     ui.label(egui::RichText::new(title).strong());
     egui::Frame::group(ui.style())
         .inner_margin(egui::Margin::symmetric(12, 8))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
-            let width = ui.available_width() - LABEL_WIDTH - INPUT_WIDTH - 2.0 * COLUMN_GAP;
-            egui::Grid::new(title)
-                .num_columns(3)
-                .min_col_width(LABEL_WIDTH)
-                .spacing([COLUMN_GAP, 8.0])
-                .show(ui, |ui| add(ui, width));
+            add(ui);
         });
+}
+
+/// A titled group of rows. `add` gets the width left for the third column.
+fn section(ui: &mut egui::Ui, title: &str, add: impl FnOnce(&mut egui::Ui, f32)) {
+    group(ui, title, |ui| {
+        let width = ui.available_width() - LABEL_WIDTH - INPUT_WIDTH - 2.0 * COLUMN_GAP;
+        egui::Grid::new(title)
+            .num_columns(3)
+            .min_col_width(LABEL_WIDTH)
+            .spacing([COLUMN_GAP, 8.0])
+            .show(ui, |ui| add(ui, width));
+    });
 }
 
 /// A row of a section: the key with `help` on hover, its widget, and
