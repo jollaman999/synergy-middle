@@ -74,6 +74,9 @@ struct Args {
     /// Hidden: given by the relay that installed an update to the one it
     /// starts.
     after_update: bool,
+    /// Hidden: given by the setup window to the install or uninstall it runs
+    /// as administrator.
+    handoff: setup::Handoff,
 }
 
 #[derive(Debug, PartialEq)]
@@ -85,6 +88,11 @@ enum Exit {
 
 fn rate(flag: &str, v: String) -> Result<u32, Exit> {
     config::parse_rate(flag, &v).map_err(Exit::Usage)
+}
+
+fn pid(flag: &str, v: String) -> Result<u32, Exit> {
+    v.parse()
+        .map_err(|_| Exit::Usage(format!("{flag} takes a process id, not {v}")))
 }
 
 fn parse_args(argv: impl IntoIterator<Item = String>) -> Result<Args, Exit> {
@@ -124,6 +132,9 @@ fn parse_args(argv: impl IntoIterator<Item = String>) -> Result<Args, Exit> {
                 out.cli.update = Some(Policy::parse(&flag, &value()?).map_err(Exit::Usage)?)
             }
             update::AFTER_UPDATE => out.after_update = true,
+            setup::WINDOW_PID_FLAG => out.handoff.window = Some(pid(&flag, value()?)?),
+            setup::RELAY_PID_FLAG => out.handoff.relay = Some(pid(&flag, value()?)?),
+            setup::PROFILE_FLAG => out.handoff.profile = Some(value()?),
             "--no-tray" => out.no_tray = true,
             "--settings" => out.settings = true,
             "--info" => out.info = true,
@@ -144,6 +155,20 @@ fn parse_args(argv: impl IntoIterator<Item = String>) -> Result<Args, Exit> {
     if out.purge && !out.uninstall {
         return Err(Exit::Usage("--purge goes with --uninstall".into()));
     }
+    if out.handoff != setup::Handoff::default() && !out.install && !out.uninstall {
+        let flag = seen.iter().find(|f| {
+            [
+                setup::WINDOW_PID_FLAG,
+                setup::RELAY_PID_FLAG,
+                setup::PROFILE_FLAG,
+            ]
+            .contains(&f.as_str())
+        });
+        return Err(Exit::Usage(format!(
+            "{} goes with --install or --uninstall",
+            flag.map_or("", String::as_str)
+        )));
+    }
     let own = [
         (out.setup, setup_ui::FLAG),
         (out.install, setup::INSTALL_FLAG),
@@ -155,6 +180,7 @@ fn parse_args(argv: impl IntoIterator<Item = String>) -> Result<Args, Exit> {
             install: out.install,
             uninstall: out.uninstall,
             purge: out.purge,
+            handoff: out.handoff.clone(),
             ..Args::default()
         };
         if out != alone || own.iter().filter(|(given, _)| *given).count() > 1 {
@@ -198,10 +224,10 @@ fn main() -> ExitCode {
         return setup_ui::run();
     }
     if args.install {
-        return setup::cli(Action::Install);
+        return setup::cli(Action::Install, &args.handoff);
     }
     if args.uninstall {
-        return setup::cli(Action::Uninstall { purge: args.purge });
+        return setup::cli(Action::Uninstall { purge: args.purge }, &args.handoff);
     }
     let opts = Options {
         cli: args.cli,
@@ -326,6 +352,71 @@ mod tests {
                 Err(Exit::Usage(e)) => assert_eq!(e, want, "{args:?}"),
                 other => panic!("{args:?} -> {other:?}"),
             }
+        }
+    }
+
+    #[test]
+    fn the_setup_windows_hidden_options_go_with_install_and_uninstall_only() {
+        let u = parse(&[
+            "--uninstall",
+            "--purge",
+            "--window-pid",
+            "12",
+            "--relay-pid",
+            "34",
+            "--for-profile",
+            r"C:\Users\a b\AppData\Local",
+        ])
+        .unwrap();
+        assert!(u.uninstall && u.purge);
+        assert_eq!(
+            u.handoff,
+            setup::Handoff {
+                window: Some(12),
+                relay: Some(34),
+                profile: Some(r"C:\Users\a b\AppData\Local".into()),
+            }
+        );
+        let i = parse(&["--install", "--window-pid", "12"]).unwrap();
+        assert_eq!(i.handoff.window, Some(12));
+        assert_eq!(
+            parse(&["--install"]).unwrap().handoff,
+            setup::Handoff::default()
+        );
+        for (args, want) in [
+            (
+                &["--window-pid", "12"][..],
+                "--window-pid goes with --install or --uninstall",
+            ),
+            (
+                &["--setup", "--for-profile", "/home/a"],
+                "--for-profile goes with --install or --uninstall",
+            ),
+            (
+                &["--relay-pid", "1", "--no-tray"],
+                "--relay-pid goes with --install or --uninstall",
+            ),
+            (
+                &["--install", "--window-pid", "x"],
+                "--window-pid takes a process id, not x",
+            ),
+            (&["--uninstall", "--relay-pid"], "--relay-pid needs a value"),
+            (
+                &["--install", "--window-pid", "1", "--no-tray"],
+                "--install takes no other options",
+            ),
+        ] {
+            match parse(args) {
+                Err(Exit::Usage(e)) => assert_eq!(e, want, "{args:?}"),
+                other => panic!("{args:?} -> {other:?}"),
+            }
+        }
+        for flag in [
+            setup::WINDOW_PID_FLAG,
+            setup::RELAY_PID_FLAG,
+            setup::PROFILE_FLAG,
+        ] {
+            assert!(!USAGE.contains(flag), "{flag} is hidden");
         }
     }
 

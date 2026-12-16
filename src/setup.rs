@@ -515,7 +515,7 @@ fn ancestors(pid: u32, parent_of: impl Fn(u32) -> Option<u32>) -> Vec<u32> {
 
 /// The processes `stop` leaves running: this one, those it was started
 /// from and `keep`.
-fn spared(keep: Option<u32>, parent_of: impl Fn(u32) -> Option<u32>) -> Vec<u32> {
+fn spared(keep: &[u32], parent_of: impl Fn(u32) -> Option<u32>) -> Vec<u32> {
     let me = std::process::id();
     let mut out = ancestors(me, parent_of);
     out.push(me);
@@ -530,7 +530,7 @@ pub struct System {
     /// Stops the processes of this user running `program`, other than this
     /// one, the ones it was started from (`ancestors`) and `keep`; gives the
     /// ids of those stopped.
-    pub stop: fn(program: &Path, keep: Option<u32>) -> Vec<u32>,
+    pub stop: fn(program: &Path, keep: &[u32]) -> Vec<u32>,
     /// Linux: whether the systemd user service runs, and a daemon-reload.
     pub service_active: fn() -> bool,
     pub service_reload: fn(),
@@ -784,6 +784,11 @@ pub fn unwritable(layout: &Layout, action: Action) -> Vec<PathBuf> {
 /// not stopped on uninstall: the relay that opened the window, which quits
 /// by itself once it is done.
 pub fn run(layout: &Layout, action: Action, keep: Option<u32>) -> Outcome {
+    run_keeping(layout, action, keep.as_slice())
+}
+
+/// `run`, leaving the processes `keep` running on uninstall.
+fn run_keeping(layout: &Layout, action: Action, keep: &[u32]) -> Outcome {
     let sys = system();
     match action {
         Action::Install => {
@@ -972,7 +977,7 @@ fn retire_service(layout: &Layout, sys: &System, done: &mut Vec<Done>) -> Result
 /// Removes what `install` put in place; the config file only with `purge`.
 /// Unlike install, it stops the systemd user service before removing its
 /// unit, as install.sh does: the program it runs goes.
-pub fn uninstall(layout: &Layout, purge: bool, keep: Option<u32>, sys: &System) -> Outcome {
+pub fn uninstall(layout: &Layout, purge: bool, keep: &[u32], sys: &System) -> Outcome {
     let mut out = Outcome::default();
     if let Err(e) = uninstall_steps(layout, purge, keep, sys, &mut out.done) {
         out.error = Some(e);
@@ -983,7 +988,7 @@ pub fn uninstall(layout: &Layout, purge: bool, keep: Option<u32>, sys: &System) 
 fn uninstall_steps(
     layout: &Layout,
     purge: bool,
-    keep: Option<u32>,
+    keep: &[u32],
     sys: &System,
     done: &mut Vec<Done>,
 ) -> Result<(), String> {
@@ -1125,41 +1130,98 @@ pub fn forget_state() {
     }
 }
 
-/// True when the process that started this one runs this same program as
-/// another user (`parent_user` and `my_user` are their SIDs): the setup
-/// window of one user, run as administrator with the password of another.
-/// This one then has that other user's folders and registry, not the ones
-/// of the user at the window.
-#[cfg_attr(not(windows), allow(dead_code))]
-fn started_for_other_user(
-    parent_runs_this: bool,
-    parent_user: Option<Vec<u8>>,
-    my_user: Option<Vec<u8>>,
-) -> bool {
-    match (parent_runs_this, parent_user, my_user) {
-        (true, Some(theirs), Some(mine)) => theirs != mine,
-        _ => false,
+/// Hidden options the setup window gives the program it runs as
+/// administrator: the window and the relay that opened it, which are left
+/// running, and the profile of the user at the window (`own_profile`).
+pub const WINDOW_PID_FLAG: &str = "--window-pid";
+pub const RELAY_PID_FLAG: &str = "--relay-pid";
+pub const PROFILE_FLAG: &str = "--for-profile";
+
+/// What the setup window hands to the program it runs as administrator.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Handoff {
+    pub window: Option<u32>,
+    pub relay: Option<u32>,
+    pub profile: Option<String>,
+}
+
+impl Handoff {
+    /// The hidden options that give it.
+    pub fn args(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        for (flag, pid) in [(WINDOW_PID_FLAG, self.window), (RELAY_PID_FLAG, self.relay)] {
+            if let Some(pid) = pid {
+                out.extend([flag.to_string(), pid.to_string()]);
+            }
+        }
+        if let Some(p) = &self.profile {
+            out.extend([PROFILE_FLAG.to_string(), p.clone()]);
+        }
+        out
     }
+
+    /// The processes to leave running.
+    fn keep(&self) -> Vec<u32> {
+        self.window.into_iter().chain(self.relay).collect()
+    }
+}
+
+/// The variable `Layout::of` places the folders by: whose they are.
+fn profile_var(os: Os) -> &'static str {
+    if os == Os::Windows {
+        "LOCALAPPDATA"
+    } else {
+        "HOME"
+    }
+}
+
+/// The profile of this process's user, as this process sees it.
+fn own_profile() -> Option<String> {
+    std::env::var_os(profile_var(Os::THIS))
+        .filter(|v| !v.is_empty())
+        .map(|v| v.to_string_lossy().into_owned())
+}
+
+/// Why the program run as administrator must change nothing: the user at
+/// the window has the profile `given`, and this one has `own`, so an
+/// administrator who is another user approved it. It would change that
+/// user's folders and registry.
+fn refusal(given: Option<&str>, own: Option<&str>, os: Os) -> Option<String> {
+    let given = given?;
+    let same = match own {
+        Some(own) if os == Os::Windows => own.to_lowercase() == given.to_lowercase(),
+        Some(own) => own == given,
+        None => false,
+    };
+    (!same).then(|| {
+        format!(
+            "nothing was changed: this runs as another user ({} {}) than the one \
+             who asked ({given}). Approve it as that user, or sign in as this one \
+             and run it there",
+            profile_var(os),
+            own.unwrap_or("not set")
+        )
+    })
 }
 
 /// `--install`, `--uninstall` and `--uninstall --purge`: prints each step
 /// and exits with 0 when all went well, 1 otherwise. Run for the setup
-/// window as administrator, it leaves the relay that opened the window
-/// running, as the window does.
-pub fn cli(action: Action) -> ExitCode {
+/// window as administrator (`handoff`), it leaves the window and the relay
+/// that opened it running, as the window does, and changes nothing when it
+/// runs as another user than the one at the window.
+pub fn cli(action: Action, handoff: &Handoff) -> ExitCode {
+    if let Some(why) = refusal(
+        handoff.profile.as_deref(),
+        own_profile().as_deref(),
+        Os::THIS,
+    ) {
+        eprintln!("{why}");
+        return ExitCode::FAILURE;
+    }
     let Some(layout) = Layout::current() else {
         eprintln!("no home folder: HOME (on Windows LOCALAPPDATA and APPDATA) is not set");
         return ExitCode::FAILURE;
     };
-    if sys::started_by_other_user() {
-        eprintln!(
-            "run as administrator by another user: {} would change that user's folders \
-             and registry. Approve with an administrator of this user, or sign in as \
-             the other user and run it there",
-            action.args().join(" ")
-        );
-        return ExitCode::FAILURE;
-    }
     let blocked = unwritable(&layout, action);
     if !blocked.is_empty() {
         let dirs: Vec<String> = blocked.iter().map(|d| d.display().to_string()).collect();
@@ -1170,7 +1232,7 @@ pub fn cli(action: Action) -> ExitCode {
         );
         return ExitCode::FAILURE;
     }
-    let out = run(&layout, action, crate::setup_ui::relay_pid());
+    let out = run_keeping(&layout, action, &handoff.keep());
     for d in &out.done {
         println!("{}", d.text(Lang::En));
     }
@@ -1193,31 +1255,56 @@ pub struct Elevated {
 }
 
 /// Runs this program with `action`'s options as administrator, after the
-/// system asked for the password, and waits for it.
+/// system asked for the password, and waits for it. It gets the hidden
+/// options of `Handoff`: this window, the relay that opened it and this
+/// user's profile.
 pub fn elevate(action: Action) -> Result<Elevated, String> {
     let exe = std::env::current_exe().map_err(|e| format!("cannot find this program: {e}"))?;
-    sys::elevate(&exe, &action.args())
+    let handoff = Handoff {
+        window: Some(std::process::id()),
+        relay: crate::setup_ui::relay_pid(),
+        profile: own_profile(),
+    };
+    let mut args: Vec<String> = action.args().into_iter().map(String::from).collect();
+    args.extend(handoff.args());
+    sys::elevate(&exe, &args)
+}
+
+/// `arg` quoted for a Windows command line, the way programs split one.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn windows_arg(arg: &str) -> String {
+    if !arg.is_empty() && !arg.contains([' ', '\t', '\n', '"']) {
+        return arg.to_string();
+    }
+    let mut out = String::from('"');
+    let mut slashes = 0;
+    for c in arg.chars() {
+        if c == '\\' {
+            slashes += 1;
+            continue;
+        }
+        let n = if c == '"' { slashes * 2 + 1 } else { slashes };
+        out.extend(std::iter::repeat_n('\\', n));
+        out.push(c);
+        slashes = 0;
+    }
+    out.extend(std::iter::repeat_n('\\', slashes * 2));
+    out.push('"');
+    out
 }
 
 /// The variables that place the folders, passed on to the program run as
-/// administrator, whose own environment would put them elsewhere, and the
-/// relay to leave running.
+/// administrator, whose own environment would put them elsewhere.
 #[cfg(unix)]
 fn placing_vars() -> Vec<(&'static str, OsString)> {
-    [
-        "HOME",
-        "XDG_CONFIG_HOME",
-        "XDG_DATA_HOME",
-        "XDG_STATE_HOME",
-        crate::setup_ui::RELAY_PID_ENV,
-    ]
-    .into_iter()
-    .filter_map(|k| {
-        std::env::var_os(k)
-            .filter(|v| !v.is_empty())
-            .map(|v| (k, v))
-    })
-    .collect()
+    ["HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME"]
+        .into_iter()
+        .filter_map(|k| {
+            std::env::var_os(k)
+                .filter(|v| !v.is_empty())
+                .map(|v| (k, v))
+        })
+        .collect()
 }
 
 /// `s` quoted for sh.
@@ -1260,7 +1347,7 @@ mod sys {
     /// Processes whose program is `program`, read from /proc. Processes of
     /// other users cannot be read and are left out, as is the systemd user
     /// service, which is not to be stopped.
-    fn running(program: &Path, keep: Option<u32>) -> Vec<u32> {
+    fn running(program: &Path, keep: &[u32]) -> Vec<u32> {
         let target = std::fs::canonicalize(program).unwrap_or_else(|_| program.to_path_buf());
         let spared = super::spared(keep, parent_of);
         let Ok(entries) = std::fs::read_dir("/proc") else {
@@ -1298,7 +1385,7 @@ mod sys {
         Path::new(exe) == target
     }
 
-    pub fn stop(program: &Path, keep: Option<u32>) -> Vec<u32> {
+    pub fn stop(program: &Path, keep: &[u32]) -> Vec<u32> {
         let target = std::fs::canonicalize(program).unwrap_or_else(|_| program.to_path_buf());
         unix::stop(running(program, keep), |pid| runs(pid, &target))
     }
@@ -1323,12 +1410,6 @@ mod sys {
             .stderr(std::process::Stdio::null())
             .status()
             .is_ok_and(|s| s.success())
-    }
-
-    /// pkexec runs it as root on purpose, with the folders of the user
-    /// passed in (`placing_vars`).
-    pub fn started_by_other_user() -> bool {
-        false
     }
 
     pub fn service_active() -> bool {
@@ -1390,7 +1471,7 @@ mod sys {
     pub fn unquarantine(_: &Path) {}
 
     /// pkexec, with the folders of this user: pkexec clears the environment.
-    pub fn elevate(exe: &Path, args: &[&str]) -> Result<Elevated, String> {
+    pub fn elevate(exe: &Path, args: &[String]) -> Result<Elevated, String> {
         let mut cmd = Command::new("pkexec");
         cmd.arg("env");
         for (k, v) in super::placing_vars() {
@@ -1487,7 +1568,7 @@ mod sys {
             .collect()
     }
 
-    pub fn stop(program: &Path, keep: Option<u32>) -> Vec<u32> {
+    pub fn stop(program: &Path, keep: &[u32]) -> Vec<u32> {
         let target = std::fs::canonicalize(program).unwrap_or_else(|_| program.to_path_buf());
         let spared = super::spared(keep, parent_of);
         let runs = |pid: u32| path_of(pid).is_some_and(|p| p == target);
@@ -1496,12 +1577,6 @@ mod sys {
             .filter(|&p| !spared.contains(&p) && runs(p))
             .collect();
         unix::stop(found, runs)
-    }
-
-    /// osascript runs it as root on purpose, with the folders of the user
-    /// passed in (`placing_vars`).
-    pub fn started_by_other_user() -> bool {
-        false
     }
 
     pub fn service_active() -> bool {
@@ -1572,8 +1647,9 @@ mod sys {
     }
 
     /// osascript's administrator prompt.
-    pub fn elevate(exe: &Path, args: &[&str]) -> Result<Elevated, String> {
-        let script = super::admin_script(exe, args, &super::placing_vars());
+    pub fn elevate(exe: &Path, args: &[String]) -> Result<Elevated, String> {
+        let words: Vec<&str> = args.iter().map(String::as_str).collect();
+        let script = super::admin_script(exe, &words, &super::placing_vars());
         let out = Command::new("osascript")
             .arg("-e")
             .arg(script)
@@ -1669,9 +1745,6 @@ mod sys {
     use windows_sys::Win32::Foundation::{
         CloseHandle, ERROR_FILE_NOT_FOUND, HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
     };
-    use windows_sys::Win32::Security::{
-        GetLengthSid, GetTokenInformation, TOKEN_QUERY, TOKEN_USER, TokenUser,
-    };
     use windows_sys::Win32::Storage::FileSystem::{MOVEFILE_DELAY_UNTIL_REBOOT, MoveFileExW};
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
@@ -1682,9 +1755,9 @@ mod sys {
         RegCreateKeyExW, RegDeleteValueW, RegOpenKeyExW, RegSetValueExW,
     };
     use windows_sys::Win32::System::Threading::{
-        GetCurrentProcess, GetExitCodeProcess, INFINITE, OpenProcess, OpenProcessToken,
-        PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
-        PROCESS_TERMINATE, QueryFullProcessImageNameW, TerminateProcess, WaitForSingleObject,
+        GetExitCodeProcess, INFINITE, OpenProcess, PROCESS_NAME_WIN32,
+        PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
+        QueryFullProcessImageNameW, TerminateProcess, WaitForSingleObject,
     };
     use windows_sys::Win32::UI::Shell::{
         SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW,
@@ -1757,7 +1830,7 @@ mod sys {
     }
 
     /// Ends the processes running `program` that this user may end.
-    pub fn stop(program: &Path, keep: Option<u32>) -> Vec<u32> {
+    pub fn stop(program: &Path, keep: &[u32]) -> Vec<u32> {
         let target = program.display().to_string().to_lowercase();
         let name = program
             .file_name()
@@ -1793,64 +1866,6 @@ mod sys {
             unsafe { CloseHandle(h) };
         }
         stopped
-    }
-
-    /// The SID of the user process `h` runs as.
-    fn user_of(h: HANDLE) -> Option<Vec<u8>> {
-        let mut token: HANDLE = std::ptr::null_mut();
-        // SAFETY: `token` receives an open handle, closed below.
-        if unsafe { OpenProcessToken(h, TOKEN_QUERY, &mut token) } == 0 {
-            return None;
-        }
-        // A TOKEN_USER and the SID it points to; aligned for the pointer.
-        let mut buf = vec![0u64; 64];
-        let mut len = 0u32;
-        // SAFETY: the buffer holds the size given.
-        let ok = unsafe {
-            GetTokenInformation(
-                token,
-                TokenUser,
-                buf.as_mut_ptr().cast(),
-                (buf.len() * 8) as u32,
-                &mut len,
-            )
-        };
-        // SAFETY: opened above.
-        unsafe { CloseHandle(token) };
-        if ok == 0 {
-            return None;
-        }
-        // SAFETY: GetTokenInformation filled in a TOKEN_USER whose SID lies
-        // in the buffer, which lives until the copy is made.
-        unsafe {
-            let sid = (*buf.as_ptr().cast::<TOKEN_USER>()).User.Sid;
-            let n = GetLengthSid(sid) as usize;
-            Some(std::slice::from_raw_parts(sid.cast::<u8>(), n).to_vec())
-        }
-    }
-
-    /// True when the parent of this process, the setup window that ran it
-    /// as administrator, runs this program as another user.
-    pub fn started_by_other_user() -> bool {
-        let procs = processes();
-        let Some(parent) = parent_in(&procs, std::process::id()) else {
-            return false;
-        };
-        // SAFETY: the handle is closed below.
-        let h = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, parent) };
-        if h.is_null() {
-            return false;
-        }
-        let runs_this = match (image_of(h), std::env::current_exe()) {
-            (Some(p), Ok(exe)) => p.to_lowercase() == exe.display().to_string().to_lowercase(),
-            _ => false,
-        };
-        let theirs = user_of(h);
-        // SAFETY: opened above.
-        unsafe { CloseHandle(h) };
-        // SAFETY: a pseudo handle for this process that needs no closing.
-        let mine = user_of(unsafe { GetCurrentProcess() });
-        super::started_for_other_user(runs_this, theirs, mine)
     }
 
     pub fn service_active() -> bool {
@@ -2002,10 +2017,11 @@ mod sys {
 
     /// The "runas" verb: Windows asks for consent or an administrator's
     /// password. The output of the program run so cannot be had.
-    pub fn elevate(exe: &Path, args: &[&str]) -> Result<Elevated, String> {
+    pub fn elevate(exe: &Path, args: &[String]) -> Result<Elevated, String> {
         let verb = wide_str("runas");
         let file = wide(exe.as_os_str());
-        let params = wide_str(&args.join(" "));
+        let words: Vec<String> = args.iter().map(|a| super::windows_arg(a)).collect();
+        let params = wide_str(&words.join(" "));
         let mut info: SHELLEXECUTEINFOW = unsafe { std::mem::zeroed() };
         info.cbSize = std::mem::size_of::<SHELLEXECUTEINFOW>() as u32;
         info.fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC;
@@ -2047,11 +2063,8 @@ mod sys {
     pub fn owner_for_root() -> Option<(u32, u32)> {
         None
     }
-    pub fn stop(_: &Path, _: Option<u32>) -> Vec<u32> {
+    pub fn stop(_: &Path, _: &[u32]) -> Vec<u32> {
         Vec::new()
-    }
-    pub fn started_by_other_user() -> bool {
-        false
     }
     pub fn service_active() -> bool {
         false
@@ -2079,7 +2092,7 @@ mod sys {
         Err("not supported here".into())
     }
     pub fn unquarantine(_: &Path) {}
-    pub fn elevate(_: &Path, _: &[&str]) -> Result<Elevated, String> {
+    pub fn elevate(_: &Path, _: &[String]) -> Result<Elevated, String> {
         Err("not supported here".into())
     }
 }
@@ -2504,7 +2517,7 @@ mod tests {
             ]
         );
 
-        let out = uninstall(&l, false, None, &quiet());
+        let out = uninstall(&l, false, &[], &quiet());
         assert_eq!(out.error, None);
         assert_eq!(
             out.done,
@@ -2527,7 +2540,7 @@ mod tests {
         }
         assert!(!state.exists());
         assert!(l.config.exists());
-        let twice = uninstall(&l, false, None, &quiet());
+        let twice = uninstall(&l, false, &[], &quiet());
         assert_eq!(twice.done, [Done::Kept(l.config.clone())]);
         std::fs::remove_dir_all(&home).unwrap();
     }
@@ -2538,7 +2551,7 @@ mod tests {
         let l = linux(&home);
         let src = fake_program(&home.join("download"), "p");
         assert!(install(&l, &src, &quiet()).ok());
-        let out = uninstall(&l, true, None, &quiet());
+        let out = uninstall(&l, true, &[], &quiet());
         assert_eq!(out.error, None);
         assert_eq!(out.done.last(), Some(&Done::Removed(l.config.clone())));
         assert!(!l.config.exists());
@@ -2593,7 +2606,7 @@ mod tests {
                 .iter()
                 .any(|r| r.what == Key::SetupService)
         );
-        let out = uninstall(&l, false, None, &sys);
+        let out = uninstall(&l, false, &[], &sys);
         assert_eq!(out.error, None);
         assert!(out.done.contains(&Done::Removed(unit.clone())));
         assert!(out.done.contains(&Done::ServiceRunning));
@@ -2620,7 +2633,7 @@ mod tests {
         assert_eq!(SERVICE_STOPS.load(Ordering::SeqCst), 0, "install leaves it");
         std::fs::create_dir_all(unit.parent().unwrap()).unwrap();
         std::fs::write(&unit, "[Service]\n").unwrap();
-        let out = uninstall(&l, false, None, &sys);
+        let out = uninstall(&l, false, &[], &sys);
         assert_eq!(out.error, None);
         assert_eq!(SERVICE_STOPS.load(Ordering::SeqCst), 1);
         let at = |d: &Done| out.done.iter().position(|x| x == d);
@@ -2629,7 +2642,7 @@ mod tests {
         assert!(stopped < removed, "{:?}", out.done);
         assert!(!out.done.contains(&Done::ServiceRunning));
 
-        let again = uninstall(&l, false, None, &sys);
+        let again = uninstall(&l, false, &[], &sys);
         assert_eq!(again.error, None);
         assert_eq!(SERVICE_STOPS.load(Ordering::SeqCst), 1, "no unit, no stop");
         std::fs::remove_dir_all(&home).unwrap();
@@ -2642,10 +2655,10 @@ mod tests {
         let src = fake_program(&home.join("download"), "p");
         assert!(install(&l, &src, &quiet()).ok());
         let sys = System {
-            stop: |_, keep| [7, 8].into_iter().filter(|p| Some(*p) != keep).collect(),
+            stop: |_, keep| [7, 8].into_iter().filter(|p| !keep.contains(p)).collect(),
             ..quiet()
         };
-        let out = uninstall(&l, false, Some(8), &sys);
+        let out = uninstall(&l, false, &[8], &sys);
         assert_eq!(out.done[0], Done::Stopped(7));
         assert!(!out.done.contains(&Done::Stopped(8)));
         std::fs::remove_dir_all(&home).unwrap();
@@ -2721,7 +2734,7 @@ mod tests {
             std::fs::remove_dir_all(&home).unwrap();
             return;
         }
-        let out = uninstall(&l, false, None, &quiet());
+        let out = uninstall(&l, false, &[], &quiet());
         std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
         assert!(out.error.unwrap().starts_with("cannot remove"));
         assert!(l.program.exists());
@@ -2793,7 +2806,7 @@ mod tests {
         std::fs::write(support.join("status.json"), "{}").unwrap();
         std::fs::create_dir_all(&l.state[1]).unwrap();
         std::fs::write(l.state[1].join("synergy-middle.log"), "log").unwrap();
-        let out = uninstall(&l, false, None, &quiet());
+        let out = uninstall(&l, false, &[], &quiet());
         assert_eq!(out.error, None);
         assert_eq!(
             out.done,
@@ -2873,6 +2886,29 @@ mod tests {
     }
 
     #[test]
+    fn the_window_hands_itself_the_relay_and_its_profile_over() {
+        let h = Handoff {
+            window: Some(12),
+            relay: Some(34),
+            profile: Some(r"C:\Users\a b\AppData\Local".into()),
+        };
+        assert_eq!(
+            h.args(),
+            [
+                "--window-pid",
+                "12",
+                "--relay-pid",
+                "34",
+                "--for-profile",
+                r"C:\Users\a b\AppData\Local"
+            ]
+        );
+        assert_eq!(h.keep(), [12, 34]);
+        assert!(Handoff::default().args().is_empty());
+        assert_eq!(spared(&h.keep(), |_| None), [std::process::id(), 12, 34]);
+    }
+
+    #[test]
     fn the_processes_this_one_was_started_from_are_spared() {
         let tree = |pid: u32| match pid {
             10 => Some(5),
@@ -2892,33 +2928,8 @@ mod tests {
 
         let me = std::process::id();
         let parent = |pid: u32| (pid == me).then_some(7);
-        assert_eq!(spared(Some(8), parent), [7, me, 8]);
-        assert_eq!(spared(None, |_| None), [me]);
-    }
-
-    #[test]
-    fn a_window_of_another_user_is_refused() {
-        let alice = || Some(vec![1, 5, 21, 1]);
-        let bob = || Some(vec![1, 5, 21, 2]);
-        assert!(started_for_other_user(true, alice(), bob()));
-        assert!(!started_for_other_user(true, alice(), alice()));
-        assert!(
-            !started_for_other_user(false, alice(), bob()),
-            "a shell of another user is not the window"
-        );
-        assert!(!started_for_other_user(true, None, bob()), "cannot tell");
-        assert!(!started_for_other_user(true, alice(), None), "cannot tell");
-        assert!(!sys::started_by_other_user(), "not from a window here");
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn systemctl_as_root_reaches_the_manager_of_the_home_folders_owner() {
-        assert_eq!(sys::user_scope(None), ["--user"]);
-        assert_eq!(
-            sys::user_scope(Some((1000, 1000))),
-            ["--user", "--machine=1000@"]
-        );
+        assert_eq!(spared(&[8], parent), [7, me, 8]);
+        assert_eq!(spared(&[], |_| None), [me]);
     }
 
     #[cfg(target_os = "linux")]
@@ -2936,9 +2947,64 @@ mod tests {
             .spawn()
             .unwrap();
         assert_eq!(sys::parent_of(child.id()), Some(me));
-        assert!(spared(None, sys::parent_of).contains(&std::os::unix::process::parent_id()));
+        assert!(spared(&[], sys::parent_of).contains(&std::os::unix::process::parent_id()));
         child.kill().unwrap();
         child.wait().unwrap();
+    }
+
+    #[test]
+    fn another_users_profile_is_refused() {
+        let w = Os::Windows;
+        assert_eq!(
+            refusal(None, Some(r"C:\Users\b"), w),
+            None,
+            "not from a window"
+        );
+        assert_eq!(
+            refusal(
+                Some(r"C:\Users\a\AppData\Local"),
+                Some(r"c:\users\A\AppData\Local"),
+                w
+            ),
+            None
+        );
+        let e = refusal(
+            Some(r"C:\Users\a\AppData\Local"),
+            Some(r"C:\Users\admin\AppData\Local"),
+            w,
+        )
+        .unwrap();
+        assert!(e.starts_with("nothing was changed"), "{e}");
+        assert!(
+            e.contains(r"LOCALAPPDATA C:\Users\admin\AppData\Local"),
+            "{e}"
+        );
+        assert!(refusal(Some("/home/a"), None, Os::Linux).is_some());
+        assert!(refusal(Some("/home/a"), Some("/home/A"), Os::Linux).is_some());
+        assert_eq!(refusal(Some("/home/a"), Some("/home/a"), Os::Linux), None);
+    }
+
+    #[test]
+    fn arguments_are_quoted_for_a_windows_command_line() {
+        assert_eq!(windows_arg("--uninstall"), "--uninstall");
+        assert_eq!(
+            windows_arg(r"C:\Users\a b\AppData\Local"),
+            r#""C:\Users\a b\AppData\Local""#
+        );
+        assert_eq!(windows_arg(r"C:\a b\"), r#""C:\a b\\""#);
+        assert_eq!(windows_arg(r#"a"b"#), r#""a\"b""#);
+        assert_eq!(windows_arg(r#"a b\"c"#), r#""a b\\\"c""#);
+        assert_eq!(windows_arg(""), r#""""#);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn systemctl_as_root_reaches_the_manager_of_the_home_folders_owner() {
+        assert_eq!(sys::user_scope(None), ["--user"]);
+        assert_eq!(
+            sys::user_scope(Some((1000, 1000))),
+            ["--user", "--machine=1000@"]
+        );
     }
 
     /// Starts copies of `sh` named as the installed program, waiting on
@@ -2967,7 +3033,7 @@ mod tests {
         let mut stray = start(&sh);
         std::thread::sleep(std::time::Duration::from_millis(200));
         let t0 = std::time::Instant::now();
-        let stopped = sys::stop(&l.program, Some(kept.id()));
+        let stopped = sys::stop(&l.program, &[kept.id()]);
         assert_eq!(stopped, [other.id()]);
         assert!(
             t0.elapsed() < std::time::Duration::from_secs(3),
