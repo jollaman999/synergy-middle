@@ -1,10 +1,14 @@
 # Stand-in Synergy server: hello, QINF, then CIAK, CROP, DSOP, CINN and a
 # cursor that keeps circling (DMMV at about 1000 Hz), CALV every second.
-# When the file COPY_FILE appears, its text is copied on the server: the
+# When the file COPY_FILE appears, what it names is copied on the server: the
 # cursor leaves (COUT), the server takes the clipboard (CCLP), and on the next
 # enter (CINN) sends it as DCLP chunks, as a Synergy server does.
+# COPY_FILE is a JSON object with any of "text" (plain text), "html" (an HTML
+# fragment; give "text" too, the same words without the markup, as a
+# Windows server does) and "image" (true: a picture drawn here, sent as a
+# bitmap).
 # usage: fake_server.py PORT [COPY_FILE]
-import math, os, socket, struct, sys, threading, time
+import json, math, os, socket, struct, sys, threading, time
 
 port = int(sys.argv[1])
 copy_file = sys.argv[2] if len(sys.argv) > 2 else None
@@ -29,25 +33,66 @@ def frames(c):
             buf = buf[4 + n:]
 
 
-def clipboard_frames(seq, text):
-    """The text clipboard (id 0) as DCLP start, data and end chunks."""
-    data = text.encode()
-    marshalled = struct.pack(">III", 1, 0, len(data)) + data
+# Synergy's clipboard format ids: UTF-8 text, a UTF-8 HTML fragment, and a
+# bitmap (a DIB: BITMAPINFOHEADER and pixels, no BMP file header).
+TEXT, HTML, BITMAP = 0, 1, 2
+
+
+def picture(width=240, height=150):
+    """A simple landscape drawn here (sky, sun, two hills) as a 24-bit
+    bottom-up BI_RGB DIB."""
+    sky, sun, far, near = (0xA8, 0xD8, 0xF0), (0xF6, 0xC4, 0x3B), (0x7F, 0xB0, 0x69), (0x3E, 0x8E, 0x4A)
+    stride = (width * 3 + 3) // 4 * 4
+    rows = []
+    for y in range(height):  # top row first; reversed below
+        row = bytearray()
+        for x in range(width):
+            c = sky
+            if (x - 180) ** 2 + (y - 40) ** 2 <= 22 ** 2:
+                c = sun
+            if y >= 95 - 25 * math.sin(math.pi * x / width):
+                c = far
+            if y >= 112 + 18 * math.cos(math.pi * x / (width * 0.6)):
+                c = near
+            row += bytes((c[2], c[1], c[0]))  # BGR
+        row += bytes(stride - len(row))
+        rows.append(bytes(row))
+    pixels = b"".join(reversed(rows))
+    # 2835 pixels a metre is 72 dpi, as Synergy writes it.
+    header = struct.pack("<IiiHHIIiiII", 40, width, height, 1, 24, 0, len(pixels), 2835, 2835, 0, 0)
+    return header + pixels
+
+
+def clipboard_frames(seq, formats):
+    """The clipboard, {format id: bytes}, as DCLP start, data and end chunks."""
+    marshalled = struct.pack(">I", len(formats))
+    for fid, data in sorted(formats.items()):
+        marshalled += struct.pack(">II", fid, len(data)) + data
 
     def dclp(mark, chunk):
         return frame(b"DCLP" + struct.pack(">BIBI", 0, seq, mark, len(chunk)) + chunk)
 
-    return dclp(1, str(len(marshalled)).encode()) + dclp(2, marshalled) + dclp(3, b"")
+    out = dclp(1, str(len(marshalled)).encode())
+    for i in range(0, len(marshalled), 512 * 1024):
+        out += dclp(2, marshalled[i:i + 512 * 1024])
+    return out + dclp(3, b"")
 
 
 def take_copy():
-    """The text to copy, once, when COPY_FILE has appeared."""
+    """The formats to copy, once, when COPY_FILE has appeared."""
     if not copy_file or not os.path.exists(copy_file):
         return None
     with open(copy_file, encoding="utf-8") as f:
-        text = f.read().strip()
+        what = json.load(f)
     os.unlink(copy_file)
-    return text
+    formats = {}
+    if "text" in what:
+        formats[TEXT] = what["text"].encode()
+    if "html" in what:
+        formats[HTML] = what["html"].encode()
+    if what.get("image"):
+        formats[BITMAP] = picture()
+    return formats
 
 
 def reader(c, got):
@@ -84,12 +129,12 @@ def serve(c):
         if now >= next_calv:
             out += frame(b"CALV")
             next_calv += 1
-        text = take_copy() if i % 50 == 0 else None
-        if text is not None:
+        formats = take_copy() if i % 50 == 0 else None
+        if formats:
             seq += 1
             out += frame(b"COUT") + frame(b"CCLP" + struct.pack(">BI", 0, 0))
-            out += frame(b"CINN" + struct.pack(">hhIH", x, y, seq, 0)) + clipboard_frames(seq, text)
-            print("copied on the server:", repr(text), "seq", seq, flush=True)
+            out += frame(b"CINN" + struct.pack(">hhIH", x, y, seq, 0)) + clipboard_frames(seq, formats)
+            print("copied on the server:", {k: len(v) for k, v in formats.items()}, "seq", seq, flush=True)
         c.sendall(out)
         i += 1
         # about 1000 moves a second

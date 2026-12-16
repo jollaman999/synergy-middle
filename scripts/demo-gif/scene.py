@@ -16,14 +16,29 @@ LATE = "/tmp/late"
 COPY = "/tmp/copy"
 RATE_RE = re.compile(r"polling rate ([0-9]+)Hz -> ([0-9]+)Hz")
 LANG = os.environ.get("DEMO_LANG", "en")
-# Window titles are the relay's, in the take's language; GNOME's dialog
-# and the text editor are found by their window class.
+# Window titles are the relay's, in the take's language; GNOME's dialog,
+# the text editor and Writer are found by their window class.
 SETTINGS = {"en": "synergy-middle settings", "ko": "synergy-middle 설정"}[LANG]
 INFO = {"en": "synergy-middle info", "ko": "synergy-middle 정보"}[LANG]
 DIALOG = "xdg-desktop-portal-gnome"
 EDITOR = "org.gnome.TextEditor"
-# What the fake Synergy server copies.
+WRITER = "libreoffice-writer"
+# What the fake Synergy server copies: a line of text, then formatted text
+# as an HTML fragment with the same words as plain text. The picture copied
+# after it is drawn by fake_server.py.
 COPIED = {"en": "Copied on the Synergy server", "ko": "Synergy 서버에서 복사한 글"}[LANG]
+ROWS = {"en": [("Mode", "Rate"), ("adaptive", "250-8000 Hz"), ("fixed", "1000 Hz")],
+        "ko": [("모드", "레이트"), ("adaptive", "250-8000 Hz"), ("fixed", "1000 Hz")]}[LANG]
+RICH = {"en": ("Formatted on the server", "bold", "colour", "a table"),
+        "ko": ("서버에서 서식을 넣은 글", "굵게", "색", "표")}[LANG]
+# Sizes are set large enough to read in the GIF.
+BIG = 'style="font-size:15pt"'
+HTML = (f'<p {BIG}><b>{RICH[0]}</b>: <b>{RICH[1]}</b>, <span style="color:#c62828">{RICH[2]}</span>, '
+        f'<i>{RICH[3]}</i></p>\n<table border="1" cellpadding="4" cellspacing="0">'
+        + "".join("<tr>" + "".join(f'<th bgcolor="#d6e6f5" {BIG}>{c}</th>' if i == 0 else f"<td {BIG}>{c}</td>"
+                                   for c in r) + "</tr>" for i, r in enumerate(ROWS))
+        + "</table>\n<p></p>")
+PLAIN = f"{RICH[0]}: {RICH[1]}, {RICH[2]}, {RICH[3]}\n" + "".join("\t".join(r) + "\n" for r in ROWS)
 LATE_MS = int(os.environ.get("LATE_MS", "20"))
 LATE_SECS = float(os.environ.get("LATE_SECS", "2.5"))
 RISE_TO = int(os.environ.get("RISE_TO", "8000"))
@@ -121,6 +136,21 @@ def tray_menu(secs):
     time.sleep(secs)
     d("key", "0xff1b")
     d("move", *L["park"], 0.5)
+
+
+def copy_on_server(what):
+    """Has the fake server copy `what` (see fake_server.py) and waits until
+    the relay has put it on the desktop clipboard."""
+    n = len(lines())
+    with open(COPY + ".new", "w", encoding="utf-8") as f:
+        json.dump(what, f)
+    os.rename(COPY + ".new", COPY)
+    if not wait_log(r"clipboard: server -> desktop", n, 10):
+        fail("no 'clipboard: server -> desktop' in the log")
+
+
+def paste():
+    d("keys", "0xffe3", "0x76")                  # Ctrl+V
 
 
 def stop():
@@ -230,20 +260,46 @@ time.sleep(1.0)
 e = window(EDITOR, key="wmclass")
 mark("editor", e["x"], e["y"], e["w"], e["h"])
 time.sleep(1.0)
-n = len(lines())
-with open(COPY, "w", encoding="utf-8") as f:
-    f.write(COPIED)
-if not wait_log(r"clipboard: server -> desktop", n, 10):
-    fail("no 'clipboard: server -> desktop' in the log")
+copy_on_server({"text": COPIED})
 at(e, "editor_text", 0.7)
 time.sleep(0.2)
 d("click")
 time.sleep(0.5)
-d("keys", "0xffe3", "0x76")                      # Ctrl+V
+paste()
 time.sleep(0.4)
 d("move", *L["park"], 0.6)
 time.sleep(2.5)
 mark("pasted")
+
+# Writer: formatted text keeps its bold, colour and table, and a picture
+# pastes as a picture. Writer opens below the settings window's title bar,
+# which the fixed mode scene clicks.
+mark("writer_start")
+subprocess.Popen(["libreoffice", "--writer", "--norestore", "--nologo"],
+                 stdout=open("/tmp/writer.log", "w"), stderr=subprocess.STDOUT)
+o = wait_window(WRITER, key="wmclass", timeout=90)
+time.sleep(3.0)
+o = window(WRITER, key="wmclass")
+d("movewin", o["title"], *L["writer_at"])
+time.sleep(1.0)
+o = window(WRITER, key="wmclass")
+mark("writer", o["x"], o["y"], o["w"], o["h"])
+time.sleep(1.0)
+copy_on_server({"html": HTML, "text": PLAIN})
+at(o, "writer_text", 0.7)
+time.sleep(0.2)
+d("click")
+time.sleep(0.5)
+paste()
+time.sleep(0.4)
+d("move", *L["park"], 0.6)
+time.sleep(2.5)
+mark("html_pasted")
+copy_on_server({"image": True})
+time.sleep(0.5)
+paste()
+time.sleep(3.0)
+mark("image_pasted")
 
 # Fixed mode: one rate, always.
 w = window(SETTINGS)

@@ -2,7 +2,7 @@
 
 # synergy-middle
 
-![GNOME 이 클립보드 공유를 한 번 묻고, adaptive 모드의 트레이 메뉴와 설정 창에서 레이트가 클라이언트를 따라 오르내리고, 서버에서 복사한 글이 여기에 붙고, 끝으로 고정 모드가 한 레이트를 지킵니다](docs/demo.ko.gif)
+![GNOME 이 클립보드 공유를 한 번 묻고, adaptive 모드의 트레이 메뉴와 설정 창에서 레이트가 클라이언트를 따라 오르내리고, 서버에서 복사한 글이 여기에 붙고, 서식 있는 글(굵게, 색, 표)과 그림이 LibreOffice Writer 에 붙고, 끝으로 고정 모드가 한 레이트를 지킵니다](docs/demo.ko.gif)
 
 고사양·고폴링레이트 마우스를 Synergy 에서도 그대로 쓰세요.
 
@@ -291,9 +291,9 @@ docker build --target windows-aarch64 -o dist/out .   # dist/out/synergy-middle.
 
 맨 위의 데모는 `make demo-gif` 로 찍습니다. 중계기를 빌드한 뒤 `scripts/demo-gif/` 로
 버리는 Ubuntu 26.04 GNOME 컨테이너(밝은 Yaru 테마, Ubuntu Dock, 윗줄 트레이, 클립보드용
-데스크톱 포털)에서 영어판 `docs/demo.gif` 와 데스크톱·자막이 한국어인 `docs/demo.ko.gif`
-를 녹화하므로, 다시 찍어도 같은 데스크톱이 나옵니다. `make demo-gif DEMO_LANGS=ko` 는
-한국어판만 찍습니다.
+데스크톱 포털, 글·HTML·그림을 붙여 넣을 텍스트 편집기와 LibreOffice Writer)에서 영어판
+`docs/demo.gif` 와 데스크톱·자막이 한국어인 `docs/demo.ko.gif` 를 녹화하므로, 다시 찍어도
+같은 데스크톱이 나옵니다. `make demo-gif DEMO_LANGS=ko` 는 한국어판만 찍습니다.
 
 `linux` 와 `windows` 도 x86_64 단계의 이름으로 그대로 됩니다.
 `make docker-linux-aarch64` 같은 `Makefile` 의 `docker-*` 대상도 같은 명령을 돌립니다.

@@ -65,6 +65,8 @@ TEXTS = {
         "calm": "The client keeps up again...",
         "back": "{later}...so the rate climbs back, towards 8000 Hz",
         "paste": "Copied on the server PC, pasted here",
+        "html": "Formatted text keeps its bold, colour and table",
+        "image": "Images too: copied on the server PC, pasted as a picture",
         "fixed": "Or pick fixed: one rate, always",
         "info": "Info...: the version and the relay's live state",
     },
@@ -81,6 +83,8 @@ TEXTS = {
         "calm": "클라이언트가 다시 따라옵니다...",
         "back": "{later}...그래서 레이트가 다시 8000 Hz 쪽으로 오릅니다",
         "paste": "서버 PC 에서 복사, 여기에 붙여넣기",
+        "html": "서식 있는 글도 굵게, 색, 표가 그대로 붙습니다",
+        "image": "이미지도 서버 PC 에서 복사해 그림으로 붙여넣기",
         "fixed": "고정 모드도 고를 수 있습니다: 늘 같은 레이트",
         "info": "정보...: 버전과 중계기의 실시간 상태",
     },
@@ -94,7 +98,8 @@ def plan(m):
         (m["risen"] - 2.0, m["late_shown"]),
         (m["down"] - 1.0, m["calm_shown"]),
         (m["up"] - 1.0, m["editor_start"]),
-        (m["editor"] - 0.3, m["end"] + 0.3),
+        (m["editor"] - 0.3, m["writer_start"]),
+        (m["writer"] - 0.3, m["end"] + 0.3),
     ]
     segments, gaps = cut(raw)
     later = [T["later"].format(g) if g else "" for g in gaps]
@@ -109,8 +114,10 @@ def plan(m):
         (m["late_off"], raw[3][0], T["calm"]),
         (raw[3][0], m["up"] + 1.5, T["back"].format(later=later[3])),
         (m["up"] + 1.5, m["pasted"], T["paste"]),
-        (m["pasted"], m["info_menu"], T["fixed"]),
-        (m["info_menu"], raw[4][1], T["info"]),
+        (raw[5][0], m["html_pasted"], T["html"]),
+        (m["html_pasted"], m["image_pasted"], T["image"]),
+        (m["image_pasted"], m["info_menu"], T["fixed"]),
+        (m["info_menu"], raw[5][1], T["info"]),
     ]
     return segments, captions
 

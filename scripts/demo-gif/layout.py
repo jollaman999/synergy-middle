@@ -23,4 +23,8 @@ L = {
     "close": (88, 499),
     # a point in the text editor's text
     "editor_text": (160, 120),
+    # where Writer's frame goes (below the settings window's title bar), and
+    # a point on its page
+    "writer_at": (155, 170),
+    "writer_text": (130, 300),
 }

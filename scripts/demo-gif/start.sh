@@ -5,22 +5,24 @@
 # shellcheck source=/dev/null
 . /v/env.sh
 mkdir -p "$HOME"/Desktop "$XDG_RUNTIME_DIR" "$HOME"/.config/synergy-middle \
-  "$HOME"/.local/share/gnome-shell/extensions "$HOME"/.local/share/applications
+  "$HOME"/.local/share/gnome-shell/extensions "$HOME"/.local/share/applications \
+  "$HOME"/.config/libreoffice/4/user
 chmod 700 "$XDG_RUNTIME_DIR"
 cp -r /v/ext/smv-demo@local "$HOME"/.local/share/gnome-shell/extensions/
 cp /v/config.yaml "$HOME"/.config/synergy-middle/config.yaml
+cp /v/writer.xcu "$HOME"/.config/libreoffice/4/user/registrymodifications.xcu
 # A writable copy: the relay tidies files next to its own binary.
 mkdir -p "$HOME"/bin
 cp /opt/synergy-middle "$HOME"/bin/synergy-middle
 # Launchers for the stock dock favorites whose icons Yaru ships (Firefox,
 # Thunderbird and the App Center are snaps and cannot run here). They are
-# never started; they only put the stock icons in the dock.
+# never started; they only put the stock icons in the dock. LibreOffice
+# Writer is installed and keeps its own launcher.
 dock() {
   printf '[Desktop Entry]\nType=Application\nName=%s\nIcon=%s\nExec=true\n' "$2" "$3" \
     > "$HOME/.local/share/applications/$1"
 }
 dock org.gnome.Rhythmbox3.desktop Rhythmbox org.gnome.Rhythmbox3
-dock libreoffice-writer.desktop "LibreOffice Writer" libreoffice-writer
 dock snap-store_snap-store.desktop "App Center" app-center
 dock org.gnome.Yelp.desktop Help org.gnome.Yelp
 # The relay's icon and settings launcher, as install.sh puts them, when

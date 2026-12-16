@@ -2,7 +2,7 @@
 
 # synergy-middle
 
-![GNOME asks once for the clipboard; the tray menu and settings window in adaptive mode, the rate climbing and stepping down with the client; text copied on the server pasted here; then fixed mode at one rate](docs/demo.gif)
+![GNOME asks once for the clipboard; the tray menu and settings window in adaptive mode, the rate climbing and stepping down with the client; text copied on the server pasted here, and formatted text (bold, colour, a table) and a picture pasted into LibreOffice Writer; then fixed mode at one rate](docs/demo.gif)
 
 Use Synergy with your high-end, high polling rate mouse.
 
@@ -330,7 +330,8 @@ The demo at the top is filmed with `make demo-gif`: it builds the relay and
 records `docs/demo.gif`, and `docs/demo.ko.gif` for the Korean README with
 the desktop and captions in Korean, in a throwaway Ubuntu 26.04 GNOME
 container (light Yaru theme, Ubuntu Dock, the tray in the top bar, the
-desktop portal for the clipboard) from `scripts/demo-gif/`, so every new take
+desktop portal for the clipboard, a text editor and LibreOffice Writer to
+paste text, HTML and a picture into) from `scripts/demo-gif/`, so every new take
 shows the same desktop. `make demo-gif DEMO_LANGS=en` films the first only.
 
 `linux` and `windows` still work as names of the x86_64 stages.
