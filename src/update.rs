@@ -242,10 +242,75 @@ fn surrogates_for_yaml(json: &str) -> String {
     out
 }
 
+/// Refuses `json` when it has outside its strings what YAML reads and JSON
+/// does not have: an anchor and its aliases (`&a`, `*a`, which the parser
+/// copies out, so a few hundred bytes can stand for billions of nodes), a
+/// tag, a single-quoted string, a comment or a bare word. Outside strings
+/// only white space, `{}[],:`, numbers, `true`, `false` and `null` are
+/// taken, each only where JSON has it, so every `"` that starts a string
+/// here starts one for the YAML parser too.
+fn only_json_outside_strings(json: &str) -> Result<(), String> {
+    #[derive(PartialEq)]
+    enum After {
+        /// The start, `{`, `[`, `,` or `:`: a value or a key comes.
+        Start,
+        /// A string, which may be a key.
+        Str,
+        /// A number, a word, `}` or `]`.
+        Value,
+    }
+    let bad = |what: &str| Err(format!("release: {what} outside a string is not JSON"));
+    let mut after = After::Start;
+    let mut chars = json.char_indices().peekable();
+    while let Some((i, c)) = chars.next() {
+        match c {
+            ' ' | '\t' | '\r' | '\n' => {}
+            '{' | '[' if after == After::Start => {}
+            '}' | ']' => after = After::Value,
+            ',' if after != After::Start => after = After::Start,
+            ':' if after == After::Str => after = After::Start,
+            '"' if after == After::Start => {
+                while let Some((_, c)) = chars.next() {
+                    match c {
+                        '\\' => _ = chars.next(),
+                        '"' => break,
+                        _ => {}
+                    }
+                }
+                after = After::Str;
+            }
+            '-' | '0'..='9' | 'a'..='z' if after == After::Start => {
+                let mut end = i + c.len_utf8();
+                while let Some(&(j, c)) = chars.peek() {
+                    if !(c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.')) {
+                        break;
+                    }
+                    end = j + c.len_utf8();
+                    chars.next();
+                }
+                let word = &json[i..end];
+                let number = word.bytes().any(|b| b.is_ascii_digit())
+                    && !word.starts_with(['+', '.', 'e', 'E'])
+                    && word
+                        .bytes()
+                        .all(|b| matches!(b, b'0'..=b'9' | b'+' | b'-' | b'.' | b'e' | b'E'));
+                if !number && !matches!(word, "true" | "false" | "null") {
+                    return bad(&format!("{word:?}"));
+                }
+                after = After::Value;
+            }
+            _ => return bad(&format!("{c:?}")),
+        }
+    }
+    Ok(())
+}
+
 /// Reads GitHub's description of a release. JSON is YAML (once
 /// `surrogates_for_yaml` rewrote what is not), so the YAML parser the
-/// config file uses reads it.
+/// config file uses reads it, after `only_json_outside_strings` refused
+/// what is YAML but not JSON.
 pub fn parse_release(json: &str) -> Result<Release, String> {
+    only_json_outside_strings(json)?;
     let docs = YamlLoader::load_from_str(&surrogates_for_yaml(json))
         .map_err(|e| format!("release: {e}"))?;
     let [doc] = docs.as_slice() else {
@@ -1298,6 +1363,54 @@ mod tests {
         assert!(parse_release("[1]").is_err());
         assert!(parse_release("{\"message\": \"Not Found\"}").is_err());
         assert!(parse_release(&RELEASE[..RELEASE.len() / 2]).is_err());
+    }
+
+    /// A release whose `bomb` holds `10^levels` copies of one string once
+    /// its aliases are copied out.
+    fn alias_bomb(levels: usize) -> String {
+        let mut s = String::from(r#"{"tag_name": "v1.0.0", "assets": [], "a0": &a0 ["x"]"#);
+        for i in 1..levels {
+            let refs = vec![format!("*a{}", i - 1); 10].join(", ");
+            s += &format!(r#", "a{i}": &a{i} [{refs}]"#);
+        }
+        s + &format!(r#", "bomb": *a{}}}"#, levels - 1)
+    }
+
+    #[test]
+    fn yaml_beyond_json_is_refused() {
+        let err = parse_release(&alias_bomb(6)).unwrap_err();
+        assert!(err.contains("'&'"), "{err}");
+        for (text, what) in [
+            (
+                r#"{"tag_name": "v1.0.0", "assets": [], "x": "&a", "y": "*a"}"#,
+                "",
+            ),
+            (
+                r#"{"tag_name": "v1.0.0", "assets": [], "x": [1, *a]}"#,
+                "'*'",
+            ),
+            (r#"{"tag_name": "v1.0.0", "assets": !!seq []}"#, "'!'"),
+            (r#"{"tag_name": "v1.0.0", "assets": [], 'k': 1}"#, "'\\''"),
+            (r#"{"tag_name": "v1.0.0", "assets": []} # c"#, "'#'"),
+            (
+                r#"{"tag_name": "v1.0.0", "assets": [], a:"b, "x": &a [1], "z": c"}"#,
+                "\"a\"",
+            ),
+            (
+                r#"{"tag_name": "v1.0.0", "assets": [], true:"b, "x": &a [1], "z": c"}"#,
+                "':'",
+            ),
+            (r#"{"tag_name": "v1.0.0", "assets": [1 "x]}"#, "'\"'"),
+            (r#"{"tag_name": "v1.0.0", "assets": [], "x": - 1}"#, "\"-\""),
+            ("---\n{\"tag_name\": \"v1.0.0\", \"assets\": []}", "\"---\""),
+        ] {
+            match parse_release(text) {
+                Ok(_) => assert_eq!(what, "", "{text}"),
+                Err(e) => assert!(!what.is_empty() && e.contains(what), "{text}: {e}"),
+            }
+        }
+        let ok = r#"{"tag_name":"v1.0.0","assets":[{"size":-1.5e+3,"x":null,"y":true,"z":false}],"a":{}}"#;
+        assert!(parse_release(ok).is_ok());
     }
 
     fn sums_for(files: &[(&str, &[u8])]) -> String {
