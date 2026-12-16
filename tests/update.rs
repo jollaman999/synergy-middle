@@ -10,6 +10,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use synergy_middle::info_ui;
 use synergy_middle::update::{
     self, Client, LATEST_URL, Release, SUMS, Version, sha256, this_bundle,
 };
@@ -165,6 +166,12 @@ fn publish(server: &Server, version: Version, binary: &[u8]) -> String {
     name
 }
 
+/// The page given for a release whose `html_url` is not on GitHub, as the
+/// local server's is not.
+fn own_page(version: Version) -> String {
+    format!("{}/releases/tag/v{version}", info_ui::REPOSITORY)
+}
+
 fn scratch(name: &str) -> PathBuf {
     let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("update-{name}"));
     let _ = std::fs::remove_dir_all(&dir);
@@ -185,7 +192,7 @@ fn check_then_install_from_a_local_server() {
     let client = Client::new(false);
     let release: Release = client.check(&server.url("/latest")).unwrap();
     assert_eq!(release.version, NEXT);
-    assert_eq!(release.page, server.url("/page"));
+    assert_eq!(release.page, own_page(NEXT), "not on GitHub");
     let agent = format!("synergy-middle/{}", env!("CARGO_PKG_VERSION"));
     assert_eq!(server.seen(), [format!("/latest {agent}")]);
 
@@ -486,7 +493,7 @@ fn checks_run_a_minute_after_start_then_daily_and_when_asked() {
     let s = settle(&mut u, t0 + update::FIRST_CHECK_AFTER + update::CHECK_EVERY);
     assert_eq!(s.phase, Phase::Available);
     let a = s.available.unwrap();
-    assert_eq!((a.latest.as_str(), a.url), ("99.1.0", server.url("/page")));
+    assert_eq!((a.latest.as_str(), a.url), ("99.1.0", own_page(NEXT)));
 
     // Off: the daily check is skipped, asking still works.
     u.set_policy(Policy::Off);

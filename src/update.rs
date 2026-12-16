@@ -181,7 +181,8 @@ pub struct Asset {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Release {
     pub version: Version,
-    /// The release's page on GitHub.
+    /// The release's page on GitHub, which the info window opens in the
+    /// browser (see `release_page`).
     pub page: String,
     pub assets: Vec<Asset>,
 }
@@ -305,6 +306,23 @@ fn only_json_outside_strings(json: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// The page of the release `version`: `html_url` when it is a plain URL on
+/// GitHub, else the project's own page of the release. The page is handed
+/// to the desktop's opener, so a changed response must not make it a file,
+/// a program or another scheme.
+fn release_page(html_url: Option<&str>, version: Version) -> String {
+    let on_github = |url: &&str| {
+        url.starts_with("https://github.com/")
+            && url
+                .bytes()
+                .all(|b| b.is_ascii_graphic() && !b"\"\\<>^`{|}".contains(&b))
+    };
+    match html_url.filter(on_github) {
+        Some(url) => url.to_string(),
+        None => format!("{}/releases/tag/v{version}", crate::info_ui::REPOSITORY),
+    }
+}
+
 /// Reads GitHub's description of a release. JSON is YAML (once
 /// `surrogates_for_yaml` rewrote what is not), so the YAML parser the
 /// config file uses reads it, after `only_json_outside_strings` refused
@@ -327,7 +345,7 @@ pub fn parse_release(json: &str) -> Result<Release, String> {
     }
     let version =
         Version::parse(tag).ok_or_else(|| format!("release tag {tag} is not a version"))?;
-    let page = doc["html_url"].as_str().unwrap_or_default().to_string();
+    let page = release_page(doc["html_url"].as_str(), version);
     let assets = match &doc["assets"] {
         Yaml::Array(a) => a
             .iter()
@@ -1363,6 +1381,41 @@ mod tests {
         assert!(parse_release("[1]").is_err());
         assert!(parse_release("{\"message\": \"Not Found\"}").is_err());
         assert!(parse_release(&RELEASE[..RELEASE.len() / 2]).is_err());
+    }
+
+    #[test]
+    fn the_release_page_is_a_page_on_github() {
+        let own = format!("{}/releases/tag/v0.4.0", crate::info_ui::REPOSITORY);
+        let page = |url: &str| {
+            let text = RELEASE.replace(
+                "https://github.com/o/r/releases/tag/v0.4.0",
+                &url.replace('\\', "\\\\").replace('"', "\\\""),
+            );
+            parse_release(&text).unwrap().page
+        };
+        assert_eq!(
+            page("https://github.com/o/r/x?a=1#b"),
+            "https://github.com/o/r/x?a=1#b"
+        );
+        for bad in [
+            "file:///C:/Windows/System32/calc.exe",
+            "C:\\Windows\\System32\\calc.exe",
+            "http://github.com/o/r",
+            "https://github.com.example.com/o/r",
+            "https://example.com/https://github.com/",
+            "https://github.com/o/r\" --x",
+            "https://github.com/o/r --x",
+            "https://github.com/o/r\nx",
+            "https://github.com/o/r\u{e9}",
+            "",
+        ] {
+            assert_eq!(page(bad), own, "{bad:?}");
+        }
+        let none = RELEASE.replace("\"html_url\"", "\"page\"");
+        assert_eq!(parse_release(&none).unwrap().page, own);
+        let built = RELEASE.replace("\"v0.4.0\"", "\"v0.4.0+a/../../b\"");
+        let built = built.replace("https://github.com/o/r/releases/tag/v0.4.0", "x");
+        assert_eq!(parse_release(&built).unwrap().page, own);
     }
 
     /// A release whose `bomb` holds `10^levels` copies of one string once
