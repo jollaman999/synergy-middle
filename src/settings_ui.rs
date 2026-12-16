@@ -827,7 +827,7 @@ const INPUT_WIDTH: f32 = 200.0;
 const COLUMN_GAP: f32 = 14.0;
 /// Size of the section titles, above the 14 of the rows: egui has no bold
 /// face, so they stand out by size and the strong colour.
-const TITLE_SIZE: f32 = 15.0;
+pub(crate) const TITLE_SIZE: f32 = 15.0;
 
 /// A title and below it a frame as wide as `ui` holding what `add` draws.
 /// The sections of the settings and the info window.
@@ -1855,6 +1855,7 @@ mod tests {
             title.height(),
             row.height()
         );
+        assert_eq!(rect_of(&shown, "Log").height(), title.height());
         let frame_gap = row.top() - title.bottom();
         let next = rect_of(&shown, "Connection");
         let above = next.top() - rect_of(&shown, "update").bottom();

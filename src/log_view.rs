@@ -13,6 +13,7 @@ use eframe::egui;
 
 use crate::i18n::{Key, Lang};
 use crate::log_file;
+use crate::settings_ui;
 
 /// Lines kept and shown.
 pub const MAX_LINES: usize = 500;
@@ -256,7 +257,8 @@ pub fn show(ui: &mut egui::Ui, lang: Lang, path: Option<&Path>) {
     } = &mut *view;
     ui.add_space(2.0);
     ui.horizontal(|ui| {
-        ui.strong(Key::LogTitle.text(lang));
+        let title = egui::RichText::new(Key::LogTitle.text(lang));
+        ui.label(title.size(settings_ui::TITLE_SIZE).strong());
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if ui
                 .add_enabled(!text.is_empty(), egui::Button::new(Key::Copy.text(lang)))
