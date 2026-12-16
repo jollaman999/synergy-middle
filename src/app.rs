@@ -42,6 +42,19 @@ pub const LISTEN_RETRY_EVERY: Duration = Duration::from_secs(5);
 /// How often a run of identical upstream failures is summed up in the log.
 const FAILURE_SUMMARY_EVERY: Duration = Duration::from_secs(60);
 
+/// Connections handled at once; more are closed as soon as they are
+/// accepted. One person runs one Synergy client, and a reconnect can
+/// overlap the end of the old connection, so a handful is all that is
+/// ever used. Each takes two sockets and a few threads, so 16 keeps a
+/// flood of stray connections far below the usual limit of 1024 open
+/// files.
+const MAX_CLIENTS: usize = 16;
+
+/// How long accepting rests after it failed, e.g. with no file descriptor
+/// left (EMFILE), instead of failing again at once on the same waiting
+/// connection.
+const ACCEPT_RETRY_AFTER: Duration = Duration::from_millis(100);
+
 /// What `run` is started with.
 #[derive(Debug, Default, Clone, PartialEq)]
 pub struct Options {
@@ -107,6 +120,83 @@ impl Attempts {
     }
 }
 
+/// Keeps the log of an accept loop short: the first refused connection
+/// is logged, and the first accept failure and every change; a run of the
+/// same failure is summed up once a minute, also across the connections
+/// accepted in between.
+#[derive(Default)]
+struct Door {
+    refused: u64,
+    failing: Option<String>,
+    failures: u64,
+    since: Option<Instant>,
+}
+
+impl Door {
+    /// A connection was accepted while `busy` were handled: whether to
+    /// take it, and the lines to log.
+    fn accepted(&mut self, busy: usize) -> (bool, Vec<String>) {
+        if busy >= MAX_CLIENTS {
+            let first = self.refused == 0;
+            self.refused += 1;
+            let line = format!(
+                "{MAX_CLIENTS} connections are open already; closing new ones until one ends"
+            );
+            return (false, first.then_some(line).into_iter().collect());
+        }
+        let refused = std::mem::take(&mut self.refused);
+        let line = format!("taking new connections again after closing {refused}");
+        (true, (refused > 0).then_some(line).into_iter().collect())
+    }
+
+    /// Accepting failed with `error` at `now`: the lines to log.
+    fn failed(&mut self, error: String, now: Instant) -> Vec<String> {
+        if self.failing.as_ref() == Some(&error) {
+            self.failures += 1;
+            let since = *self.since.get_or_insert(now);
+            if now.duration_since(since) < FAILURE_SUMMARY_EVERY {
+                return Vec::new();
+            }
+            return self.summary(now).into_iter().collect();
+        }
+        let mut lines: Vec<String> = self.summary(now).into_iter().collect();
+        lines.push(format!(
+            "accept failed: {error}; trying again every {} ms",
+            ACCEPT_RETRY_AFTER.as_millis()
+        ));
+        self.failing = Some(error);
+        lines
+    }
+
+    fn summary(&mut self, now: Instant) -> Option<String> {
+        let since = self.since.replace(now)?;
+        let n = std::mem::take(&mut self.failures);
+        let error = self.failing.as_ref()?;
+        (n > 0).then(|| {
+            format!(
+                "accept failed {n} more times in the last {:.0} s: {error}",
+                now.duration_since(since).as_secs_f64()
+            )
+        })
+    }
+}
+
+/// Counts a connection as handled until it is dropped.
+struct Handling(Arc<Shared>);
+
+impl Handling {
+    fn new(shared: &Arc<Shared>) -> Self {
+        shared.handling.fetch_add(1, Ordering::Relaxed);
+        Self(Arc::clone(shared))
+    }
+}
+
+impl Drop for Handling {
+    fn drop(&mut self) {
+        self.0.handling.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 /// Resolves and connects to the upstream server for one client.
 fn open_upstream(upstream: &str, listen: SocketAddr) -> Result<(TcpStream, SocketAddr), String> {
     let addr = match upstream.to_socket_addrs().map(|mut a| a.next()) {
@@ -144,6 +234,8 @@ struct Shared {
     trips: Arc<RoundTrips>,
     /// Clients relayed to the server right now.
     sessions: AtomicUsize,
+    /// Accepted connections whose thread runs, relayed or not yet.
+    handling: AtomicUsize,
     /// The last attempt to reach the server failed.
     unreachable: AtomicBool,
     attempts: Mutex<Attempts>,
@@ -281,6 +373,7 @@ impl Listening {
         let stopped = Arc::clone(&stop);
         let shared = Arc::clone(shared);
         let thread = thread::spawn(move || {
+            let mut door = Door::default();
             for conn in accepting.incoming() {
                 if stopped.load(Ordering::Relaxed) {
                     break;
@@ -288,12 +381,28 @@ impl Listening {
                 let client = match conn {
                     Ok(c) => c,
                     Err(e) => {
-                        eprintln!("accept failed: {e}");
+                        for line in door.failed(e.to_string(), Instant::now()) {
+                            eprintln!("{line}");
+                        }
+                        thread::sleep(ACCEPT_RETRY_AFTER);
                         continue;
                     }
                 };
-                let shared = Arc::clone(&shared);
-                thread::spawn(move || serve_client(&shared, client, addr));
+                let (take, lines) = door.accepted(shared.handling.load(Ordering::Relaxed));
+                for line in lines {
+                    eprintln!("{line}");
+                }
+                if !take {
+                    continue;
+                }
+                let handling = Handling::new(&shared);
+                let started = thread::Builder::new().spawn(move || {
+                    serve_client(&handling.0, client, addr);
+                    drop(handling);
+                });
+                if let Err(e) = started {
+                    eprintln!("cannot start a thread for a new connection: {e}");
+                }
             }
         });
         Ok(Self {
@@ -1365,6 +1474,7 @@ fn serve(opts: Options) -> (ExitCode, Next) {
         smoothing,
         trips: rates.round_trips(),
         sessions: AtomicUsize::new(0),
+        handling: AtomicUsize::new(0),
         unreachable: AtomicBool::new(false),
         attempts: Mutex::new(Attempts::default()),
         events: events.clone(),
@@ -1553,6 +1663,61 @@ mod tests {
         assert_eq!(
             a.succeeded(at(85)),
             ["1 connection attempts failed in the last 5 s: cannot connect to a:1: refused"]
+        );
+    }
+
+    #[test]
+    fn connections_over_the_limit_and_repeated_accept_failures_are_logged_once() {
+        let mut d = Door::default();
+        assert_eq!(d.accepted(0), (true, vec![]));
+        assert_eq!(d.accepted(MAX_CLIENTS - 1), (true, vec![]));
+        assert_eq!(
+            d.accepted(MAX_CLIENTS),
+            (
+                false,
+                vec![
+                    "16 connections are open already; closing new ones until one ends".to_string()
+                ]
+            )
+        );
+        for _ in 0..100 {
+            assert_eq!(d.accepted(MAX_CLIENTS + 3), (false, vec![]));
+        }
+        assert_eq!(
+            d.accepted(MAX_CLIENTS - 1),
+            (
+                true,
+                vec!["taking new connections again after closing 101".to_string()]
+            )
+        );
+        assert_eq!(d.accepted(1), (true, vec![]));
+
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        let emfile = || "Too many open files (os error 24)".to_string();
+        assert_eq!(
+            d.failed(emfile(), at(0)),
+            ["accept failed: Too many open files (os error 24); trying again every 100 ms"]
+        );
+        for i in 1..600 {
+            assert!(d.failed(emfile(), at(i * 100)).is_empty(), "failure {i}");
+            assert_eq!(d.accepted(0), (true, vec![]), "taken between failures");
+        }
+        assert_eq!(
+            d.failed(emfile(), at(60_000)),
+            ["accept failed 600 more times in the last 60 s: Too many open files (os error 24)"]
+        );
+        assert!(d.failed(emfile(), at(60_100)).is_empty());
+        assert_eq!(
+            d.failed("Invalid argument (os error 22)".to_string(), at(61_000)),
+            [
+                "accept failed 1 more times in the last 1 s: Too many open files (os error 24)",
+                "accept failed: Invalid argument (os error 22); trying again every 100 ms"
+            ]
+        );
+        assert!(
+            d.failed("Invalid argument (os error 22)".to_string(), at(61_100))
+                .is_empty()
         );
     }
 

@@ -2,8 +2,9 @@ use std::io::Read;
 use std::net::{TcpListener, TcpStream, ToSocketAddrs};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const RATES: &str = "125, 250, 500, 1000, 2000, 4000, 8000";
 
@@ -204,6 +205,123 @@ fn upstream_name_resolving_to_listen_is_not_connected() {
     assert_eq!(err.matches("connected").count(), 1, "{err}");
     assert!(
         err.contains("upstream resolves to our own listen address"),
+        "{err}"
+    );
+}
+
+/// Connections past the 16th are closed at once and logged once; when one
+/// of the 16 ends, new ones are taken again.
+#[test]
+fn connections_past_the_limit_are_closed() {
+    let server = TcpListener::bind("127.0.0.1:0").unwrap();
+    let upstream = server.local_addr().unwrap();
+    let held = Arc::new(Mutex::new(Vec::new()));
+    let keep = Arc::clone(&held);
+    thread::spawn(move || {
+        for conn in server.incoming() {
+            let Ok(c) = conn else { return };
+            keep.lock().unwrap().push(c);
+        }
+    });
+    let upstream_count = || held.lock().unwrap().len();
+    let wait_upstream = |n: usize| {
+        let until = Instant::now() + Duration::from_secs(10);
+        while upstream_count() < n {
+            assert!(
+                Instant::now() < until,
+                "{} of {n} reached the server",
+                upstream_count()
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+    };
+    let listen = TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    let home = config_home("limit");
+    let mut child = Command::new(env!("CARGO_BIN_EXE_synergy-middle"))
+        .args(["--no-tray", "--clipboard", "false", "--mode", "fixed"])
+        .args(["--listen", &listen.to_string()])
+        .args(["--upstream", &upstream.to_string()])
+        .env("XDG_CONFIG_HOME", &home)
+        .env("APPDATA", &home)
+        .env("XDG_STATE_HOME", home.join("state"))
+        .env("LOCALAPPDATA", home.join("state"))
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let connect = || {
+        for _ in 0..100 {
+            if let Ok(c) = TcpStream::connect(listen) {
+                c.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+                return c;
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+        panic!("relay did not start listening");
+    };
+    let closed = |mut c: TcpStream| {
+        let mut buf = [0u8; 16];
+        match c.read(&mut buf) {
+            Ok(0) => true,
+            Ok(_) => false,
+            Err(e) => !matches!(
+                e.kind(),
+                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+            ),
+        }
+    };
+
+    let mut open: Vec<TcpStream> = (0..16).map(|_| connect()).collect();
+    wait_upstream(16);
+    for i in 0..4 {
+        assert!(
+            closed(connect()),
+            "connection {} past the limit stayed open",
+            i + 1
+        );
+    }
+    assert_eq!(
+        upstream_count(),
+        16,
+        "a connection past the limit reached the server"
+    );
+
+    drop(open.pop());
+    let until = Instant::now() + Duration::from_secs(10);
+    let again = loop {
+        let c = connect();
+        thread::sleep(Duration::from_millis(100));
+        if upstream_count() == 17 {
+            break c;
+        }
+        assert!(closed(c), "neither taken nor closed");
+        assert!(
+            Instant::now() < until,
+            "no connection was taken after one ended"
+        );
+    };
+
+    thread::sleep(Duration::from_millis(300));
+    child.kill().unwrap();
+    let mut err = String::new();
+    child
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_string(&mut err)
+        .unwrap();
+    child.wait().unwrap();
+    drop((open, again));
+    assert_eq!(
+        err.matches("16 connections are open already; closing new ones until one ends")
+            .count(),
+        1,
+        "{err}"
+    );
+    assert!(
+        err.contains("taking new connections again after closing"),
         "{err}"
     );
 }
