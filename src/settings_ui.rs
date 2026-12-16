@@ -825,12 +825,15 @@ const LABEL_WIDTH: f32 = 120.0;
 /// Width of every text field and list.
 const INPUT_WIDTH: f32 = 200.0;
 const COLUMN_GAP: f32 = 14.0;
+/// Size of the section titles, above the 14 of the rows: egui has no bold
+/// face, so they stand out by size and the strong colour.
+const TITLE_SIZE: f32 = 15.0;
 
 /// A title and below it a frame as wide as `ui` holding what `add` draws.
 /// The sections of the settings and the info window.
 pub(crate) fn group(ui: &mut egui::Ui, title: &str, add: impl FnOnce(&mut egui::Ui)) {
-    ui.add_space(4.0);
-    ui.label(egui::RichText::new(title).strong());
+    ui.add_space(8.0);
+    ui.label(egui::RichText::new(title).size(TITLE_SIZE).strong());
     egui::Frame::group(ui.style())
         .inner_margin(egui::Margin::symmetric(12, 8))
         .show(ui, |ui| {
@@ -1837,6 +1840,28 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn section_titles_stand_above_their_rows() {
+        let dir = temp_dir("titles");
+        let mut app = new_app(&dir.join("config.yaml"));
+        let shown = texts(&mut app);
+        let title = rect_of(&shown, "General");
+        let row = rect_of(&shown, "language");
+        assert!(
+            title.height() > row.height(),
+            "title {} px, row {} px",
+            title.height(),
+            row.height()
+        );
+        let frame_gap = row.top() - title.bottom();
+        let next = rect_of(&shown, "Connection");
+        let above = next.top() - rect_of(&shown, "update").bottom();
+        assert!(
+            above >= frame_gap + 4.0,
+            "{above} px above a title, {frame_gap} px below it"
+        );
     }
 
     /// Where the text `want` was drawn.
