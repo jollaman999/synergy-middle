@@ -359,8 +359,8 @@ fn relay_rows(ui: &mut egui::Ui, w: f32, s: &Snapshot, lang: Lang, now_unix: u64
         row(ui, w, t(Key::InfoError), &[e]);
     }
     row(ui, w, t(Key::InfoRate), &[rate_line(s).into()]);
-    row(ui, w, "listen", &[s.listen.as_str().into()]);
-    row(ui, w, "upstream", &[s.upstream.as_str().into()]);
+    row(ui, w, t(Key::InfoListen), &[s.listen.as_str().into()]);
+    row(ui, w, t(Key::InfoUpstream), &[s.upstream.as_str().into()]);
     let clients: Vec<egui::RichText> = if s.clients.is_empty() {
         vec![egui::RichText::new(t(Key::InfoNoClients)).weak()]
     } else {
@@ -749,9 +749,9 @@ mod tests {
                 State::Connected.label(lang),
                 t(Key::InfoRate),
                 "1000 Hz · adaptive 250-2000 Hz",
-                "listen",
+                t(Key::InfoListen),
                 "127.0.0.1:24800",
-                "upstream",
+                t(Key::InfoUpstream),
                 "192.0.2.10:24800",
                 t(Key::InfoClients),
                 "synergyc[12345] 127.0.0.1:51234",
@@ -769,6 +769,12 @@ mod tests {
             let mut app = InfoApp::showing(Found::Running(snapshot(lang)), Lang::En);
             let shown = texts_in(&mut app, height);
             assert_all_in_view(&shown, &want);
+            for key in ["listen", "upstream"] {
+                assert!(
+                    !drawn(&shown, key),
+                    "{lang:?}: the config key {key:?} shown"
+                );
+            }
             assert!(
                 (0.0..2.0).contains(&app.spare),
                 "{lang:?}: {} px left below the content of a window {height} high",
