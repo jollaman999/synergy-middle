@@ -38,8 +38,14 @@ pub const TITLE: &str = "synergy-middle setup";
 /// Held by the open window, in the state folder.
 pub const LOCK: &str = instance::SETUP;
 
-/// The window's inner size; what does not fit scrolls.
-pub const WINDOW_SIZE: [f32; 2] = [640.0, 460.0];
+/// The window's inner size when it opens. It then takes the height its
+/// content needs, from `MIN_HEIGHT` up to `MAX_HEIGHT` (and the screen);
+/// what does not fit there scrolls.
+pub const WINDOW_SIZE: [f32; 2] = [640.0, 320.0];
+const MIN_HEIGHT: f32 = 200.0;
+const MAX_HEIGHT: f32 = 760.0;
+/// Room left between the window and the edges of the screen.
+const SCREEN_MARGIN: f32 = 80.0;
 
 /// Set by the relay on the window it opens, to its own process id.
 pub const RELAY_PID_ENV: &str = "SYNERGY_MIDDLE_RELAY_PID";
@@ -141,6 +147,14 @@ pub struct SetupApp {
     exit: Arc<AtomicU8>,
     /// Written as `~` at the start of the paths shown.
     home: Option<PathBuf>,
+    /// Height the content left free in its view in the last frame; below 0
+    /// it scrolls.
+    spare: f32,
+    /// The height of the content and of what surrounds its view the window
+    /// was last sized for.
+    fitted_for: (f32, f32),
+    /// The height the window asked for and has not got yet.
+    asked_height: Option<f32>,
 }
 
 impl SetupApp {
@@ -166,6 +180,9 @@ impl SetupApp {
             styled: false,
             exit: Arc::new(AtomicU8::new(0)),
             home: home_folder(),
+            spare: 0.0,
+            fitted_for: (0.0, 0.0),
+            asked_height: None,
         };
         app.refresh();
         app
@@ -337,6 +354,41 @@ impl SetupApp {
         }
     }
 
+    /// Gives the window the height its content needs when the height of
+    /// the content, shown in a `view` that high, or of the panels around it
+    /// changed, so it neither leaves room below nor scrolls. A height the
+    /// user gives the window holds until then.
+    fn fit(&mut self, ctx: &egui::Context, view: f32, content: f32) {
+        let screen = ctx.content_rect();
+        let differs = |a: f32, b: f32| (a - b).abs() >= 1.0;
+        if self
+            .asked_height
+            .is_some_and(|a| !differs(a, screen.height()))
+        {
+            self.asked_height = None;
+        }
+        let around = screen.height() - view;
+        let (was_content, was_around) = self.fitted_for;
+        if (content - was_content).abs() < 0.5 && (around - was_around).abs() < 0.5 {
+            return;
+        }
+        self.fitted_for = (content, around);
+        let max = ctx
+            .input(|i| i.viewport().monitor_size)
+            .map_or(MAX_HEIGHT, |m| MAX_HEIGHT.min(m.y - SCREEN_MARGIN))
+            .max(MIN_HEIGHT);
+        let height = (around + content).ceil().clamp(MIN_HEIGHT, max);
+        // A height asked for in an earlier frame may not have come yet.
+        let now = self.asked_height.unwrap_or(screen.height());
+        if differs(height, now) {
+            self.asked_height = Some(height);
+            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(
+                screen.width(),
+                height,
+            )));
+        }
+    }
+
     /// What the relay does once the window closes, after the action went
     /// well.
     fn note(&self) -> Option<Key> {
@@ -465,8 +517,8 @@ impl SetupApp {
     }
 }
 
-/// Lays out the whole window in `ui`. Esc closes it, except while the
-/// action runs.
+/// Lays out the whole window in `ui`, as high as its content. Esc closes
+/// it, except while the action runs.
 pub fn layout(app: &mut SetupApp, ui: &mut egui::Ui) {
     if !app.styled {
         settings_ui::style(ui.ctx());
@@ -487,9 +539,12 @@ pub fn layout(app: &mut SetupApp, ui: &mut egui::Ui) {
     }
     egui::Panel::bottom("setup-buttons").show(ui, |ui| app.draw_buttons(ui));
     egui::CentralPanel::default().show(ui, |ui| {
-        egui::ScrollArea::vertical()
+        let view = ui.available_height();
+        let out = egui::ScrollArea::vertical()
             .auto_shrink([false, false])
             .show(ui, |ui| app.draw(ui));
+        app.spare = view - out.content_size.y;
+        app.fit(ui.ctx(), view, out.content_size.y);
     });
 }
 
@@ -594,6 +649,11 @@ mod tests {
 
     /// The texts the window draws after it settled, without a screen.
     fn texts(app: &mut SetupApp) -> Vec<String> {
+        texts_in(app, WINDOW_SIZE[1])
+    }
+
+    /// As `texts`, in a window `height` high.
+    fn texts_in(app: &mut SetupApp, height: f32) -> Vec<String> {
         fn walk(s: &egui::Shape, out: &mut Vec<String>) {
             match s {
                 egui::Shape::Vec(v) => v.iter().for_each(|s| walk(s, out)),
@@ -602,7 +662,8 @@ mod tests {
             }
         }
         let ctx = egui::Context::default();
-        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, WINDOW_SIZE.into());
+        let screen =
+            egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(WINDOW_SIZE[0], height));
         let mut out = Vec::new();
         for _ in 0..3 {
             let input = egui::RawInput {
@@ -661,6 +722,56 @@ mod tests {
             }
         }
         (out, fills)
+    }
+
+    /// The height `app` asks for in a window of `WINDOW_SIZE`, checked to
+    /// leave no room below the content of a window that high.
+    fn fitted_height(make: impl Fn() -> SetupApp) -> f32 {
+        let mut app = make();
+        texts(&mut app);
+        let height = app.asked_height.unwrap_or(WINDOW_SIZE[1]);
+        let mut app = make();
+        texts_in(&mut app, height);
+        assert!(
+            (0.0..2.0).contains(&app.spare) || height == MAX_HEIGHT,
+            "{} px left below the content of a window {height} high",
+            app.spare
+        );
+        assert_eq!(app.asked_height, None, "{height} px fits");
+        height
+    }
+
+    #[test]
+    fn the_window_takes_the_height_of_its_content() {
+        let home = temp_home("fit");
+        let layout = layout_in(&home);
+        for lang in Lang::ALL {
+            let install = fitted_height(|| SetupApp::new(layout.clone(), lang, None));
+            assert!(install < 460.0 - 100.0, "{lang:?}: {install}");
+            let lines = |n: usize| {
+                let mut app = SetupApp::new(layout.clone(), lang, None);
+                app.finish(Finished::Ran(Outcome {
+                    done: (0..n)
+                        .map(|i| Done::Created(PathBuf::from(format!("/x/{i}"))))
+                        .collect(),
+                    error: None,
+                }));
+                app
+            };
+            let done = fitted_height(|| lines(5));
+            assert!(done > install + 80.0, "{lang:?}: {done} after {install}");
+            assert_eq!(fitted_height(|| lines(60)), MAX_HEIGHT, "{lang:?}");
+        }
+        let mut long = SetupApp::new(layout, Lang::En, None);
+        long.finish(Finished::Ran(Outcome {
+            done: (0..60)
+                .map(|i| Done::Created(PathBuf::from(format!("/x/{i}"))))
+                .collect(),
+            error: None,
+        }));
+        texts_in(&mut long, MAX_HEIGHT);
+        assert!(long.spare < 0.0, "the rest scrolls");
+        std::fs::remove_dir_all(&home).unwrap();
     }
 
     #[test]
@@ -836,11 +947,11 @@ mod tests {
         assert_eq!(app.exit_status(), 0, "nothing done yet");
         app.finish(failed.clone());
         assert_eq!(app.exit_status(), 0);
-        let shown = texts(&mut app);
+        let shown = texts_in(&mut app, MAX_HEIGHT);
         assert!(has(&shown, "Failed: cannot write /x: denied"), "{shown:?}");
         app.finish(ok());
         assert_eq!(app.exit_status(), INSTALLED_EXIT);
-        let shown = texts(&mut app);
+        let shown = texts_in(&mut app, MAX_HEIGHT);
         assert!(has(&shown, "Installed."), "{shown:?}");
         assert!(has(&shown, "created /x"), "{shown:?}");
         assert!(has(
@@ -861,7 +972,7 @@ mod tests {
             output: "removed /y\n".into(),
         })));
         assert_eq!(un.exit_status(), UNINSTALLED_EXIT);
-        let shown = texts(&mut un);
+        let shown = texts_in(&mut un, MAX_HEIGHT);
         assert!(has(&shown, "removed /y"), "{shown:?}");
         assert!(has(
             &shown,
