@@ -923,14 +923,21 @@ fn ok_color(v: &egui::Visuals) -> egui::Color32 {
 }
 
 /// Spacing and text sizes of the window, for both themes. The info window
-/// uses them too.
+/// uses them too. On the light theme text fields, lists, buttons and
+/// check boxes get an edge, as their fill alone hardly stands out from the
+/// panel, and weak text is darker so the summaries read.
 pub(crate) fn style(ctx: &egui::Context) {
     ctx.all_styles_mut(|s| {
         s.spacing.item_spacing = egui::vec2(8.0, 5.0);
         s.spacing.button_padding = egui::vec2(10.0, 3.0);
         s.spacing.interact_size.y = 22.0;
         if let Some(f) = s.text_styles.get_mut(&egui::TextStyle::Small) {
-            f.size = 11.0;
+            f.size = 12.0;
+        }
+        if !s.visuals.dark_mode {
+            s.visuals.widgets.inactive.bg_stroke =
+                egui::Stroke::new(1.0, egui::Color32::from_gray(190));
+            s.visuals.weak_text_color = Some(egui::Color32::from_gray(110));
         }
     });
 }
@@ -2105,6 +2112,50 @@ mod tests {
         assert!(!app.typing);
         let (_, close) = w.frame(&mut app, esc());
         assert!(close);
+    }
+
+    /// WCAG contrast ratio of two opaque colours.
+    fn contrast(a: egui::Color32, b: egui::Color32) -> f32 {
+        fn lum(c: egui::Color32) -> f32 {
+            let ch = |v: u8| {
+                let v = f32::from(v) / 255.0;
+                if v <= 0.03928 {
+                    v / 12.92
+                } else {
+                    ((v + 0.055) / 1.055).powf(2.4)
+                }
+            };
+            0.2126 * ch(c.r()) + 0.7152 * ch(c.g()) + 0.0722 * ch(c.b())
+        }
+        let (a, b) = (lum(a), lum(b));
+        (a.max(b) + 0.05) / (a.min(b) + 0.05)
+    }
+
+    #[test]
+    fn light_theme_widgets_have_an_edge_and_weak_text_reads() {
+        let ctx = egui::Context::default();
+        style(&ctx);
+        let s = ctx.style_of(egui::Theme::Light);
+        let v = &s.visuals;
+        let edge = v.widgets.inactive.bg_stroke;
+        assert!(edge.width >= 1.0, "no edge on text fields and check boxes");
+        assert!(
+            contrast(edge.color, v.text_edit_bg_color()) >= 1.8,
+            "edge {:?} on the text field",
+            edge.color
+        );
+        assert!(contrast(edge.color, v.panel_fill) >= 1.6);
+        let weak = contrast(v.weak_text_color(), v.panel_fill);
+        assert!(weak >= 4.5, "weak text {weak:.2}:1 on the panel");
+        let small = s.text_styles[&egui::TextStyle::Small].size;
+        assert!(small >= 12.0, "small text {small} px");
+
+        let dark = ctx.style_of(egui::Theme::Dark);
+        assert_eq!(
+            dark.visuals.widgets.inactive.bg_stroke,
+            egui::Visuals::dark().widgets.inactive.bg_stroke,
+            "the dark theme keeps its own"
+        );
     }
 
     #[test]
