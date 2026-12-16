@@ -422,7 +422,8 @@ RemoteDesktop session's Clipboard, the way remote desktop tools do):
   limit above 64 MB is taken as 64 MB); anything larger is not sent and the
   log says so.
 - The first time the relay starts, GNOME asks for permission to share the
-  clipboard (a remote desktop dialog; allow it once). The permission is kept
+  clipboard (a remote desktop dialog: switch on Allow Remote Interaction, which
+  Share waits for, then press Share; once). The permission is kept
   in `~/.local/state/synergy-middle/portal-token`, so later starts ask
   nothing. Stopping the session from GNOME's top bar is respected: it stays
   off until "Reconnect clipboard" is chosen in the tray menu.
