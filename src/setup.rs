@@ -478,12 +478,45 @@ pub struct Shortcut {
     pub icon: PathBuf,
 }
 
+/// How many processes up `ancestors` looks.
+const MAX_ANCESTORS: usize = 64;
+
+/// The processes `pid` was started from, its parent first, as `parent_of`
+/// gives each one's parent. Uninstall leaves them running: the setup window
+/// that ran it as administrator runs the same program, and so does the
+/// relay that opened the window.
+fn ancestors(pid: u32, parent_of: impl Fn(u32) -> Option<u32>) -> Vec<u32> {
+    let mut out = Vec::new();
+    let mut at = pid;
+    while out.len() < MAX_ANCESTORS {
+        match parent_of(at) {
+            Some(p) if p != 0 && p != pid && !out.contains(&p) => {
+                out.push(p);
+                at = p;
+            }
+            _ => break,
+        }
+    }
+    out
+}
+
+/// The processes `stop` leaves running: this one, those it was started
+/// from and `keep`.
+fn spared(keep: Option<u32>, parent_of: impl Fn(u32) -> Option<u32>) -> Vec<u32> {
+    let me = std::process::id();
+    let mut out = ancestors(me, parent_of);
+    out.push(me);
+    out.extend(keep);
+    out
+}
+
 /// What install and uninstall ask of the system besides files. `system`
 /// gives the real one; tests put in their own.
 #[derive(Clone, Copy)]
 pub struct System {
     /// Stops the processes of this user running `program`, other than this
-    /// one and `keep`; gives the ids of those stopped.
+    /// one, the ones it was started from (`ancestors`) and `keep`; gives the
+    /// ids of those stopped.
     pub stop: fn(program: &Path, keep: Option<u32>) -> Vec<u32>,
     /// Linux: whether the systemd user service runs, and a daemon-reload.
     pub service_active: fn() -> bool,
@@ -1153,12 +1186,19 @@ mod sys {
 
     pub use unix::owner_for_root;
 
+    /// The parent of process `pid`, from /proc.
+    pub(super) fn parent_of(pid: u32) -> Option<u32> {
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        let (_, rest) = stat.rsplit_once(')')?;
+        rest.split_whitespace().nth(1)?.parse().ok()
+    }
+
     /// Processes whose program is `program`, read from /proc. Processes of
     /// other users cannot be read and are left out, as is the systemd user
     /// service, which is not to be stopped.
     fn running(program: &Path, keep: Option<u32>) -> Vec<u32> {
         let target = std::fs::canonicalize(program).unwrap_or_else(|_| program.to_path_buf());
-        let me = std::process::id();
+        let spared = super::spared(keep, parent_of);
         let Ok(entries) = std::fs::read_dir("/proc") else {
             return Vec::new();
         };
@@ -1171,7 +1211,7 @@ mod sys {
             else {
                 continue;
             };
-            if pid == me || Some(pid) == keep || !runs(pid, &target) {
+            if spared.contains(&pid) || !runs(pid, &target) {
                 continue;
             }
             let cgroup = std::fs::read_to_string(format!("/proc/{pid}/cgroup")).unwrap_or_default();
@@ -1283,7 +1323,14 @@ mod sys {
     unsafe extern "C" {
         fn proc_listallpids(buffer: *mut c_void, buffersize: i32) -> i32;
         fn proc_pidpath(pid: i32, buffer: *mut c_void, buffersize: u32) -> i32;
+        fn proc_pidinfo(pid: i32, flavor: i32, arg: u64, buffer: *mut c_void, size: i32) -> i32;
     }
+
+    /// PROC_PIDTBSDINFO: `proc_pidinfo` gives a struct proc_bsdinfo, of
+    /// `BSDINFO_SIZE` bytes, with the parent's id at `BSDINFO_PPID`.
+    const PROC_PIDTBSDINFO: i32 = 3;
+    const BSDINFO_SIZE: usize = 136;
+    const BSDINFO_PPID: usize = 16;
 
     /// PROC_PIDPATHINFO_MAXSIZE.
     const PATH_MAX: usize = 4096;
@@ -1298,6 +1345,21 @@ mod sys {
         buf.truncate(n as usize);
         use std::os::unix::ffi::OsStringExt;
         Some(std::ffi::OsString::from_vec(buf).into())
+    }
+
+    fn parent_of(pid: u32) -> Option<u32> {
+        let mut buf = [0u32; BSDINFO_SIZE / 4];
+        // SAFETY: the buffer holds BSDINFO_SIZE bytes.
+        let n = unsafe {
+            proc_pidinfo(
+                pid as i32,
+                PROC_PIDTBSDINFO,
+                0,
+                buf.as_mut_ptr().cast(),
+                BSDINFO_SIZE as i32,
+            )
+        };
+        (n == BSDINFO_SIZE as i32).then_some(buf[BSDINFO_PPID / 4])
     }
 
     fn all_pids() -> Vec<u32> {
@@ -1322,11 +1384,11 @@ mod sys {
 
     pub fn stop(program: &Path, keep: Option<u32>) -> Vec<u32> {
         let target = std::fs::canonicalize(program).unwrap_or_else(|_| program.to_path_buf());
-        let me = std::process::id();
+        let spared = super::spared(keep, parent_of);
         let runs = |pid: u32| path_of(pid).is_some_and(|p| p == target);
         let found = all_pids()
             .into_iter()
-            .filter(|&p| p != me && Some(p) != keep && runs(p))
+            .filter(|&p| !spared.contains(&p) && runs(p))
             .collect();
         unix::stop(found, runs)
     }
@@ -1542,6 +1604,40 @@ mod sys {
         (ok != 0).then(|| String::from_utf16_lossy(&buf[..len as usize]))
     }
 
+    /// The processes running now: their ids, their parents' ids and their
+    /// file names in lower case.
+    fn processes() -> Vec<(u32, u32, String)> {
+        let mut out = Vec::new();
+        // SAFETY: a snapshot of the process list, closed below.
+        let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+        if snap == INVALID_HANDLE_VALUE {
+            return out;
+        }
+        let mut entry: PROCESSENTRY32W = unsafe { std::mem::zeroed() };
+        entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+        // SAFETY: `entry` has its size set.
+        let mut more = unsafe { Process32FirstW(snap, &mut entry) } != 0;
+        while more {
+            let len = entry
+                .szExeFile
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(entry.szExeFile.len());
+            let exe = String::from_utf16_lossy(&entry.szExeFile[..len]).to_lowercase();
+            out.push((entry.th32ProcessID, entry.th32ParentProcessID, exe));
+            // SAFETY: as above.
+            more = unsafe { Process32NextW(snap, &mut entry) } != 0;
+        }
+        // SAFETY: opened above.
+        unsafe { CloseHandle(snap) };
+        out
+    }
+
+    /// The parent of process `pid` among `procs`.
+    fn parent_in(procs: &[(u32, u32, String)], pid: u32) -> Option<u32> {
+        procs.iter().find(|p| p.0 == pid).map(|p| p.1)
+    }
+
     /// Ends the processes running `program` that this user may end.
     pub fn stop(program: &Path, keep: Option<u32>) -> Vec<u32> {
         let target = program.display().to_string().to_lowercase();
@@ -1549,52 +1645,35 @@ mod sys {
             .file_name()
             .map(|n| n.to_string_lossy().to_lowercase())
             .unwrap_or_default();
-        let me = std::process::id();
+        let procs = processes();
+        let spared = super::spared(keep, |pid| parent_in(&procs, pid));
         let mut stopped = Vec::new();
-        // SAFETY: a snapshot of the process list, closed below.
-        let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
-        if snap == INVALID_HANDLE_VALUE {
-            return stopped;
-        }
-        let mut entry: PROCESSENTRY32W = unsafe { std::mem::zeroed() };
-        entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
-        // SAFETY: `entry` has its size set.
-        let mut more = unsafe { Process32FirstW(snap, &mut entry) } != 0;
-        while more {
-            let pid = entry.th32ProcessID;
-            let len = entry
-                .szExeFile
-                .iter()
-                .position(|&c| c == 0)
-                .unwrap_or(entry.szExeFile.len());
-            let exe = String::from_utf16_lossy(&entry.szExeFile[..len]).to_lowercase();
-            if exe == name && pid != me && Some(pid) != keep {
-                // SAFETY: the handle is closed below.
-                let h = unsafe {
-                    OpenProcess(
-                        PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE | PROCESS_SYNCHRONIZE,
-                        0,
-                        pid,
-                    )
-                };
-                if !h.is_null() {
-                    if image_of(h).is_some_and(|p| p.to_lowercase() == target)
-                        // SAFETY: an open process handle.
-                        && unsafe { TerminateProcess(h, 1) } != 0
-                    {
-                        // SAFETY: as above.
-                        unsafe { WaitForSingleObject(h, STOP_WAIT_MS) };
-                        stopped.push(pid);
-                    }
-                    // SAFETY: opened above.
-                    unsafe { CloseHandle(h) };
-                }
+        for (pid, _, exe) in &procs {
+            if *exe != name || spared.contains(pid) {
+                continue;
             }
-            // SAFETY: as above.
-            more = unsafe { Process32NextW(snap, &mut entry) } != 0;
+            // SAFETY: the handle is closed below.
+            let h = unsafe {
+                OpenProcess(
+                    PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE | PROCESS_SYNCHRONIZE,
+                    0,
+                    *pid,
+                )
+            };
+            if h.is_null() {
+                continue;
+            }
+            if image_of(h).is_some_and(|p| p.to_lowercase() == target)
+                // SAFETY: an open process handle.
+                && unsafe { TerminateProcess(h, 1) } != 0
+            {
+                // SAFETY: as above.
+                unsafe { WaitForSingleObject(h, STOP_WAIT_MS) };
+                stopped.push(*pid);
+            }
+            // SAFETY: opened above.
+            unsafe { CloseHandle(h) };
         }
-        // SAFETY: opened above.
-        unsafe { CloseHandle(snap) };
         stopped
     }
 
@@ -2498,6 +2577,50 @@ mod tests {
             Action::Uninstall { purge: true }.args(),
             ["--uninstall", "--purge"]
         );
+    }
+
+    #[test]
+    fn the_processes_this_one_was_started_from_are_spared() {
+        let tree = |pid: u32| match pid {
+            10 => Some(5),
+            5 => Some(3),
+            3 => Some(1),
+            1 => Some(0),
+            _ => None,
+        };
+        assert_eq!(ancestors(10, tree), [5, 3, 1]);
+        assert_eq!(ancestors(3, tree), [1]);
+        assert_eq!(ancestors(1, tree), Vec::<u32>::new(), "0 is no process");
+        assert_eq!(ancestors(99, tree), Vec::<u32>::new());
+        let looped = |pid: u32| Some(if pid == 10 { 5 } else { 10 });
+        assert_eq!(ancestors(10, looped), [5], "a reused id does not loop");
+        let long = |pid: u32| Some(pid + 1);
+        assert_eq!(ancestors(1, long).len(), MAX_ANCESTORS);
+
+        let me = std::process::id();
+        let parent = |pid: u32| (pid == me).then_some(7);
+        assert_eq!(spared(Some(8), parent), [7, me, 8]);
+        assert_eq!(spared(None, |_| None), [me]);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_parent_of_a_process_is_read_from_proc() {
+        use std::process::{Command, Stdio};
+        let me = std::process::id();
+        assert_eq!(
+            sys::parent_of(me),
+            Some(std::os::unix::process::parent_id())
+        );
+        let mut child = Command::new("/bin/sh")
+            .args(["-c", "read x"])
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        assert_eq!(sys::parent_of(child.id()), Some(me));
+        assert!(spared(None, sys::parent_of).contains(&std::os::unix::process::parent_id()));
+        child.kill().unwrap();
+        child.wait().unwrap();
     }
 
     /// Starts copies of `sh` named as the installed program, waiting on
