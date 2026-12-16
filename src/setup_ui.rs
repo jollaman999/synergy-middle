@@ -11,7 +11,7 @@
 //! exit status what to do next: `INSTALLED_EXIT` starts the installed
 //! program in its place, `UNINSTALLED_EXIT` quits.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
@@ -59,6 +59,42 @@ pub fn relay_pid() -> Option<u32> {
     std::env::var(RELAY_PID_ENV).ok()?.parse().ok()
 }
 
+/// `text` with the home folder `home` written as `~` where a path starts
+/// with it, as shells write it, so the paths of the window fit on a line.
+pub fn shorten_home(text: &str, home: Option<&Path>) -> String {
+    let home = home.and_then(Path::to_str).map(|h| h.trim_end_matches('/'));
+    let Some(home) = home.filter(|h| !h.is_empty()) else {
+        return text.to_string();
+    };
+    let prefix = format!("{home}/");
+    let mut out = String::with_capacity(text.len());
+    let mut last = 0;
+    for (i, _) in text.match_indices(&prefix) {
+        let starts = text[..i]
+            .chars()
+            .next_back()
+            .is_none_or(|c| c.is_whitespace() || c == '(' || c == ',');
+        if starts && i >= last {
+            out.push_str(&text[last..i]);
+            out.push_str("~/");
+            last = i + prefix.len();
+        }
+    }
+    out.push_str(&text[last..]);
+    out
+}
+
+/// The home folder the window writes as `~`: `HOME`, but not on Windows,
+/// where `~` is not how paths are written.
+fn home_folder() -> Option<PathBuf> {
+    if cfg!(windows) {
+        return None;
+    }
+    std::env::var_os("HOME")
+        .filter(|h| !h.is_empty())
+        .map(PathBuf::from)
+}
+
 /// How an action ended.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Finished {
@@ -103,6 +139,8 @@ pub struct SetupApp {
     styled: bool,
     /// What the window exits with, set once the action is done.
     exit: Arc<AtomicU8>,
+    /// Written as `~` at the start of the paths shown.
+    home: Option<PathBuf>,
 }
 
 impl SetupApp {
@@ -127,6 +165,7 @@ impl SetupApp {
             fonts_for: None,
             styled: false,
             exit: Arc::new(AtomicU8::new(0)),
+            home: home_folder(),
         };
         app.refresh();
         app
@@ -233,17 +272,23 @@ impl SetupApp {
         ctx.request_repaint();
     }
 
+    /// `text` with the home folder written as `~`.
+    fn shown(&self, text: &str) -> String {
+        shorten_home(text, self.home.as_deref())
+    }
+
     /// The value of a row: the config file gets a note.
     fn target(&self, row: &Row) -> String {
+        let target = self.shown(&row.target);
         if row.what != Key::SetupConfig {
-            return row.target.clone();
+            return target;
         }
         let note = match (self.uninstall, self.purge) {
             (false, _) => Key::SetupCreatedIfMissing,
             (true, false) => Key::SetupKept,
-            (true, true) => return row.target.clone(),
+            (true, true) => return target,
         };
-        format!("{} {}", row.target, note.text(self.lang))
+        format!("{target} {}", note.text(self.lang))
     }
 
     fn draw(&mut self, ui: &mut egui::Ui) {
@@ -317,7 +362,7 @@ impl SetupApp {
             let paths: Vec<String> = self
                 .blocked
                 .iter()
-                .map(|p| p.display().to_string())
+                .map(|p| self.shown(&p.display().to_string()))
                 .collect();
             let warn = ui.visuals().warn_fg_color;
             ui.add(
@@ -378,12 +423,12 @@ impl SetupApp {
         };
         let (lines, error, code): (Vec<String>, Option<String>, Option<String>) = match finished {
             Finished::Ran(o) => (
-                o.done.iter().map(|d| d.text(lang)).collect(),
-                o.error.clone(),
+                o.done.iter().map(|d| self.shown(&d.text(lang))).collect(),
+                o.error.as_deref().map(|e| self.shown(e)),
                 None,
             ),
             Finished::Elevated(Ok(e)) => (
-                e.output.lines().map(str::to_string).collect(),
+                e.output.lines().map(|l| self.shown(l)).collect(),
                 None,
                 Some(e.code.map_or_else(|| "-".to_string(), |c| c.to_string())),
             ),
@@ -619,6 +664,62 @@ mod tests {
     }
 
     #[test]
+    fn the_home_folder_is_written_as_a_tilde() {
+        let home = Some(Path::new("/home/u"));
+        for (text, want) in [
+            ("/home/u/.local/bin/x", "~/.local/bin/x"),
+            ("/home/u/", "~/"),
+            ("installed /home/u/a and /home/u/b", "installed ~/a and ~/b"),
+            (
+                "Cannot write in /home/u/a, /home/u/b.",
+                "Cannot write in ~/a, ~/b.",
+            ),
+            ("(/home/u/a)", "(~/a)"),
+            ("/home/u2/a", "/home/u2/a"),
+            ("/home/u", "/home/u"),
+            ("/srv/home/u/a", "/srv/home/u/a"),
+            ("x/home/u/a", "x/home/u/a"),
+            ("", ""),
+        ] {
+            assert_eq!(shorten_home(text, home), want, "{text:?}");
+        }
+        assert_eq!(
+            shorten_home("/home/u/a", Some(Path::new("/home/u/"))),
+            "~/a"
+        );
+        assert_eq!(shorten_home("/home/u/a", None), "/home/u/a");
+        assert_eq!(shorten_home("/a", Some(Path::new("/"))), "/a");
+    }
+
+    #[test]
+    fn the_window_shows_paths_from_home() {
+        let home = temp_home("tilde");
+        let layout = layout_in(&home);
+        let mut app = SetupApp::new(layout.clone(), Lang::En, None);
+        app.home = Some(home.clone());
+        let shown = texts(&mut app);
+        assert!(has(&shown, "~/.local/bin/synergy-middle"), "{shown:?}");
+        assert!(has(
+            &shown,
+            "~/.config/synergy-middle/config.yaml (created only if it does not exist)"
+        ));
+        assert!(
+            !shown.iter().any(|t| t.contains(&*home.to_string_lossy())),
+            "{shown:?}"
+        );
+        app.finish(Finished::Ran(Outcome {
+            done: vec![Done::Created(layout.program.clone())],
+            error: None,
+        }));
+        let shown = texts(&mut app);
+        assert!(
+            has(&shown, "created ~/.local/bin/synergy-middle"),
+            "{shown:?}"
+        );
+        std::fs::remove_dir_all(&home).unwrap();
+    }
+
+    #[test]
     fn uninstall_is_a_red_button() {
         let home = temp_home("red");
         let layout = layout_in(&home);
@@ -660,6 +761,7 @@ mod tests {
         let home = temp_home("install");
         let layout = layout_in(&home);
         let mut app = SetupApp::new(layout.clone(), Lang::En, None);
+        app.home = None;
         assert_eq!(app.action(), Action::Install);
         assert!(app.blocked().is_empty(), "{:?}", app.blocked());
         let shown = texts(&mut app);
@@ -697,6 +799,7 @@ mod tests {
         std::fs::create_dir_all(layout.config.parent().unwrap()).unwrap();
         std::fs::write(&layout.config, "upstream: a:1\n").unwrap();
         let mut app = SetupApp::new(layout.clone(), Lang::En, Some(1));
+        app.home = None;
         assert_eq!(app.action(), Action::Uninstall { purge: false });
         let shown = texts(&mut app);
         for want in [
@@ -792,6 +895,7 @@ mod tests {
             return;
         }
         let mut app = SetupApp::new(layout.clone(), Lang::En, None);
+        app.home = None;
         assert_eq!(app.blocked(), [bin.clone()]);
         let shown = texts(&mut app);
         assert!(has(&shown, "Run as administrator"), "{shown:?}");
