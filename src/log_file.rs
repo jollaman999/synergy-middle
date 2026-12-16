@@ -461,20 +461,22 @@ mod tee {
         threads: Vec<JoinHandle<()>>,
         /// One message from each thread as it ends.
         ended: mpsc::Receiver<()>,
-        path: PathBuf,
+        path: Option<PathBuf>,
     }
 
     /// Where the copying thread writes.
     struct Sink {
         before: Arc<File>,
         held: Arc<Held>,
-        log: Writer,
+        log: Option<Writer>,
     }
 
     impl Sink {
         fn write(&mut self, chunk: &[u8]) {
             self.held.push(chunk);
-            self.log.write(chunk);
+            if let Some(log) = &mut self.log {
+                log.write(chunk);
+            }
         }
     }
 
@@ -577,14 +579,30 @@ mod tee {
 
     impl Tee {
         /// Starts copying stderr into the log file at `log_file::path()`.
-        /// None, with the reason on stderr, when there is no such path or
-        /// the file cannot be opened; stderr is left alone then.
+        /// Without such a path, or when the file cannot be opened (the
+        /// reason then goes to stderr), stderr still goes through the
+        /// copy, so a stderr nobody reads does not hold up its writers.
+        /// None, with the reason on stderr, only when the copy cannot be
+        /// started; stderr is left alone then.
         pub fn stderr() -> Option<Self> {
-            let path = super::path()?;
-            match Self::start(2, &path, LIMIT) {
+            let (log, why) = match super::path() {
+                Some(p) => match Writer::open(&p, LIMIT) {
+                    Ok(w) => (Some(w), None),
+                    Err(e) => (
+                        None,
+                        Some(format!("log: cannot write {}: {e}", p.display())),
+                    ),
+                },
+                None => (None, None),
+            };
+            let tee = Self::begin(2, log);
+            if let Some(why) = why {
+                eprintln!("{why}");
+            }
+            match tee {
                 Ok(t) => Some(t),
                 Err(e) => {
-                    eprintln!("log: cannot write {}: {e}", path.display());
+                    eprintln!("log: cannot copy stderr: {e}");
                     None
                 }
             }
@@ -594,7 +612,12 @@ mod tee {
         /// pointed so far and to `path`, which is moved to `path.1` once
         /// it passed `limit`.
         pub fn start(target: RawFd, path: &Path, limit: u64) -> io::Result<Self> {
-            let log = Writer::open(path, limit)?;
+            Self::begin(target, Some(Writer::open(path, limit)?))
+        }
+
+        /// Starts copying what is written to `target` to where `target`
+        /// pointed so far and to `log`, if any.
+        pub(super) fn begin(target: RawFd, log: Option<Writer>) -> io::Result<Self> {
             // SAFETY: duplicates `target` to a new descriptor this owns.
             let before = unsafe { fcntl(target, F_DUPFD_CLOEXEC, 3) };
             if before < 0 {
@@ -615,7 +638,7 @@ mod tee {
                 stop: Arc::clone(&stop),
                 threads: Vec::new(),
                 ended,
-                path: path.to_path_buf(),
+                path: log.as_ref().map(|w| w.path.clone()),
             };
             tee.threads
                 .push(thread::Builder::new().name("log-out".into()).spawn({
@@ -640,8 +663,9 @@ mod tee {
             Ok(tee)
         }
 
-        pub fn path(&self) -> &Path {
-            &self.path
+        /// The log file, or None when stderr is only passed on.
+        pub fn path(&self) -> Option<&Path> {
+            self.path.as_deref()
         }
     }
 
@@ -670,7 +694,9 @@ mod tee {
                 _ => break,
             }
         }
-        sink.log.flush();
+        if let Some(log) = &mut sink.log {
+            log.flush();
+        }
     }
 
     impl Drop for Sink {
@@ -904,7 +930,7 @@ mod tests {
         let fd = target.as_raw_fd();
 
         let tee = Tee::start(fd, &log_path, 20).unwrap();
-        assert_eq!(tee.path(), log_path);
+        assert_eq!(tee.path(), Some(log_path.as_path()));
         target.write_all(b"first line 0123456789\n").unwrap();
         // Let the first line reach the file before the next one, so the
         // move to `.1` falls between them.
@@ -964,17 +990,34 @@ mod tests {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn output_nobody_reads_holds_up_neither_writers_nor_the_end() {
+        let dir = temp_dir("stuck-stderr");
+        stuck_stderr(Some(&dir.0.join("x.log")));
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn without_a_log_file_output_nobody_reads_holds_up_no_writer() {
+        stuck_stderr(None);
+    }
+
+    /// Writes through a Tee onto a pipe nobody reads, with the log file at
+    /// `log_path` or none, and checks that writers and the end go on and
+    /// that what was left out is told once it is read again.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn stuck_stderr(log_path: Option<&Path>) {
         use std::io::{Read, Write};
         use std::os::fd::AsRawFd;
         use std::sync::mpsc;
         use std::time::Duration;
 
-        let dir = temp_dir("stuck-stderr");
-        let log_path = dir.0.join("x.log");
         let (mut r, w) = std::io::pipe().unwrap();
         let filled = fill(&w);
 
-        let tee = Tee::start(w.as_raw_fd(), &log_path, LIMIT).unwrap();
+        let tee = match log_path {
+            Some(p) => Tee::start(w.as_raw_fd(), p, LIMIT).unwrap(),
+            None => Tee::begin(w.as_raw_fd(), None).unwrap(),
+        };
+        assert_eq!(tee.path(), log_path);
         let mut writer = w.try_clone().unwrap();
         let lines: Vec<String> = (0..20_000).map(|i| format!("line {i}\n")).collect();
         let total: usize = lines.iter().map(String::len).sum();
@@ -995,10 +1038,12 @@ mod tests {
         let t = Instant::now();
         drop(tee);
         assert!(t.elapsed() < Duration::from_secs(3), "{:?}", t.elapsed());
-        assert_eq!(
-            unstamp(&std::fs::read_to_string(&log_path).unwrap()),
-            lines.concat()
-        );
+        if let Some(p) = log_path {
+            assert_eq!(
+                unstamp(&std::fs::read_to_string(p).unwrap()),
+                lines.concat()
+            );
+        }
 
         // Once read again, what was kept comes out, and a line tells how
         // much was left out.

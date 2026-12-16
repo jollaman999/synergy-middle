@@ -1427,7 +1427,7 @@ fn serve(opts: Options) -> (ExitCode, Next) {
         source
     );
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    let log_path = tee.as_ref().map(|t| t.path().to_path_buf());
+    let log_path = tee.as_ref().and_then(|t| t.path()).map(Path::to_path_buf);
     #[cfg(windows)]
     let log_path = log.as_ref().map(|l| l.path.clone());
     #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
