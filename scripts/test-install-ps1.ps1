@@ -61,4 +61,17 @@ if ($held) {
 }
 Remove-Item -LiteralPath $dir -Recurse -Force
 
+# -Uninstall goes on past a process it cannot stop.
+$start = @{
+    FilePath = (Get-Process -Id $PID).Path
+    ArgumentList = @('-NoProfile', '-Command', 'Start-Sleep 60')
+    PassThru = $true
+}
+if ($windows) {
+    $start.WindowStyle = 'Hidden'
+}
+$child = Start-Process @start
+$got = @(Stop-Installed @($child.Id, [int]::MaxValue))
+Check 'one it can stop is stopped, one it cannot is named and skipped' ($got.Count -eq 1 -and $got[0] -eq $child.Id -and $child.HasExited)
+
 exit $failed

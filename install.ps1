@@ -52,6 +52,26 @@ function Test-DeleteConfig {
     return ($answer -match '^\s*(y|yes)\s*$')
 }
 
+# Stops the processes $Ids and gives the ones it stopped. One it cannot
+# stop (another user's, say) is named and the uninstall goes on; what that
+# one holds is then left and named by Remove-Path.
+function Stop-Installed([int[]]$Ids) {
+    $stopped = @()
+    foreach ($id in $Ids) {
+        try {
+            Stop-Process -Id $id -Force -ErrorAction Stop
+            $stopped += $id
+        } catch {
+            Write-Host "could not stop synergy-middle (process ${id}): $($_.Exception.Message)"
+        }
+    }
+    if ($stopped.Count -gt 0) {
+        Wait-Process -Id $stopped -Timeout 10 -ErrorAction SilentlyContinue
+        Write-Host ("stopped synergy-middle (" + ($stopped -join ' ') + ")")
+    }
+    return $stopped
+}
+
 # Removes $Path and says so. What cannot go (in use, locked) is named and
 # kept in $Left, and the uninstall goes on, as the program's own does.
 function Remove-Path([string]$Path, [string]$Note = '', [switch]$Recurse) {
@@ -93,12 +113,7 @@ $StateDir = Join-Path $env:LOCALAPPDATA 'synergy-middle'
 if ($Uninstall -or $Purge) {
     $Left = @()
     Remove-ItemProperty -Path $RunKey -Name $RunName -ErrorAction SilentlyContinue
-    $procs = Get-Installed
-    if ($procs.Count -gt 0) {
-        $procs | Stop-Process -Force
-        $procs | Wait-Process -Timeout 10 -ErrorAction SilentlyContinue
-        Write-Host ("stopped synergy-middle (" + (($procs | ForEach-Object { $_.Id }) -join ' ') + ")")
-    }
+    Stop-Installed @(Get-Installed | ForEach-Object { $_.Id }) | Out-Null
     foreach ($path in @($Shortcut, $Exe, $Ico)) {
         if (Test-Path -LiteralPath $path) {
             Remove-Path $path | Out-Null
