@@ -521,6 +521,9 @@ pub struct System {
     /// Linux: whether the systemd user service runs, and a daemon-reload.
     pub service_active: fn() -> bool,
     pub service_reload: fn(),
+    /// Linux: stops the systemd user service when it runs; gives its main
+    /// process when that is known and it stopped.
+    pub service_stop: fn() -> Option<u32>,
     /// Windows: the `RUN_KEY` value, set to the quoted program, and
     /// removed (true when there was one).
     pub set_run_value: fn(&Path) -> Result<(), String>,
@@ -543,6 +546,7 @@ pub fn system() -> System {
         stop: sys::stop,
         service_active: sys::service_active,
         service_reload: sys::service_reload,
+        service_stop: sys::service_stop,
         set_run_value: sys::set_run_value,
         remove_run_value: sys::remove_run_value,
         shortcut: sys::shortcut,
@@ -953,6 +957,8 @@ fn retire_service(layout: &Layout, sys: &System, done: &mut Vec<Done>) -> Result
 }
 
 /// Removes what `install` put in place; the config file only with `purge`.
+/// Unlike install, it stops the systemd user service before removing its
+/// unit, as install.sh does: the program it runs goes.
 pub fn uninstall(layout: &Layout, purge: bool, keep: Option<u32>, sys: &System) -> Outcome {
     let mut out = Outcome::default();
     if let Err(e) = uninstall_steps(layout, purge, keep, sys, &mut out.done) {
@@ -977,6 +983,11 @@ fn uninstall_steps(
                 .into_iter()
                 .map(Done::Stopped),
         );
+    }
+    if layout.service.as_ref().is_some_and(|u| u.exists())
+        && let Some(pid) = (sys.service_stop)()
+    {
+        done.push(Done::Stopped(pid));
     }
     retire_service(layout, sys, done)?;
     if layout.os == Os::Windows && (sys.remove_run_value)()? {
@@ -1301,6 +1312,30 @@ mod sys {
         systemctl(&["daemon-reload"]);
     }
 
+    pub fn service_stop() -> Option<u32> {
+        if !service_active() {
+            return None;
+        }
+        let pid = Command::new("systemctl")
+            .args(user_scope(owner_for_root()))
+            .args(["show", "--property=MainPID", "--value", "synergy-middle"])
+            .stdin(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .output()
+            .ok()
+            .and_then(|o| {
+                String::from_utf8_lossy(&o.stdout)
+                    .trim()
+                    .parse::<u32>()
+                    .ok()
+            })
+            .filter(|&p| p != 0);
+        if !systemctl(&["stop", "synergy-middle"]) {
+            return None;
+        }
+        pid
+    }
+
     pub fn set_run_value(_: &Path) -> Result<(), String> {
         Err("no registry here".into())
     }
@@ -1447,6 +1482,10 @@ mod sys {
     }
 
     pub fn service_reload() {}
+
+    pub fn service_stop() -> Option<u32> {
+        None
+    }
 
     pub fn set_run_value(_: &Path) -> Result<(), String> {
         Err("no registry here".into())
@@ -1793,6 +1832,10 @@ mod sys {
 
     pub fn service_reload() {}
 
+    pub fn service_stop() -> Option<u32> {
+        None
+    }
+
     pub fn set_run_value(program: &Path) -> Result<(), String> {
         let key_name = wide_str(RUN_KEY);
         let mut key: HKEY = std::ptr::null_mut();
@@ -1986,6 +2029,9 @@ mod sys {
         false
     }
     pub fn service_reload() {}
+    pub fn service_stop() -> Option<u32> {
+        None
+    }
     pub fn set_run_value(_: &Path) -> Result<(), String> {
         Err("not supported here".into())
     }
@@ -2053,6 +2099,7 @@ mod tests {
             stop: |_, _| Vec::new(),
             service_active: || false,
             service_reload: || {},
+            service_stop: || None,
             set_run_value: |_| Ok(()),
             remove_run_value: || Ok(true),
             shortcut: |s| std::fs::write(&s.link, "lnk").map_err(|e| e.to_string()),
@@ -2507,6 +2554,40 @@ mod tests {
         assert!(out.done.contains(&Done::Removed(unit.clone())));
         assert!(out.done.contains(&Done::ServiceRunning));
         assert_eq!(RELOADS.load(Ordering::SeqCst), 2);
+        std::fs::remove_dir_all(&home).unwrap();
+    }
+
+    static SERVICE_STOPS: AtomicUsize = AtomicUsize::new(0);
+
+    #[test]
+    fn uninstall_stops_the_systemd_service_before_removing_its_unit() {
+        let home = temp_home("unit-stop");
+        let l = linux(&home);
+        let unit = l.service.clone().unwrap();
+        let src = fake_program(&home.join("download"), "p");
+        let sys = System {
+            service_stop: || {
+                SERVICE_STOPS.fetch_add(1, Ordering::SeqCst);
+                Some(42)
+            },
+            ..quiet()
+        };
+        assert!(install(&l, &src, &sys).ok());
+        assert_eq!(SERVICE_STOPS.load(Ordering::SeqCst), 0, "install leaves it");
+        std::fs::create_dir_all(unit.parent().unwrap()).unwrap();
+        std::fs::write(&unit, "[Service]\n").unwrap();
+        let out = uninstall(&l, false, None, &sys);
+        assert_eq!(out.error, None);
+        assert_eq!(SERVICE_STOPS.load(Ordering::SeqCst), 1);
+        let at = |d: &Done| out.done.iter().position(|x| x == d);
+        let stopped = at(&Done::Stopped(42)).expect("the service was stopped");
+        let removed = at(&Done::Removed(unit.clone())).expect("the unit was removed");
+        assert!(stopped < removed, "{:?}", out.done);
+        assert!(!out.done.contains(&Done::ServiceRunning));
+
+        let again = uninstall(&l, false, None, &sys);
+        assert_eq!(again.error, None);
+        assert_eq!(SERVICE_STOPS.load(Ordering::SeqCst), 1, "no unit, no stop");
         std::fs::remove_dir_all(&home).unwrap();
     }
 
