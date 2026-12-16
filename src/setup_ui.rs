@@ -341,7 +341,12 @@ impl SetupApp {
                         (true, false) => (Key::SetupInstallButton, false),
                         (true, true) => (Key::SetupUninstallButton, false),
                     };
-                    let button = egui::Button::new(t(label)).fill(ui.visuals().selection.bg_fill);
+                    let button = if self.uninstall {
+                        let text = egui::RichText::new(t(label)).color(egui::Color32::WHITE);
+                        egui::Button::new(text).fill(settings_ui::DANGER_FILL)
+                    } else {
+                        egui::Button::new(t(label)).fill(ui.visuals().selection.bg_fill)
+                    };
                     if ui.add(button).clicked() {
                         start = Some(elevated);
                     }
@@ -572,19 +577,31 @@ mod tests {
     /// The colour `want` is drawn in on the light theme, after the window
     /// settled.
     fn color_of(app: &mut SetupApp, want: &str) -> Option<egui::Color32> {
-        fn walk(s: &egui::Shape, want: &str, out: &mut Option<egui::Color32>) {
+        drawn_colors(app, want).0
+    }
+
+    /// The colour `want` is drawn in on the light theme and the fills of
+    /// the rectangles, after the window settled.
+    fn drawn_colors(app: &mut SetupApp, want: &str) -> (Option<egui::Color32>, Vec<egui::Color32>) {
+        fn walk(
+            s: &egui::Shape,
+            want: &str,
+            out: &mut Option<egui::Color32>,
+            fills: &mut Vec<egui::Color32>,
+        ) {
             match s {
-                egui::Shape::Vec(v) => v.iter().for_each(|s| walk(s, want, out)),
+                egui::Shape::Vec(v) => v.iter().for_each(|s| walk(s, want, out, fills)),
                 egui::Shape::Text(t) if t.galley.text() == want => {
                     *out = t.galley.job.sections.first().map(|s| s.format.color);
                 }
+                egui::Shape::Rect(r) => fills.push(r.fill),
                 _ => {}
             }
         }
         let ctx = egui::Context::default();
         ctx.set_theme(egui::Theme::Light);
         let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, WINDOW_SIZE.into());
-        let mut out = None;
+        let (mut out, mut fills) = (None, Vec::new());
         for _ in 0..3 {
             let input = egui::RawInput {
                 screen_rect: Some(screen),
@@ -593,11 +610,30 @@ mod tests {
             let mut full = ctx.run_ui(input, |ui| layout(app, ui));
             full.textures_delta.clear();
             out = None;
+            fills.clear();
             for c in &full.shapes {
-                walk(&c.shape, want, &mut out);
+                walk(&c.shape, want, &mut out, &mut fills);
             }
         }
-        out
+        (out, fills)
+    }
+
+    #[test]
+    fn uninstall_is_a_red_button() {
+        let home = temp_home("red");
+        let layout = layout_in(&home);
+        std::fs::create_dir_all(layout.program.parent().unwrap()).unwrap();
+        std::fs::write(&layout.program, "x").unwrap();
+        let mut app = SetupApp::new(layout.clone(), Lang::En, None);
+        let (text, fills) = drawn_colors(&mut app, "Uninstall");
+        assert_eq!(text, Some(egui::Color32::WHITE));
+        assert!(fills.contains(&settings_ui::DANGER_FILL), "{fills:?}");
+        std::fs::remove_file(&layout.program).unwrap();
+        let mut app = SetupApp::new(layout, Lang::En, None);
+        let (text, fills) = drawn_colors(&mut app, "Install");
+        assert_ne!(text, Some(egui::Color32::WHITE));
+        assert!(!fills.contains(&settings_ui::DANGER_FILL), "{fills:?}");
+        std::fs::remove_dir_all(&home).unwrap();
     }
 
     #[test]

@@ -673,7 +673,9 @@ impl SettingsApp {
             }
             if self.quit_button {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.button(t(Key::QuitRelay)).clicked() {
+                    let color = danger_color(ui.visuals());
+                    let quit = egui::RichText::new(t(Key::QuitRelay)).color(color);
+                    if ui.button(quit).clicked() {
                         self.quit_relay();
                         ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
                     }
@@ -922,6 +924,19 @@ pub(crate) fn ok_color(v: &egui::Visuals) -> egui::Color32 {
         egui::Color32::from_rgb(90, 200, 120)
     } else {
         egui::Color32::from_rgb(20, 130, 50)
+    }
+}
+
+/// Red of a button that removes something, with white text on it.
+pub(crate) const DANGER_FILL: egui::Color32 = egui::Color32::from_rgb(192, 28, 40);
+
+/// Red that reads on the light and the dark theme, for the text of a
+/// button that ends something.
+pub(crate) fn danger_color(v: &egui::Visuals) -> egui::Color32 {
+    if v.dark_mode {
+        egui::Color32::from_rgb(255, 123, 99)
+    } else {
+        DANGER_FILL
     }
 }
 
@@ -1840,6 +1855,42 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn quitting_the_relay_is_written_in_red() {
+        fn walk(s: &egui::Shape, out: &mut Vec<(String, egui::Color32)>) {
+            match s {
+                egui::Shape::Vec(v) => v.iter().for_each(|s| walk(s, out)),
+                egui::Shape::Text(t) => out.push((
+                    t.galley.text().to_string(),
+                    t.galley.job.sections[0].format.color,
+                )),
+                _ => {}
+            }
+        }
+        let dir = temp_dir("quit-red");
+        let mut app = new_app(&dir.join("config.yaml")).with_quit_button();
+        let window = Window::new();
+        window.ctx.set_theme(egui::Theme::Light);
+        window.settle(&mut app);
+        let input = egui::RawInput {
+            screen_rect: Some(window.screen),
+            ..Default::default()
+        };
+        let mut full = window.ctx.run_ui(input, |ui| layout(&mut app, ui));
+        full.textures_delta.clear();
+        let mut texts = Vec::new();
+        for c in &full.shapes {
+            walk(&c.shape, &mut texts);
+        }
+        let color = |want: &str| {
+            let found = texts.iter().find(|(t, _)| t == want);
+            found.unwrap_or_else(|| panic!("{want:?} not drawn")).1
+        };
+        let red = danger_color(&egui::Visuals::light());
+        assert_eq!(color("Quit synergy-middle"), red);
+        assert_ne!(color("Close"), red);
     }
 
     #[test]
