@@ -1,0 +1,6 @@
+{
+  "uuid": "smv-demo@local",
+  "name": "smv demo helper",
+  "description": "Recording helper: lists and moves windows over D-Bus and hides the screen sharing indicators the recording itself causes. Draws nothing.",
+  "shell-version": ["50"]
+}

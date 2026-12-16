@@ -292,6 +292,11 @@ docker build --target windows-x86_64 -o dist/out .    # dist/out/synergy-middle.
 docker build --target windows-aarch64 -o dist/out .   # dist/out/synergy-middle.exe
 ```
 
+The demo at the top is filmed with `make demo-gif`: it builds the relay and
+records `docs/demo.gif` in a throwaway Ubuntu 26.04 GNOME container (light
+Yaru theme, Ubuntu Dock, the tray in the top bar) from `scripts/demo-gif/`,
+so every new take shows the same desktop.
+
 `linux` and `windows` still work as names of the x86_64 stages.
 `make docker-linux-aarch64` and the other `docker-*` targets of the `Makefile`
 run the same commands.

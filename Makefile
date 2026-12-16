@@ -19,7 +19,8 @@ DOCKER_TARGETS := docker-linux-x86_64 docker-linux-aarch64 \
 	docker-windows-x86_64 docker-windows-aarch64
 
 .PHONY: help build test check fmt run install release release-linux \
-	release-windows $(DOCKER_TARGETS) docker-linux docker-windows icons clean
+	release-windows $(DOCKER_TARGETS) docker-linux docker-windows icons \
+	demo-gif clean
 
 help:
 	@echo "usage: make [target] [ARGS=...] [TARGETS=...]"
@@ -45,6 +46,8 @@ help:
 	@echo "  docker-linux     same as docker-linux-x86_64"
 	@echo "  docker-windows   same as docker-windows-x86_64"
 	@echo "  icons            redraw contrib/synergy-middle.ico"
+	@echo "  demo-gif         build, then film docs/demo.gif in a throwaway"
+	@echo "                   Ubuntu 26.04 GNOME container (docker)"
 	@echo "  clean            cargo clean (dist/ is kept)"
 
 build:
@@ -96,6 +99,9 @@ docker-windows: docker-windows-x86_64
 
 icons:
 	$(CARGO) run --example make_icons -- contrib/synergy-middle.ico
+
+demo-gif: build
+	scripts/demo-gif/record.sh target/release/synergy-middle docs/demo.gif
 
 clean:
 	$(CARGO) clean

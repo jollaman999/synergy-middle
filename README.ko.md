@@ -262,6 +262,10 @@ docker build --target windows-x86_64 -o dist/out .    # dist/out/synergy-middle.
 docker build --target windows-aarch64 -o dist/out .   # dist/out/synergy-middle.exe
 ```
 
+맨 위의 데모는 `make demo-gif` 로 찍습니다. 중계기를 빌드한 뒤 `scripts/demo-gif/` 로
+버리는 Ubuntu 26.04 GNOME 컨테이너(밝은 Yaru 테마, Ubuntu Dock, 윗줄 트레이)에서
+`docs/demo.gif` 를 녹화하므로, 다시 찍어도 같은 데스크톱이 나옵니다.
+
 `linux` 와 `windows` 도 x86_64 단계의 이름으로 그대로 됩니다.
 `make docker-linux-aarch64` 같은 `Makefile` 의 `docker-*` 대상도 같은 명령을 돌립니다.
 
