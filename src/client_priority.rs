@@ -62,6 +62,20 @@ pub fn last_line() -> Option<String> {
         .map(str::to_string)
 }
 
+/// Told the client's process once it is found (Linux only).
+pub type Found = Box<dyn FnOnce(&Process) + Send>;
+
+/// Calls `found` with the process `peer` names, if it names one; until
+/// then `found` is kept for a later lookup.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn tell(found: &mut Option<Found>, peer: &Result<Peer, String>) {
+    if let Ok(Peer::Local(p)) = peer
+        && let Some(f) = found.take()
+    {
+        f(p);
+    }
+}
+
 /// Keeps the client of one connection raised while it lives.
 pub struct Watch {
     #[cfg(target_os = "linux")]
@@ -79,8 +93,10 @@ impl Drop for Watch {
 
 /// Raises the process at the other end of `client`, and on Windows this
 /// process. Returns at once; on Linux the work goes on in a thread of its
-/// own until the returned `Watch` is dropped.
-pub fn watch(client: &TcpStream) -> Watch {
+/// own until the returned `Watch` is dropped, and `found` is called there
+/// with the process once it is found, so the connection is looked up only
+/// once.
+pub fn watch(client: &TcpStream, found: Found) -> Watch {
     let ends = client
         .local_addr()
         .and_then(|ours| Ok((ours, client.peer_addr()?)));
@@ -96,10 +112,11 @@ pub fn watch(client: &TcpStream) -> Watch {
     };
     #[cfg(target_os = "linux")]
     return Watch {
-        id: linux::watch(ours, theirs),
+        id: linux::watch(ours, theirs, found),
     };
     #[cfg(not(target_os = "linux"))]
     {
+        drop(found);
         #[cfg(windows)]
         windows::raise(ours, theirs);
         #[cfg(not(windows))]
@@ -385,7 +402,9 @@ mod linux {
     use zbus::blocking::{Connection, Proxy, connection, proxy};
     use zbus::proxy::CacheProperties;
 
-    use super::{Client, EVERY, MAX_PER_WINDOW, RateLimit, Rtkit, WINDOW, log, parse_nice};
+    use super::{
+        Client, EVERY, Found, MAX_PER_WINDOW, RateLimit, Rtkit, WINDOW, log, parse_nice, tell,
+    };
     use crate::detect;
 
     const RTKIT: &str = "org.freedesktop.RealtimeKit1";
@@ -393,19 +412,19 @@ mod linux {
     const WAIT: Duration = Duration::from_secs(1);
 
     enum Cmd {
-        Add(u64, SocketAddr, SocketAddr),
+        Add(u64, SocketAddr, SocketAddr, Found),
         Remove(u64),
     }
 
     static NEXT_ID: AtomicU64 = AtomicU64::new(0);
 
-    pub fn watch(ours: SocketAddr, theirs: SocketAddr) -> Option<u64> {
+    pub fn watch(ours: SocketAddr, theirs: SocketAddr, found: Found) -> Option<u64> {
         let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
         let Some(w) = worker() else {
             log("client priority: unchanged (could not start its thread)".into());
             return None;
         };
-        w.send(Cmd::Add(id, ours, theirs)).ok()?;
+        w.send(Cmd::Add(id, ours, theirs, found)).ok()?;
         Some(id)
     }
 
@@ -430,14 +449,14 @@ mod linux {
     }
 
     fn run(rx: Receiver<Cmd>) {
-        let mut clients: BTreeMap<u64, Client> = BTreeMap::new();
+        let mut clients: BTreeMap<u64, (Client, Option<Found>)> = BTreeMap::new();
         let mut limit = RateLimit::new(MAX_PER_WINDOW, WINDOW);
         let mut bus = Bus::default();
         let mut next = Instant::now() + EVERY;
         loop {
             match rx.recv_timeout(next.saturating_duration_since(Instant::now())) {
-                Ok(Cmd::Add(id, ours, theirs)) => {
-                    let mut c = Client::new(ours, theirs);
+                Ok(Cmd::Add(id, ours, theirs, found)) => {
+                    let mut c = (Client::new(ours, theirs), Some(found));
                     step(&mut c, &mut limit, &mut bus);
                     clients.insert(id, c);
                 }
@@ -448,7 +467,7 @@ mod linux {
                 Err(RecvTimeoutError::Disconnected) => return,
             }
             if Instant::now() >= next {
-                for c in clients.values_mut().filter(|c| !c.left()) {
+                for c in clients.values_mut().filter(|c| !c.0.left()) {
                     step(c, &mut limit, &mut bus);
                 }
                 next = Instant::now() + EVERY;
@@ -456,8 +475,13 @@ mod linux {
         }
     }
 
-    fn step(c: &mut Client, limit: &mut RateLimit, bus: &mut Bus) {
-        if let Some(line) = c.step(Instant::now(), limit, bus, detect::peer, threads) {
+    fn step((c, found): &mut (Client, Option<Found>), limit: &mut RateLimit, bus: &mut Bus) {
+        let find = |ours, theirs| {
+            let peer = detect::peer(ours, theirs);
+            tell(found, &peer);
+            peer
+        };
+        if let Some(line) = c.step(Instant::now(), limit, bus, find, threads) {
             log(format!("client priority: {line}"));
         }
     }
@@ -715,6 +739,24 @@ mod tests {
 
     fn addr(s: &str) -> SocketAddr {
         s.parse().unwrap()
+    }
+
+    #[test]
+    fn the_found_process_is_told_once_and_only_when_local() {
+        let told = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let into = std::sync::Arc::clone(&told);
+        let mut found: Option<Found> = Some(Box::new(move |p: &Process| {
+            into.lock().unwrap().push(p.to_string())
+        }));
+        tell(&mut found, &Err("netlink failed".into()));
+        tell(&mut found, &Ok(Peer::Remote));
+        tell(&mut found, &Ok(Peer::OtherUser(1001)));
+        assert!(found.is_some(), "kept for a later lookup");
+        assert!(told.lock().unwrap().is_empty());
+        tell(&mut found, &Ok(Peer::Local(synergy())));
+        tell(&mut found, &Ok(Peer::Local(synergy())));
+        assert!(found.is_none());
+        assert_eq!(*told.lock().unwrap(), ["synergy-core[1234]"]);
     }
 
     fn synergy() -> Process {

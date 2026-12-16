@@ -223,6 +223,35 @@ mod linux {
         }
     }
 
+    /// The first process but `skip` that holds the socket `inode`. Stops
+    /// at the first one found and reads the name of that one only, unlike
+    /// `Procs::scan`, which looks at every socket of every process.
+    pub(super) fn holder(inode: u32, skip: u32) -> Option<Process> {
+        let dir = std::fs::read_dir("/proc").ok()?;
+        for e in dir.flatten() {
+            let Some(pid) = e.file_name().to_str().and_then(|s| s.parse::<u32>().ok()) else {
+                continue;
+            };
+            if pid == skip {
+                continue;
+            }
+            let Ok(fds) = std::fs::read_dir(e.path().join("fd")) else {
+                continue;
+            };
+            let held = fds.flatten().any(|fd| {
+                std::fs::read_link(fd.path())
+                    .is_ok_and(|l| socket_inode(l.as_os_str()) == Some(inode))
+            });
+            if held {
+                let name = std::fs::read_to_string(e.path().join("comm"))
+                    .map(|n| n.trim_end().to_string())
+                    .unwrap_or_default();
+                return Some(Process { pid, name });
+            }
+        }
+        None
+    }
+
     fn socket_inode(link: &OsStr) -> Option<u32> {
         link.to_str()?
             .strip_prefix("socket:[")?
@@ -270,15 +299,9 @@ mod linux {
         let me = std::process::id();
         let uid = std::fs::metadata("/proc/self").map_or(0, |m| m.uid());
         match peer_socket(ours, theirs, &tcp, uid) {
-            PeerSock::Mine(inode) => {
-                let procs = Procs::scan();
-                procs
-                    .owners(inode)
-                    .iter()
-                    .find(|&&p| p != me)
-                    .map(|&p| Peer::Local(procs.process(p)))
-                    .ok_or_else(|| format!("cannot find the process holding {theirs}"))
-            }
+            PeerSock::Mine(inode) => holder(inode, me)
+                .map(Peer::Local)
+                .ok_or_else(|| format!("cannot find the process holding {theirs}")),
             PeerSock::Other(uid) => Ok(Peer::OtherUser(uid)),
             PeerSock::Remote => Ok(Peer::Remote),
         }
@@ -789,6 +812,28 @@ mod linux {
             let far: SocketAddr = "192.0.2.5:40003".parse().unwrap();
             assert_eq!(peer(s.local_addr().unwrap(), far), Ok(Peer::Remote));
             drop(c);
+        }
+
+        #[test]
+        fn the_holder_of_a_socket_is_found_by_its_inode() {
+            let l = TcpListener::bind("127.0.0.1:0").unwrap();
+            let c = TcpStream::connect(l.local_addr().unwrap()).unwrap();
+            let me = std::process::id();
+            let comm = std::fs::read_to_string("/proc/self/comm").unwrap();
+            let ino = inode_of(c.as_raw_fd());
+            assert_eq!(
+                holder(ino, 0),
+                Some(Process {
+                    pid: me,
+                    name: comm.trim_end().to_string()
+                })
+            );
+            assert_eq!(
+                holder(ino, me),
+                None,
+                "the skipped process is not looked at"
+            );
+            assert_eq!(holder(0, 0), None, "no socket has inode 0");
         }
 
         #[test]

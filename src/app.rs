@@ -282,31 +282,6 @@ impl Shared {
     }
 }
 
-/// Looks up, in a thread of its own, the process at the other end of the
-/// client connection `id` and names it in the client list. Only Linux can
-/// tell; a client of another user or on another machine stays unnamed.
-fn name_client(shared: &Arc<Shared>, id: u64, client: &TcpStream) {
-    if !cfg!(target_os = "linux") {
-        return;
-    }
-    let Ok(ends) = client
-        .local_addr()
-        .and_then(|ours| Ok((ours, client.peer_addr()?)))
-    else {
-        return;
-    };
-    let shared = Arc::clone(shared);
-    thread::spawn(move || {
-        let Ok(crate::detect::Peer::Local(p)) = crate::detect::peer(ends.0, ends.1) else {
-            return;
-        };
-        if let Some((_, c)) = shared.clients().iter_mut().find(|(n, _)| *n == id) {
-            c.process = Some(p.to_string());
-        }
-        shared.changed();
-    });
-}
-
 fn serve_client(shared: &Arc<Shared>, client: TcpStream, listen: SocketAddr) {
     let peer = client
         .peer_addr()
@@ -332,10 +307,18 @@ fn serve_client(shared: &Arc<Shared>, client: TcpStream, listen: SocketAddr) {
     shared.unreachable.store(false, Ordering::Relaxed);
     shared.sessions.fetch_add(1, Ordering::Relaxed);
     let id = shared.add_client(peer.clone());
-    name_client(shared, id, &client);
     shared.changed();
     eprintln!("client {peer} connected to upstream {upstream} ({addr})");
-    let _priority = crate::client_priority::watch(&client);
+    let named = Arc::clone(shared);
+    let _priority = crate::client_priority::watch(
+        &client,
+        Box::new(move |p| {
+            if let Some((_, c)) = named.clients().iter_mut().find(|(n, _)| *n == id) {
+                c.process = Some(p.to_string());
+            }
+            named.changed();
+        }),
+    );
     match relay::serve_with(
         client,
         server,
