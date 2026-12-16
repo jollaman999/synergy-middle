@@ -648,10 +648,11 @@ impl SettingsApp {
         }
         ui.horizontal(|ui| {
             let can_save = self.can_save();
-            let mut save = egui::Button::new(t(Key::Save));
-            if can_save {
-                save = save.fill(ui.visuals().selection.bg_fill);
-            }
+            let save = if can_save {
+                filled_button(t(Key::Save), PRIMARY_FILL)
+            } else {
+                egui::Button::new(t(Key::Save))
+            };
             if ui
                 .add_enabled(can_save, save)
                 .on_hover_text("Ctrl+S")
@@ -929,6 +930,15 @@ pub(crate) fn ok_color(v: &egui::Visuals) -> egui::Color32 {
 
 /// Red of a button that removes something, with white text on it.
 pub(crate) const DANGER_FILL: egui::Color32 = egui::Color32::from_rgb(192, 28, 40);
+
+/// Blue of the button of the main action of a window, with white text on
+/// it.
+pub(crate) const PRIMARY_FILL: egui::Color32 = egui::Color32::from_rgb(26, 95, 180);
+
+/// A button with white `text` on `fill`: `PRIMARY_FILL` or `DANGER_FILL`.
+pub(crate) fn filled_button(text: &str, fill: egui::Color32) -> egui::Button<'static> {
+    egui::Button::new(egui::RichText::new(text).color(egui::Color32::WHITE)).fill(fill)
+}
 
 /// Red that reads on the light and the dark theme, for the text of a
 /// button that ends something.
@@ -1857,33 +1867,71 @@ mod tests {
         }
     }
 
-    #[test]
-    fn quitting_the_relay_is_written_in_red() {
-        fn walk(s: &egui::Shape, out: &mut Vec<(String, egui::Color32)>) {
+    /// The colour of each text and the fill of each rectangle the window
+    /// draws on the light theme, after it settled.
+    fn colors(app: &mut SettingsApp) -> (Vec<(String, egui::Color32)>, Vec<egui::Color32>) {
+        fn walk(
+            s: &egui::Shape,
+            texts: &mut Vec<(String, egui::Color32)>,
+            fills: &mut Vec<egui::Color32>,
+        ) {
             match s {
-                egui::Shape::Vec(v) => v.iter().for_each(|s| walk(s, out)),
-                egui::Shape::Text(t) => out.push((
+                egui::Shape::Vec(v) => v.iter().for_each(|s| walk(s, texts, fills)),
+                egui::Shape::Text(t) => texts.push((
                     t.galley.text().to_string(),
                     t.galley.job.sections[0].format.color,
                 )),
+                egui::Shape::Rect(r) => fills.push(r.fill),
                 _ => {}
             }
         }
-        let dir = temp_dir("quit-red");
-        let mut app = new_app(&dir.join("config.yaml")).with_quit_button();
         let window = Window::new();
         window.ctx.set_theme(egui::Theme::Light);
-        window.settle(&mut app);
+        window.settle(app);
         let input = egui::RawInput {
             screen_rect: Some(window.screen),
             ..Default::default()
         };
-        let mut full = window.ctx.run_ui(input, |ui| layout(&mut app, ui));
+        let mut full = window.ctx.run_ui(input, |ui| layout(app, ui));
         full.textures_delta.clear();
-        let mut texts = Vec::new();
+        let (mut texts, mut fills) = (Vec::new(), Vec::new());
         for c in &full.shapes {
-            walk(&c.shape, &mut texts);
+            walk(&c.shape, &mut texts, &mut fills);
         }
+        (texts, fills)
+    }
+
+    #[test]
+    fn white_on_the_button_fills_reads() {
+        for fill in [PRIMARY_FILL, DANGER_FILL] {
+            let ratio = contrast(egui::Color32::WHITE, fill);
+            assert!(ratio >= 4.5, "white on {fill:?} is {ratio:.2}:1");
+        }
+    }
+
+    #[test]
+    fn save_is_white_on_blue_only_while_it_can_save() {
+        let dir = temp_dir("save-blue");
+        let path = dir.join("config.yaml");
+        save_form(&path, &form(Mode::Fixed, 1000, 250, 2000)).unwrap();
+        let mut app = new_app(&path);
+        let (texts, fills) = colors(&mut app);
+        let save = texts.iter().find(|(t, _)| t == "Save").unwrap().1;
+        assert_ne!(save, egui::Color32::WHITE, "a disabled Save stays dim");
+        assert!(!fills.contains(&PRIMARY_FILL));
+
+        app.form_mut().polling_rate = 500;
+        let (texts, fills) = colors(&mut app);
+        let save = texts.iter().find(|(t, _)| t == "Save").unwrap().1;
+        assert_eq!(save, egui::Color32::WHITE);
+        assert!(fills.contains(&PRIMARY_FILL), "{fills:?}");
+    }
+
+    #[test]
+    fn quitting_the_relay_is_written_in_red() {
+        let dir = temp_dir("quit-red");
+        let mut app = new_app(&dir.join("config.yaml")).with_quit_button();
+        let (texts, _) = colors(&mut app);
         let color = |want: &str| {
             let found = texts.iter().find(|(t, _)| t == want);
             found.unwrap_or_else(|| panic!("{want:?} not drawn")).1

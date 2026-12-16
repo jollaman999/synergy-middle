@@ -438,12 +438,12 @@ impl SetupApp {
                         (true, false) => (Key::SetupInstallButton, false),
                         (true, true) => (Key::SetupUninstallButton, false),
                     };
-                    let button = if self.uninstall {
-                        let text = egui::RichText::new(t(label)).color(egui::Color32::WHITE);
-                        egui::Button::new(text).fill(settings_ui::DANGER_FILL)
+                    let fill = if self.uninstall {
+                        settings_ui::DANGER_FILL
                     } else {
-                        egui::Button::new(t(label)).fill(ui.visuals().selection.bg_fill)
+                        settings_ui::PRIMARY_FILL
                     };
+                    let button = settings_ui::filled_button(t(label), fill);
                     if ui.add(button).clicked() {
                         start = Some(elevated);
                     }
@@ -831,7 +831,7 @@ mod tests {
     }
 
     #[test]
-    fn uninstall_is_a_red_button() {
+    fn uninstall_is_red_and_install_blue() {
         let home = temp_home("red");
         let layout = layout_in(&home);
         std::fs::create_dir_all(layout.program.parent().unwrap()).unwrap();
@@ -843,7 +843,8 @@ mod tests {
         std::fs::remove_file(&layout.program).unwrap();
         let mut app = SetupApp::new(layout, Lang::En, None);
         let (text, fills) = drawn_colors(&mut app, "Install");
-        assert_ne!(text, Some(egui::Color32::WHITE));
+        assert_eq!(text, Some(egui::Color32::WHITE));
+        assert!(fills.contains(&settings_ui::PRIMARY_FILL), "{fills:?}");
         assert!(!fills.contains(&settings_ui::DANGER_FILL), "{fills:?}");
         std::fs::remove_dir_all(&home).unwrap();
     }
@@ -1010,6 +1011,9 @@ mod tests {
         assert_eq!(app.blocked(), [bin.clone()]);
         let shown = texts(&mut app);
         assert!(has(&shown, "Run as administrator"), "{shown:?}");
+        let (text, fills) = drawn_colors(&mut app, "Run as administrator");
+        assert_eq!(text, Some(egui::Color32::WHITE));
+        assert!(fills.contains(&settings_ui::PRIMARY_FILL), "{fills:?}");
         assert!(has(
             &shown,
             &format!(
