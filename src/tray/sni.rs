@@ -62,7 +62,7 @@ impl ksni::Tray for Item {
             .map(|&size| ksni::Icon {
                 width: size as i32,
                 height: size as i32,
-                data: icon::render(size, dot).argb_be(),
+                data: icon::cached(size, dot).argb_be(),
             })
             .collect()
     }

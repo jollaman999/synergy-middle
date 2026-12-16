@@ -304,7 +304,7 @@ fn tooltip(status: &TrayStatus) -> String {
 
 fn make_icon(status: &TrayStatus) -> Result<Icon, String> {
     let size = ICON_POINTS * ICON_SCALE;
-    let image = icon::render(size, icon::dot(status.state));
+    let image = icon::cached(size, icon::dot(status.state));
     Icon::from_rgba_with_scale(image.rgba_bytes(), size, size, f64::from(ICON_SCALE))
         .map_err(|e| e.to_string())
 }

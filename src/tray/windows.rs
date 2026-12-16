@@ -94,7 +94,7 @@ fn icon_size() -> u32 {
 
 fn make_icon(status: &TrayStatus) -> Result<Icon, String> {
     let size = icon_size();
-    let image = icon::render(size, icon::dot(status.state));
+    let image = icon::cached(size, icon::dot(status.state));
     Icon::from_rgba(image.rgba_bytes(), size, size).map_err(|e| e.to_string())
 }
 

@@ -4,6 +4,8 @@
 //! green while connected, otherwise why it is not. `contrib/synergy-middle.svg` has the same outline for
 //! launchers and menus.
 
+use std::sync::{Arc, Mutex};
+
 use super::State;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -185,6 +187,20 @@ pub fn render(size: u32, dot: Option<Rgb>) -> Image {
     Image { size, rgba }
 }
 
+/// `render(size, dot)`, drawn once and kept: the tray shows the same few
+/// images again on every update.
+pub fn cached(size: u32, dot: Option<Rgb>) -> Arc<Image> {
+    type Drawn = Vec<((u32, Option<Rgb>), Arc<Image>)>;
+    static DRAWN: Mutex<Drawn> = Mutex::new(Vec::new());
+    let mut drawn = DRAWN.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((_, image)) = drawn.iter().find(|(key, _)| *key == (size, dot)) {
+        return Arc::clone(image);
+    }
+    let image = Arc::new(render(size, dot));
+    drawn.push(((size, dot), Arc::clone(&image)));
+    image
+}
+
 /// A Windows .ico with the icon at every size in `sizes`, each stored as
 /// PNG, which Windows reads in icons since Vista.
 pub fn ico(sizes: &[u32]) -> Vec<u8> {
@@ -297,6 +313,22 @@ mod tests {
         let with_dot = render(64, Some(RED));
         let far = |img: &Image| at(img, 100.0, 140.0);
         assert_eq!(far(&plain), far(&with_dot), "the dot leaves the pointer");
+    }
+
+    #[test]
+    fn a_cached_icon_is_drawn_once_and_matches_a_fresh_one() {
+        for size in [16, 22, 24, 32, 48, 64] {
+            for dot in [None, Some(LIME), Some(GRAY), Some(AMBER), Some(RED)] {
+                let first = cached(size, dot);
+                assert_eq!(*first, render(size, dot), "{size} {dot:?}");
+                assert!(
+                    Arc::ptr_eq(&first, &cached(size, dot)),
+                    "{size} {dot:?} drawn again"
+                );
+            }
+        }
+        assert_ne!(*cached(32, Some(LIME)), *cached(32, Some(RED)));
+        assert_ne!(cached(32, None).size, cached(16, None).size);
     }
 
     #[test]
