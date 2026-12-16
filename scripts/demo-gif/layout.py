@@ -8,9 +8,9 @@ L = {
     "tray": (930, 16),
     "menu_settings": (860, 118),
     "menu_info": (852, 154),
-    "mode_combo": (255, 291),
-    "mode_adaptive": (200, 320),
+    "mode_combo": (255, 311),
+    "mode_adaptive": (200, 340),
     # Save and Close after adaptive mode added the min/max rows
-    "save": (31, 530),
-    "close": (88, 530),
+    "save": (31, 559),
+    "close": (88, 559),
 }
