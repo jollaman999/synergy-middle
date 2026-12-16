@@ -32,6 +32,11 @@ pub const POINTER: [(f32, f32); 7] = [
 pub const EDGE: f32 = 10.0;
 /// The state dot: centre x, centre y and radius. It has the same edge.
 pub const DOT: (f32, f32, f32) = (208.0, 208.0, 40.0);
+/// Without the dot (launchers, menus, window icons) the pointer is drawn
+/// this much further right. Its left side is straight and its weight sits
+/// at x = 102: moved by 26 it sits in the middle instead of leaning left.
+/// With the dot the two together are already centred.
+pub const PLAIN_SHIFT_X: f32 = 26.0;
 
 /// The edge never gets thinner than this many pixels, so small icons keep it.
 const MIN_EDGE_PX: f32 = 1.0;
@@ -150,7 +155,8 @@ pub fn render(size: u32, dot: Option<Rgb>) -> Image {
     // Moves the drawing by under half a pixel so the outer sides of the
     // straight edges, left and under the wing, fall on pixel boundaries.
     let snap = |at: f32| (at / scale).round() * scale - at;
-    let dx = snap(POINTER[0].0 - half_edge);
+    let shift = if dot.is_none() { PLAIN_SHIFT_X } else { 0.0 };
+    let dx = snap(POINTER[0].0 + shift - half_edge) + shift;
     let dy = snap(POINTER[6].1 + half_edge);
     let mut rgba = Vec::with_capacity((size * size) as usize);
     for py in 0..size {
@@ -226,22 +232,31 @@ mod tests {
             assert_eq!(img.pixel(size - 1, size - 1), [0, 0, 0, 0], "{size}");
         }
         let img = render(256, None);
+        // Drawn without the dot, the pointer sits PLAIN_SHIFT_X further right.
+        let plain = |x: f32, y: f32| at(&img, x + PLAIN_SHIFT_X, y);
         // Inside the pointer, near its widest part.
-        assert_eq!(at(&img, 100.0, 140.0), [255, 255, 255, 255]);
+        assert_eq!(plain(100.0, 140.0), [255, 255, 255, 255]);
         // On the left edge and on the underside of the wing.
-        assert_eq!(at(&img, 56.0, 100.0), [0, 0, 0, 255]);
-        assert_eq!(at(&img, 170.0, 152.0), [0, 0, 0, 255]);
-        // Right of the slanted edge, and where the dot would be.
-        assert_eq!(at(&img, 150.0, 60.0), [0, 0, 0, 0]);
+        assert_eq!(plain(56.0, 100.0), [0, 0, 0, 255]);
+        assert_eq!(plain(170.0, 152.0), [0, 0, 0, 255]);
+        // Left of the moved left edge, right of the slanted edge, and where
+        // the dot would be.
+        assert_eq!(plain(40.0, 100.0), [0, 0, 0, 0]);
+        assert_eq!(plain(150.0, 60.0), [0, 0, 0, 0]);
         assert_eq!(at(&img, 220.0, 210.0), [0, 0, 0, 0]);
     }
 
     #[test]
     fn small_icons_keep_a_whole_pixel_of_edge() {
-        // At 16 px the left edge at x = 56 is 3.5 px: one full black column.
+        // At 16 px the left edge (x = 56, moved to 82 without the dot) is
+        // 5.1 px: one full black column.
         let img = render(16, None);
+        assert_eq!(img.pixel(5, 8), [0, 0, 0, 255]);
+        assert_eq!(img.pixel(6, 8)[..3], [255, 255, 255]);
+        assert_eq!(img.pixel(4, 8), [0, 0, 0, 0]);
+        // With the dot the pointer stays where it was.
+        let img = render(16, Some(LIME));
         assert_eq!(img.pixel(3, 8), [0, 0, 0, 255]);
-        assert_eq!(img.pixel(4, 8)[..3], [255, 255, 255]);
         assert_eq!(img.pixel(2, 8), [0, 0, 0, 0]);
     }
 
