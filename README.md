@@ -69,8 +69,8 @@ Turning it off made the pointer speed the same at every polling rate.
 - Client to server: copied unchanged, apart from the clipboard (below).
 - A burst that arrives after a network stall collapses to its newest move, so
   the cursor jumps to where it should be instead of replaying the backlog.
-- Adaptive mode (the default on every system): every 25 ms the relay reads
-  the unread
+- Adaptive mode (the default on every system): every 25 ms while the cursor
+  moves, and once a second while it rests, the relay reads the unread
   bytes (Recv-Q) on the desktop's end of the client's input socket: the Wayland
   compositor's end of the libei socket, or without libei the X server's end of
   the client's X connection. Nothing has to be configured: the client is found

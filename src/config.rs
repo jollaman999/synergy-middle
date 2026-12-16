@@ -612,9 +612,10 @@ polling_rate: {rate}
 #   macOS, or when no such desktop is found, the relay asks the client for its
 #   screen info behind the moves instead (the server does not see it), and an
 #   answer {rtt_ms} ms or more late counts as moves piled up. One sample is taken every
-#   {tick_ms} ms, and every {samples} samples taken while the cursor moves ({verdict_s} s of
-#   steady motion) are judged; a resting cursor changes nothing. The rate may
-#   be any whole number of Hz between min_polling_rate and max_polling_rate.
+#   {tick_ms} ms while the cursor moves and every {idle_s} s while it rests, and every {samples}
+#   samples taken while the cursor moves ({verdict_s} s of steady motion) are judged; a
+#   resting cursor changes nothing. The rate may be any whole number of Hz
+#   between min_polling_rate and max_polling_rate.
 #   Moves piled up in {down_pct}% or more of the samples: the rate drops by {min_drop}% to
 #   {max_drop}%, more for a larger share (below {strong_pct}% only {busy_run} times in a row).
 #   No backlog at all: the rate rises by {raise_pct}%. After a drop it rises again
@@ -659,6 +660,7 @@ update: {update}
         listen = yaml_text(&s.listen.to_string()),
         rates = rates_list(),
         tick_ms = adapt::TICK.as_millis(),
+        idle_s = adapt::IDLE_TICK.as_secs(),
         rtt_ms = crate::roundtrip::RTT_BUSY.as_millis(),
         samples = adapt::VERDICT_SAMPLES,
         verdict_s = adapt::VERDICT_EVERY.as_secs_f64(),

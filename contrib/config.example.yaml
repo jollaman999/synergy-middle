@@ -27,9 +27,10 @@ polling_rate: 1000
 #   macOS, or when no such desktop is found, the relay asks the client for its
 #   screen info behind the moves instead (the server does not see it), and an
 #   answer 8 ms or more late counts as moves piled up. One sample is taken every
-#   25 ms, and every 40 samples taken while the cursor moves (1 s of
-#   steady motion) are judged; a resting cursor changes nothing. The rate may
-#   be any whole number of Hz between min_polling_rate and max_polling_rate.
+#   25 ms while the cursor moves and every 1 s while it rests, and every 40
+#   samples taken while the cursor moves (1 s of steady motion) are judged; a
+#   resting cursor changes nothing. The rate may be any whole number of Hz
+#   between min_polling_rate and max_polling_rate.
 #   Moves piled up in 10% or more of the samples: the rate drops by 10% to
 #   25%, more for a larger share (below 30% only 2 times in a row).
 #   No backlog at all: the rate rises by 10%. After a drop it rises again

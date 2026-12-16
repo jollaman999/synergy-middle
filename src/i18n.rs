@@ -835,14 +835,14 @@ texts! {
     /// `{tick_ms}`, `{verdict_s}`, `{min_drop}`, `{max_drop}`, `{raise}`:
     /// the numbers `adapt` uses.
     AdaptiveHelp => [
-        "On Linux it finds the Synergy client and the desktop it feeds by itself; on Windows and macOS it times the client's answers instead. Measures the backlog every {tick_ms} ms and decides after every {verdict_s} s of cursor motion: a backlog lowers the rate by {min_drop}-{max_drop}%, none raises it by {raise}%. Any whole Hz between min and max can be used.",
-        "Linux에서는 Synergy 클라이언트와 그 클라이언트가 입력을 넘기는 데스크톱을 스스로 찾고, Windows와 macOS에서는 클라이언트가 답하는 시간을 잽니다. {tick_ms} ms마다 밀린 입력을 재고, 커서가 {verdict_s}초 움직일 때마다 판단합니다. 밀림이 있으면 레이트를 {min_drop}-{max_drop}% 낮추고, 없으면 {raise}% 올립니다. 최소와 최대 사이의 정수 Hz는 모두 쓸 수 있습니다.",
-        "Linux では Synergy クライアントと、その入力を受け取るデスクトップを自動で見つけ、Windows と macOS ではクライアントの応答時間を測ります。{tick_ms} ms ごとに入力の滞留を測り、カーソルが {verdict_s} 秒動くたびに判定します。滞留があればレートを {min_drop}-{max_drop}% 下げ、なければ {raise}% 上げます。最小と最大の間の整数 Hz はどれでも使えます。",
-        "在 Linux 上自动找到 Synergy 客户端及其所驱动的桌面，在 Windows 和 macOS 上则测量客户端的应答时间。每 {tick_ms} ms 测量一次积压，光标每移动 {verdict_s} 秒判定一次：有积压则把回报率降低 {min_drop}-{max_drop}%，没有则提高 {raise}%。最低与最高之间的任意整数 Hz 都可使用。",
-        "在 Linux 上自動找到 Synergy 用戶端及其驅動的桌面，在 Windows 和 macOS 上則測量用戶端的回應時間。每 {tick_ms} ms 測量一次積壓，游標每移動 {verdict_s} 秒判定一次：有積壓就把回報率降低 {min_drop}-{max_drop}%，沒有則提高 {raise}%。最低與最高之間的任何整數 Hz 都可使用。",
-        "Unter Linux findet es den Synergy-Client und den Desktop, den er beliefert, selbst; unter Windows und macOS misst es stattdessen, wie schnell der Client antwortet. Misst den Rückstau alle {tick_ms} ms und entscheidet nach jeweils {verdict_s} s Cursorbewegung: Ein Rückstau senkt die Rate um {min_drop}-{max_drop} %, keiner hebt sie um {raise} %. Jeder ganze Hz-Wert zwischen Minimum und Maximum ist möglich.",
-        "Sous Linux, trouve seul le client Synergy et le bureau qu'il alimente ; sous Windows et macOS, mesure plutôt le temps de réponse du client. Mesure le retard toutes les {tick_ms} ms et décide après chaque {verdict_s} s de mouvement du curseur : un retard baisse le taux de {min_drop}-{max_drop} %, aucun le relève de {raise} %. Toute valeur entière en Hz entre le minimum et le maximum est possible.",
-        "En Linux encuentra por sí mismo el cliente Synergy y el escritorio al que alimenta; en Windows y macOS mide en su lugar cuánto tarda en responder el cliente. Mide la acumulación cada {tick_ms} ms y decide tras cada {verdict_s} s de movimiento del cursor: una acumulación baja la tasa un {min_drop}-{max_drop} %, ninguna la sube un {raise} %. Se puede usar cualquier valor entero de Hz entre el mínimo y el máximo.",
+        "On Linux it finds the Synergy client and the desktop it feeds by itself; on Windows and macOS it times the client's answers instead. Measures the backlog every {tick_ms} ms while the cursor moves (once a second while it rests) and decides after every {verdict_s} s of cursor motion: a backlog lowers the rate by {min_drop}-{max_drop}%, none raises it by {raise}%. Any whole Hz between min and max can be used.",
+        "Linux에서는 Synergy 클라이언트와 그 클라이언트가 입력을 넘기는 데스크톱을 스스로 찾고, Windows와 macOS에서는 클라이언트가 답하는 시간을 잽니다. 커서가 움직이는 동안 {tick_ms} ms마다(멈춰 있으면 1초마다) 밀린 입력을 재고, 커서가 {verdict_s}초 움직일 때마다 판단합니다. 밀림이 있으면 레이트를 {min_drop}-{max_drop}% 낮추고, 없으면 {raise}% 올립니다. 최소와 최대 사이의 정수 Hz는 모두 쓸 수 있습니다.",
+        "Linux では Synergy クライアントと、その入力を受け取るデスクトップを自動で見つけ、Windows と macOS ではクライアントの応答時間を測ります。カーソルが動いている間は {tick_ms} ms ごと（止まっている間は 1 秒ごと）に入力の滞留を測り、カーソルが {verdict_s} 秒動くたびに判定します。滞留があればレートを {min_drop}-{max_drop}% 下げ、なければ {raise}% 上げます。最小と最大の間の整数 Hz はどれでも使えます。",
+        "在 Linux 上自动找到 Synergy 客户端及其所驱动的桌面，在 Windows 和 macOS 上则测量客户端的应答时间。光标移动时每 {tick_ms} ms 测量一次积压（静止时每秒一次），光标每移动 {verdict_s} 秒判定一次：有积压则把回报率降低 {min_drop}-{max_drop}%，没有则提高 {raise}%。最低与最高之间的任意整数 Hz 都可使用。",
+        "在 Linux 上自動找到 Synergy 用戶端及其驅動的桌面，在 Windows 和 macOS 上則測量用戶端的回應時間。游標移動時每 {tick_ms} ms 測量一次積壓（靜止時每秒一次），游標每移動 {verdict_s} 秒判定一次：有積壓就把回報率降低 {min_drop}-{max_drop}%，沒有則提高 {raise}%。最低與最高之間的任何整數 Hz 都可使用。",
+        "Unter Linux findet es den Synergy-Client und den Desktop, den er beliefert, selbst; unter Windows und macOS misst es stattdessen, wie schnell der Client antwortet. Misst den Rückstau alle {tick_ms} ms, solange sich der Cursor bewegt (sonst einmal pro Sekunde), und entscheidet nach jeweils {verdict_s} s Cursorbewegung: Ein Rückstau senkt die Rate um {min_drop}-{max_drop} %, keiner hebt sie um {raise} %. Jeder ganze Hz-Wert zwischen Minimum und Maximum ist möglich.",
+        "Sous Linux, trouve seul le client Synergy et le bureau qu'il alimente ; sous Windows et macOS, mesure plutôt le temps de réponse du client. Mesure le retard toutes les {tick_ms} ms tant que le curseur bouge (une fois par seconde à l'arrêt) et décide après chaque {verdict_s} s de mouvement du curseur : un retard baisse le taux de {min_drop}-{max_drop} %, aucun le relève de {raise} %. Toute valeur entière en Hz entre le minimum et le maximum est possible.",
+        "En Linux encuentra por sí mismo el cliente Synergy y el escritorio al que alimenta; en Windows y macOS mide en su lugar cuánto tarda en responder el cliente. Mide la acumulación cada {tick_ms} ms mientras el cursor se mueve (una vez por segundo en reposo) y decide tras cada {verdict_s} s de movimiento del cursor: una acumulación baja la tasa un {min_drop}-{max_drop} %, ninguna la sube un {raise} %. Se puede usar cualquier valor entero de Hz entre el mínimo y el máximo.",
     ],
     FixedHelp => [
         "Always uses polling_rate.",
@@ -2006,7 +2006,7 @@ mod tests {
                 ]
             ),
             "Linux에서는 Synergy 클라이언트와 그 클라이언트가 입력을 넘기는 데스크톱을 스스로 찾고, \
-             Windows와 macOS에서는 클라이언트가 답하는 시간을 잽니다. 4 ms마다 밀린 입력을 재고, 커서가 0.5초 움직일 때마다 판단합니다. 밀림이 있으면 레이트를 \
+             Windows와 macOS에서는 클라이언트가 답하는 시간을 잽니다. 커서가 움직이는 동안 4 ms마다(멈춰 있으면 1초마다) 밀린 입력을 재고, 커서가 0.5초 움직일 때마다 판단합니다. 밀림이 있으면 레이트를 \
              5-30% 낮추고, 없으면 10% 올립니다. 최소와 최대 사이의 정수 Hz는 모두 쓸 수 있습니다."
         );
         assert_eq!(fill("{a} {b} {a}", &[("a", &1), ("b", &"x")]), "1 x 1");

@@ -24,7 +24,9 @@
 //! back and forth around the limit.
 //!
 //! One thread owns the rate. In fixed mode it only stores the rate it is
-//! given and waits for the next `Command`.
+//! given and waits for the next `Command`. While the cursor rests it samples
+//! every `IDLE_TICK` instead of every `TICK`, and goes back to `TICK` on the
+//! first sample that sees a move.
 
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
@@ -41,6 +43,11 @@ use crate::trace::{Event, TRACE};
 
 /// How often the backlog is sampled.
 pub const TICK: Duration = Duration::from_millis(25);
+/// Samples in a row without a move after which the backlog is sampled every
+/// `IDLE_TICK` instead.
+pub const IDLE_AFTER: u32 = 40;
+/// How often the backlog is sampled while the cursor rests.
+pub const IDLE_TICK: Duration = Duration::from_secs(1);
 /// Moving samples per verdict.
 pub const VERDICT_SAMPLES: u32 = 40;
 /// The shortest time between verdicts: `VERDICT_SAMPLES` of steady motion.
@@ -343,6 +350,35 @@ impl RateLog {
     }
 }
 
+/// How long the rate thread waits between samples: `TICK`, or `IDLE_TICK`
+/// once `IDLE_AFTER` samples in a row saw no move.
+#[derive(Debug, Default)]
+struct Pace {
+    still: u32,
+    idle: bool,
+}
+
+impl Pace {
+    /// Notes a sample; `moved` says whether moves arrived since the sample
+    /// before. Returns whether it counts as a moving sample: the first one
+    /// after an idle wait covers more than a `TICK`, so it does not, and the
+    /// next one comes a `TICK` later.
+    fn sampled(&mut self, moved: bool) -> bool {
+        let was_idle = self.idle;
+        if moved {
+            (self.still, self.idle) = (0, false);
+        } else {
+            self.still = self.still.saturating_add(1);
+            self.idle = self.still >= IDLE_AFTER;
+        }
+        moved && !was_idle
+    }
+
+    fn wait(&self) -> Duration {
+        if self.idle { IDLE_TICK } else { TICK }
+    }
+}
+
 /// When to look for the signal again. After a failed lookup it waits
 /// `REDISCOVER`. When a known socket stops being readable (the client
 /// reconnected) it looks again on the next tick, once; if that does not give
@@ -612,6 +648,7 @@ pub fn spawn(
         let mut last_moves = moves_in.load(Ordering::Relaxed);
         let mut sum = Summary::default();
         let mut rate_log = RateLog::default();
+        let mut pace = Pace::default();
         loop {
             let command = if running.is_some() {
                 rx.recv_timeout(next_tick.saturating_duration_since(Instant::now()))
@@ -635,6 +672,7 @@ pub fn spawn(
                     last_moves = moves_in.load(Ordering::Relaxed);
                     sum = Summary::default();
                     rate_log = RateLog::default();
+                    pace = Pace::default();
                     continue;
                 }
                 Ok(Command::Fixed(hz)) => {
@@ -654,6 +692,8 @@ pub fn spawn(
                         probe.stop();
                         *probe =
                             Probe::showing(listen, Arc::clone(&shown), Arc::clone(&probe_trips));
+                        pace = Pace::default();
+                        next_tick = next_tick.min(Instant::now() + TICK);
                     }
                     continue;
                 }
@@ -666,16 +706,15 @@ pub fn spawn(
             let Some((ctl, probe)) = running.as_mut() else {
                 continue;
             };
-            next_tick += TICK;
-            let now = Instant::now();
-            if next_tick < now {
-                next_tick = now + TICK;
-            }
-
             let backlog = probe.sample();
             let moves = moves_in.load(Ordering::Relaxed);
-            let moving = moves != last_moves;
+            let moving = pace.sampled(moves != last_moves);
             last_moves = moves;
+            next_tick += pace.wait();
+            let now = Instant::now();
+            if next_tick < now {
+                next_tick = now + pace.wait();
+            }
             TRACE.record(Instant::now(), Event::Sample { backlog, moving });
 
             let change = ctl.tick(moving, backlog);
@@ -1059,6 +1098,33 @@ mod tests {
                 .is_some(),
             "after a quiet spell a change is logged at once"
         );
+    }
+
+    #[test]
+    fn a_resting_cursor_is_sampled_seldom_until_it_moves() {
+        let mut p = Pace::default();
+        assert_eq!(p.wait(), TICK);
+        assert!(p.sampled(true));
+        for i in 1..IDLE_AFTER {
+            assert!(!p.sampled(false));
+            assert_eq!(p.wait(), TICK, "still {i}");
+        }
+        assert!(!p.sampled(false));
+        assert_eq!(p.wait(), IDLE_TICK);
+        assert!(!p.sampled(false));
+        assert_eq!(p.wait(), IDLE_TICK);
+        // The sample after an idle wait spans it: not a moving sample, but
+        // the next one is a `TICK` later and counts.
+        assert!(!p.sampled(true));
+        assert_eq!(p.wait(), TICK);
+        assert!(p.sampled(true));
+        assert_eq!(p.wait(), TICK);
+        // A pause shorter than `IDLE_AFTER` samples keeps the pace.
+        for _ in 1..IDLE_AFTER {
+            p.sampled(false);
+        }
+        assert!(p.sampled(true));
+        assert_eq!(p.wait(), TICK);
     }
 
     #[test]
