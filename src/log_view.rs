@@ -234,8 +234,8 @@ pub fn log_job(
 }
 
 /// Draws the log panel into `ui`, filling it: a title row with a Copy
-/// button, and below it the last `MAX_LINES` lines in a
-/// monospace font, each time stamp dimmed. The view follows new lines
+/// button, and below it, in a frame with the background of a text field,
+/// the last `MAX_LINES` lines in a monospace font, each time stamp dimmed. The view follows new lines
 /// while it is scrolled to the bottom and stays put while the user reads
 /// further up. Its texts are in `lang`; the log itself stays English.
 /// `path` is the log file to follow; `None` shows that there is no log.
@@ -275,9 +275,18 @@ pub fn show(ui: &mut egui::Ui, lang: Lang, path: Option<&Path>) {
         Some(t) if !t.found() => Some(Key::NoLogYet.text(lang).to_string()),
         Some(_) => None,
     };
+    ui.add_space(4.0);
+    let v = ui.visuals();
+    let frame = egui::Frame::new()
+        .fill(v.text_edit_bg_color())
+        .stroke(v.widgets.noninteractive.bg_stroke)
+        .corner_radius(v.widgets.noninteractive.corner_radius)
+        .inner_margin(egui::Margin::same(6));
     if let Some(m) = missing {
-        ui.weak(m);
-        ui.allocate_space(ui.available_size());
+        frame.show(ui, |ui| {
+            ui.weak(m);
+            ui.allocate_space(ui.available_size());
+        });
         return;
     }
     let mut layouter = |ui: &egui::Ui, buf: &dyn egui::TextBuffer, wrap_width: f32| {
@@ -291,18 +300,21 @@ pub fn show(ui: &mut egui::Ui, lang: Lang, path: Option<&Path>) {
         job.wrap.max_width = wrap_width;
         ui.fonts_mut(|f| f.layout_job(job))
     };
-    egui::ScrollArea::vertical()
-        .id_salt("log")
-        .auto_shrink(false)
-        .stick_to_bottom(true)
-        .show(ui, |ui| {
-            ui.add(
-                egui::TextEdit::multiline(&mut text.as_str())
-                    .font(egui::TextStyle::Monospace)
-                    .desired_width(f32::INFINITY)
-                    .layouter(&mut layouter),
-            );
-        });
+    frame.show(ui, |ui| {
+        egui::ScrollArea::vertical()
+            .id_salt("log")
+            .auto_shrink(false)
+            .stick_to_bottom(true)
+            .show(ui, |ui| {
+                ui.add(
+                    egui::TextEdit::multiline(&mut text.as_str())
+                        .font(egui::TextStyle::Monospace)
+                        .frame(egui::Frame::NONE)
+                        .desired_width(f32::INFINITY)
+                        .layouter(&mut layouter),
+                );
+            });
+    });
 }
 
 #[cfg(test)]
@@ -428,6 +440,90 @@ mod tests {
         append(&path, "back\n");
         assert!(t.read().unwrap());
         assert_eq!(*lines(&t).last().unwrap(), "back");
+    }
+
+    /// Draws the panel for the log at `path` in a window of 600 by 300
+    /// and gives the filled rectangles, the texts and the clip of each text.
+    fn draw(
+        path: Option<&Path>,
+    ) -> (
+        egui::Visuals,
+        Vec<egui::epaint::RectShape>,
+        Vec<(String, egui::Rect, egui::Rect)>,
+    ) {
+        fn walk(
+            s: &egui::Shape,
+            clip: egui::Rect,
+            rects: &mut Vec<egui::epaint::RectShape>,
+            texts: &mut Vec<(String, egui::Rect, egui::Rect)>,
+        ) {
+            match s {
+                egui::Shape::Vec(v) => v.iter().for_each(|s| walk(s, clip, rects, texts)),
+                egui::Shape::Rect(r) => rects.push(r.clone()),
+                egui::Shape::Text(t) => texts.push((
+                    t.galley.text().to_string(),
+                    t.galley.rect.translate(t.pos.to_vec2()),
+                    clip,
+                )),
+                _ => {}
+            }
+        }
+        let ctx = egui::Context::default();
+        ctx.set_theme(egui::Theme::Light);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(600.0, 300.0));
+        let (mut rects, mut texts) = (Vec::new(), Vec::new());
+        for _ in 0..3 {
+            let input = egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            };
+            let mut full = ctx.run_ui(input, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| show(ui, Lang::En, path));
+            });
+            full.textures_delta.clear();
+            rects.clear();
+            texts.clear();
+            for c in &full.shapes {
+                walk(&c.shape, c.clip_rect, &mut rects, &mut texts);
+            }
+        }
+        (
+            ctx.style_of(egui::Theme::Light).visuals.clone(),
+            rects,
+            texts,
+        )
+    }
+
+    #[test]
+    fn the_log_sits_in_a_frame_below_its_title() {
+        let dir = temp_dir("frame");
+        let path = dir.0.join("x.log");
+        append(&path, "first line\nsecond line\n");
+        for path in [Some(path.as_path()), None] {
+            let (v, rects, texts) = draw(path);
+            let copy = texts.iter().find(|(t, ..)| t == "Copy").expect("Copy").1;
+            let frame = rects
+                .iter()
+                .find(|r| r.fill == v.text_edit_bg_color() && r.stroke.width >= 1.0)
+                .unwrap_or_else(|| panic!("{path:?}: no frame in {rects:?}"))
+                .rect;
+            assert!(
+                frame.top() >= copy.bottom() + 4.0,
+                "{path:?}: frame at {frame:?}, Copy at {copy:?}"
+            );
+            let want = if path.is_some() {
+                "first line\nsecond line"
+            } else {
+                Key::NoLogFile.text(Lang::En)
+            };
+            let (_, rect, clip) = texts
+                .iter()
+                .find(|(t, ..)| t == want)
+                .unwrap_or_else(|| panic!("{want:?} not in {texts:?}"));
+            assert!(frame.contains_rect(*rect), "{rect:?} outside {frame:?}");
+            assert!(clip.contains_rect(rect.shrink(0.5)), "{rect:?} cut off");
+            assert!(rect.left() >= frame.left() + 6.0, "no margin: {rect:?}");
+        }
     }
 
     const STAMP: &str = "[2026-12-15T21:40:02.123] ";
