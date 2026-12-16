@@ -368,9 +368,10 @@ mod tee {
     use std::io::{self, Read, Write};
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
     use std::path::{Path, PathBuf};
-    use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Condvar, Mutex, mpsc};
     use std::thread::{self, JoinHandle};
+    use std::time::{Duration, Instant};
 
     use super::{LIMIT, Writer};
 
@@ -439,25 +440,128 @@ mod tee {
     /// whether it is to stop.
     const STOP_CHECK_MS: i32 = 250;
 
+    /// Most output held for where stderr went before while that takes
+    /// none (a terminal stopped with Ctrl-S, a pipe nobody reads). What
+    /// comes on top is left out there, and counted; the log file still
+    /// gets all of it.
+    const HELD_MAX: usize = 64 * 1024;
+
+    /// How long dropping the Tee waits for the output still on its way.
+    const DRAIN_WAIT: Duration = Duration::from_secs(1);
+
     /// Copies what is written to one file descriptor (stderr) to where it
     /// went before and to the log file. Dropping it points the descriptor
     /// back, copies what is still on the way and closes the file.
+    ///
+    /// Where it went before is written by a thread of its own, so when
+    /// that takes nothing, writers of stderr and the log file go on and
+    /// only that thread waits.
     pub struct Tee {
         stop: Arc<AtomicBool>,
-        thread: Option<JoinHandle<()>>,
+        threads: Vec<JoinHandle<()>>,
+        /// One message from each thread as it ends.
+        ended: mpsc::Receiver<()>,
         path: PathBuf,
     }
 
     /// Where the copying thread writes.
     struct Sink {
-        before: File,
+        before: Arc<File>,
+        held: Arc<Held>,
         log: Writer,
     }
 
     impl Sink {
         fn write(&mut self, chunk: &[u8]) {
-            let _ = self.before.write_all(chunk);
+            self.held.push(chunk);
             self.log.write(chunk);
+        }
+    }
+
+    /// Output on its way to where stderr went before.
+    #[derive(Default)]
+    struct Held {
+        queue: Mutex<Queue>,
+        changed: Condvar,
+    }
+
+    #[derive(Default)]
+    struct Queue {
+        out: Vec<u8>,
+        /// Bytes left out since the last note about it.
+        left_out: u64,
+        /// The last byte queued did not end a line.
+        mid_line: bool,
+        closed: bool,
+    }
+
+    impl Queue {
+        /// Says, on a line of its own, how much was left out.
+        fn note(&mut self) {
+            if self.mid_line {
+                self.out.push(b'\n');
+            }
+            let note = format!(
+                "log: left out {} bytes here while nothing read them; the log file has them\n",
+                self.left_out
+            );
+            self.out.extend_from_slice(note.as_bytes());
+            self.left_out = 0;
+            self.mid_line = false;
+        }
+    }
+
+    impl Held {
+        fn lock(&self) -> std::sync::MutexGuard<'_, Queue> {
+            self.queue.lock().unwrap_or_else(|e| e.into_inner())
+        }
+
+        /// Queues `chunk`, or counts it when too much is waiting already.
+        fn push(&self, chunk: &[u8]) {
+            if chunk.is_empty() {
+                return;
+            }
+            let mut q = self.lock();
+            // Once something was left out, the rest is too until the
+            // writing thread took what was queued, so the gaps and the
+            // notes about them stay few.
+            if q.out.len() + chunk.len() > HELD_MAX || (q.left_out > 0 && !q.out.is_empty()) {
+                q.left_out += chunk.len() as u64;
+                return;
+            }
+            if q.left_out > 0 {
+                q.note();
+            }
+            q.out.extend_from_slice(chunk);
+            q.mid_line = !chunk.ends_with(b"\n");
+            self.changed.notify_one();
+        }
+
+        /// Nothing more comes; what is queued is still written.
+        fn close(&self) {
+            self.lock().closed = true;
+            self.changed.notify_one();
+        }
+
+        /// Writes what is queued to `before` until closed and emptied.
+        fn pass_on(&self, before: &File) {
+            loop {
+                let out = {
+                    let mut q = self.lock();
+                    while q.out.is_empty() && !q.closed {
+                        q = self.changed.wait(q).unwrap_or_else(|e| e.into_inner());
+                    }
+                    if q.out.is_empty() && q.left_out > 0 {
+                        q.note();
+                    }
+                    if q.out.is_empty() {
+                        return;
+                    }
+                    std::mem::take(&mut q.out)
+                };
+                let mut before = before;
+                let _ = before.write_all(&out);
+            }
         }
     }
 
@@ -503,17 +607,30 @@ mod tee {
             // SAFETY: both were just made and nothing else owns them.
             let (read, write) =
                 unsafe { (File::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
+            let before = Arc::new(before);
+            let held = Arc::new(Held::default());
             let stop = Arc::new(AtomicBool::new(false));
-            let sink = Sink { before, log };
-            let thread = thread::Builder::new().name("log".into()).spawn({
-                let stop = Arc::clone(&stop);
-                move || copy(read, sink, target, &stop)
-            })?;
-            let tee = Tee {
-                stop,
-                thread: Some(thread),
+            let (end, ended) = mpsc::channel();
+            let mut tee = Tee {
+                stop: Arc::clone(&stop),
+                threads: Vec::new(),
+                ended,
                 path: path.to_path_buf(),
             };
+            tee.threads
+                .push(thread::Builder::new().name("log-out".into()).spawn({
+                    let (before, held, end) = (Arc::clone(&before), Arc::clone(&held), end.clone());
+                    move || {
+                        held.pass_on(&before);
+                        let _ = end.send(());
+                    }
+                })?);
+            let sink = Sink { before, held, log };
+            tee.threads
+                .push(thread::Builder::new().name("log".into()).spawn(move || {
+                    copy(read, sink, target, &stop);
+                    let _ = end.send(());
+                })?);
             // SAFETY: `target` is replaced by the write end, which children
             // started from now on inherit. `write` itself is closed below;
             // `target` keeps the pipe open.
@@ -533,11 +650,8 @@ mod tee {
     fn copy(mut read: File, mut sink: Sink, target: RawFd, stop: &AtomicBool) {
         let mut buf = [0u8; 8192];
         let fd = read.as_raw_fd();
-        loop {
+        while !stop.load(Ordering::Relaxed) {
             if !ready(fd, STOP_CHECK_MS) {
-                if stop.load(Ordering::Relaxed) {
-                    break;
-                }
                 continue;
             }
             match read.read(&mut buf) {
@@ -559,10 +673,25 @@ mod tee {
         sink.log.flush();
     }
 
+    impl Drop for Sink {
+        fn drop(&mut self) {
+            self.held.close();
+        }
+    }
+
     impl Drop for Tee {
+        /// Waits up to `DRAIN_WAIT` for the threads; one held up writing
+        /// where stderr went before is left to it.
         fn drop(&mut self) {
             self.stop.store(true, Ordering::Relaxed);
-            if let Some(t) = self.thread.take() {
+            let deadline = Instant::now() + DRAIN_WAIT;
+            for _ in 0..self.threads.len() {
+                let left = deadline.saturating_duration_since(Instant::now());
+                if self.ended.recv_timeout(left).is_err() {
+                    return;
+                }
+            }
+            for t in self.threads.drain(..) {
                 let _ = t.join();
             }
         }
@@ -800,6 +929,112 @@ mod tests {
         assert_eq!(
             unstamp(&std::fs::read_to_string(&log_path).unwrap()),
             "second\n"
+        );
+    }
+
+    /// Writes into `w` until the pipe is full, leaving it blocking again.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn fill(w: &std::io::PipeWriter) -> usize {
+        use std::io::Write;
+        use std::os::fd::AsRawFd;
+
+        unsafe extern "C" {
+            fn fcntl(fd: i32, cmd: i32, ...) -> i32;
+        }
+        const F_GETFL: i32 = 3;
+        const F_SETFL: i32 = 4;
+        #[cfg(target_os = "linux")]
+        const O_NONBLOCK: i32 = 0o4000;
+        #[cfg(target_os = "macos")]
+        const O_NONBLOCK: i32 = 4;
+
+        let fd = w.as_raw_fd();
+        // SAFETY: plain flag calls on a descriptor `w` keeps open.
+        let flags = unsafe { fcntl(fd, F_GETFL) };
+        assert_eq!(unsafe { fcntl(fd, F_SETFL, flags | O_NONBLOCK) }, 0);
+        let mut filled = 0;
+        let mut w = w;
+        while let Ok(n) = w.write(&[b'x'; 4096]) {
+            filled += n;
+        }
+        assert_eq!(unsafe { fcntl(fd, F_SETFL, flags) }, 0);
+        filled
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn output_nobody_reads_holds_up_neither_writers_nor_the_end() {
+        use std::io::{Read, Write};
+        use std::os::fd::AsRawFd;
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let dir = temp_dir("stuck-stderr");
+        let log_path = dir.0.join("x.log");
+        let (mut r, w) = std::io::pipe().unwrap();
+        let filled = fill(&w);
+
+        let tee = Tee::start(w.as_raw_fd(), &log_path, LIMIT).unwrap();
+        let mut writer = w.try_clone().unwrap();
+        let lines: Vec<String> = (0..20_000).map(|i| format!("line {i}\n")).collect();
+        let total: usize = lines.iter().map(String::len).sum();
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn({
+            let lines = lines.clone();
+            move || {
+                for line in &lines {
+                    writer.write_all(line.as_bytes()).unwrap();
+                }
+                tx.send(()).unwrap();
+            }
+        });
+        assert!(
+            rx.recv_timeout(Duration::from_secs(10)).is_ok(),
+            "writers held up by output nobody reads"
+        );
+        let t = Instant::now();
+        drop(tee);
+        assert!(t.elapsed() < Duration::from_secs(3), "{:?}", t.elapsed());
+        assert_eq!(
+            unstamp(&std::fs::read_to_string(&log_path).unwrap()),
+            lines.concat()
+        );
+
+        // Once read again, what was kept comes out, and a line tells how
+        // much was left out.
+        drop(w);
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let mut got = Vec::new();
+            let _ = r.read_to_end(&mut got);
+            let _ = tx.send(got);
+        });
+        let got = rx.recv_timeout(Duration::from_secs(10)).expect("read");
+        assert!(got[..filled].iter().all(|&b| b == b'x'));
+        let rest = String::from_utf8(got[filled..].to_vec()).unwrap();
+        let (mut kept, mut left_out, mut notes) = (rest.as_str(), 0, 0);
+        let mut text = String::new();
+        while let Some(at) = kept.find("log: left out ") {
+            let end = at + kept[at..].find('\n').unwrap() + 1;
+            let n: usize = kept[at + "log: left out ".len()..]
+                .split(' ')
+                .next()
+                .unwrap()
+                .parse()
+                .unwrap();
+            assert!(n > 0, "{}", &kept[at..end]);
+            left_out += n;
+            notes += 1;
+            text.push_str(&kept[..at]);
+            kept = &kept[end..];
+        }
+        text.push_str(kept);
+        assert!(notes > 0, "no note");
+        // A note that came in the middle of a line starts a line of its own.
+        assert!(
+            (total..=total + notes).contains(&(text.len() + left_out)),
+            "kept {} left out {left_out} of {total} in {notes} notes",
+            text.len()
         );
     }
 
