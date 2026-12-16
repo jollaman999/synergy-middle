@@ -243,13 +243,22 @@ fn surrogates_for_yaml(json: &str) -> String {
     out
 }
 
+/// How deep objects and arrays may nest in the release description. GitHub's
+/// is 4 deep (release, `assets`, an asset, its `uploader`); the YAML parser
+/// recurses once or more per level, and at 64 its stack stays far inside
+/// the update thread's.
+const MAX_DEPTH: usize = 64;
+
 /// Refuses `json` when it has outside its strings what YAML reads and JSON
 /// does not have: an anchor and its aliases (`&a`, `*a`, which the parser
 /// copies out, so a few hundred bytes can stand for billions of nodes), a
 /// tag, a single-quoted string, a comment or a bare word. Outside strings
 /// only white space, `{}[],:`, numbers, `true`, `false` and `null` are
 /// taken, each only where JSON has it, so every `"` that starts a string
-/// here starts one for the YAML parser too.
+/// here starts one for the YAML parser too. Everything is inside one
+/// `{...}` or `[...]`, `MAX_DEPTH` deep at most: the parser nests by
+/// recursion, and outside brackets indented keys nest it as deep as the
+/// text allows.
 fn only_json_outside_strings(json: &str) -> Result<(), String> {
     #[derive(PartialEq)]
     enum After {
@@ -262,12 +271,25 @@ fn only_json_outside_strings(json: &str) -> Result<(), String> {
     }
     let bad = |what: &str| Err(format!("release: {what} outside a string is not JSON"));
     let mut after = After::Start;
+    let mut depth = 0;
     let mut chars = json.char_indices().peekable();
     while let Some((i, c)) = chars.next() {
+        let blank = matches!(c, ' ' | '\t' | '\r' | '\n');
+        if depth == 0 && !blank && !matches!(c, '{' | '[') {
+            return bad(&format!("{c:?}"));
+        }
         match c {
-            ' ' | '\t' | '\r' | '\n' => {}
-            '{' | '[' if after == After::Start => {}
-            '}' | ']' => after = After::Value,
+            _ if blank => {}
+            '{' | '[' if after == After::Start => {
+                depth += 1;
+                if depth > MAX_DEPTH {
+                    return Err(format!("release: nested more than {MAX_DEPTH} deep"));
+                }
+            }
+            '}' | ']' => {
+                depth -= 1;
+                after = After::Value;
+            }
             ',' if after != After::Start => after = After::Start,
             ':' if after == After::Str => after = After::Start,
             '"' if after == After::Start => {
@@ -1455,7 +1477,7 @@ mod tests {
             ),
             (r#"{"tag_name": "v1.0.0", "assets": [1 "x]}"#, "'\"'"),
             (r#"{"tag_name": "v1.0.0", "assets": [], "x": - 1}"#, "\"-\""),
-            ("---\n{\"tag_name\": \"v1.0.0\", \"assets\": []}", "\"---\""),
+            ("---\n{\"tag_name\": \"v1.0.0\", \"assets\": []}", "'-'"),
         ] {
             match parse_release(text) {
                 Ok(_) => assert_eq!(what, "", "{text}"),
@@ -1464,6 +1486,38 @@ mod tests {
         }
         let ok = r#"{"tag_name":"v1.0.0","assets":[{"size":-1.5e+3,"x":null,"y":true,"z":false}],"a":{}}"#;
         assert!(parse_release(ok).is_ok());
+    }
+
+    #[test]
+    fn deep_nesting_is_refused() {
+        let nested = |depth: usize| {
+            let inner = depth - 1;
+            format!(
+                r#"{{"tag_name": "v1.0.0", "assets": [], "x": {}{}}}"#,
+                "[".repeat(inner),
+                "]".repeat(inner)
+            )
+        };
+        assert!(parse_release(&nested(MAX_DEPTH)).is_ok());
+        let err = parse_release(&nested(MAX_DEPTH + 1)).unwrap_err();
+        assert!(err.contains("nested more than 64"), "{err}");
+
+        let mut indented = String::from("\"tag_name\": \"v1.0.0\"\n\"assets\": []\n\"x\":\n");
+        for i in 1..100 {
+            indented += &format!("{}\"k\":\n", " ".repeat(i));
+        }
+        indented += &format!("{}1\n", " ".repeat(100));
+        let err = parse_release(&indented).unwrap_err();
+        assert!(err.contains("'\"'"), "{err}");
+        assert!(parse_release("{}\n{}").unwrap_err().contains("'{'"));
+        assert!(parse_release("{}}").unwrap_err().contains("'}'"));
+
+        let uploader = RELEASE.replace(
+            r#""size": 10,"#,
+            r#""size": 10, "uploader": {"login": "u", "id": 1},"#,
+        );
+        assert_ne!(uploader, RELEASE);
+        assert_eq!(parse_release(&uploader).unwrap().version, v(0, 4, 0));
     }
 
     fn sums_for(files: &[(&str, &[u8])]) -> String {
