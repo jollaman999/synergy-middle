@@ -1087,6 +1087,23 @@ pub fn forget_state() {
     }
 }
 
+/// True when the process that started this one runs this same program as
+/// another user (`parent_user` and `my_user` are their SIDs): the setup
+/// window of one user, run as administrator with the password of another.
+/// This one then has that other user's folders and registry, not the ones
+/// of the user at the window.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn started_for_other_user(
+    parent_runs_this: bool,
+    parent_user: Option<Vec<u8>>,
+    my_user: Option<Vec<u8>>,
+) -> bool {
+    match (parent_runs_this, parent_user, my_user) {
+        (true, Some(theirs), Some(mine)) => theirs != mine,
+        _ => false,
+    }
+}
+
 /// `--install`, `--uninstall` and `--uninstall --purge`: prints each step
 /// and exits with 0 when all went well, 1 otherwise. Run for the setup
 /// window as administrator, it leaves the relay that opened the window
@@ -1096,6 +1113,15 @@ pub fn cli(action: Action) -> ExitCode {
         eprintln!("no home folder: HOME (on Windows LOCALAPPDATA and APPDATA) is not set");
         return ExitCode::FAILURE;
     };
+    if sys::started_by_other_user() {
+        eprintln!(
+            "run as administrator by another user: {} would change that user's folders \
+             and registry. Approve with an administrator of this user, or sign in as \
+             the other user and run it there",
+            action.args().join(" ")
+        );
+        return ExitCode::FAILURE;
+    }
     let blocked = unwritable(&layout, action);
     if !blocked.is_empty() {
         let dirs: Vec<String> = blocked.iter().map(|d| d.display().to_string()).collect();
@@ -1250,6 +1276,12 @@ mod sys {
             .is_ok_and(|s| s.success())
     }
 
+    /// pkexec runs it as root on purpose, with the folders of the user
+    /// passed in (`placing_vars`).
+    pub fn started_by_other_user() -> bool {
+        false
+    }
+
     pub fn service_active() -> bool {
         systemctl(&["is-active", "--quiet", "synergy-middle"])
     }
@@ -1391,6 +1423,12 @@ mod sys {
             .filter(|&p| !spared.contains(&p) && runs(p))
             .collect();
         unix::stop(found, runs)
+    }
+
+    /// osascript runs it as root on purpose, with the folders of the user
+    /// passed in (`placing_vars`).
+    pub fn started_by_other_user() -> bool {
+        false
     }
 
     pub fn service_active() -> bool {
@@ -1552,7 +1590,10 @@ mod sys {
     use std::process::{Command, Stdio};
 
     use windows_sys::Win32::Foundation::{
-        CloseHandle, ERROR_FILE_NOT_FOUND, INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
+        CloseHandle, ERROR_FILE_NOT_FOUND, HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
+    };
+    use windows_sys::Win32::Security::{
+        GetLengthSid, GetTokenInformation, TOKEN_QUERY, TOKEN_USER, TokenUser,
     };
     use windows_sys::Win32::Storage::FileSystem::{MOVEFILE_DELAY_UNTIL_REBOOT, MoveFileExW};
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{
@@ -1564,9 +1605,9 @@ mod sys {
         RegCreateKeyExW, RegDeleteValueW, RegOpenKeyExW, RegSetValueExW,
     };
     use windows_sys::Win32::System::Threading::{
-        GetExitCodeProcess, INFINITE, OpenProcess, PROCESS_NAME_WIN32,
-        PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
-        QueryFullProcessImageNameW, TerminateProcess, WaitForSingleObject,
+        GetCurrentProcess, GetExitCodeProcess, INFINITE, OpenProcess, OpenProcessToken,
+        PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
+        PROCESS_TERMINATE, QueryFullProcessImageNameW, TerminateProcess, WaitForSingleObject,
     };
     use windows_sys::Win32::UI::Shell::{
         SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW,
@@ -1594,7 +1635,7 @@ mod sys {
     }
 
     /// The program of process `pid`, if it may be read.
-    fn image_of(handle: windows_sys::Win32::Foundation::HANDLE) -> Option<String> {
+    fn image_of(handle: HANDLE) -> Option<String> {
         let mut buf = vec![0u16; 32768];
         let mut len = buf.len() as u32;
         // SAFETY: `len` is the buffer's size in characters.
@@ -1675,6 +1716,64 @@ mod sys {
             unsafe { CloseHandle(h) };
         }
         stopped
+    }
+
+    /// The SID of the user process `h` runs as.
+    fn user_of(h: HANDLE) -> Option<Vec<u8>> {
+        let mut token: HANDLE = std::ptr::null_mut();
+        // SAFETY: `token` receives an open handle, closed below.
+        if unsafe { OpenProcessToken(h, TOKEN_QUERY, &mut token) } == 0 {
+            return None;
+        }
+        // A TOKEN_USER and the SID it points to; aligned for the pointer.
+        let mut buf = vec![0u64; 64];
+        let mut len = 0u32;
+        // SAFETY: the buffer holds the size given.
+        let ok = unsafe {
+            GetTokenInformation(
+                token,
+                TokenUser,
+                buf.as_mut_ptr().cast(),
+                (buf.len() * 8) as u32,
+                &mut len,
+            )
+        };
+        // SAFETY: opened above.
+        unsafe { CloseHandle(token) };
+        if ok == 0 {
+            return None;
+        }
+        // SAFETY: GetTokenInformation filled in a TOKEN_USER whose SID lies
+        // in the buffer, which lives until the copy is made.
+        unsafe {
+            let sid = (*buf.as_ptr().cast::<TOKEN_USER>()).User.Sid;
+            let n = GetLengthSid(sid) as usize;
+            Some(std::slice::from_raw_parts(sid.cast::<u8>(), n).to_vec())
+        }
+    }
+
+    /// True when the parent of this process, the setup window that ran it
+    /// as administrator, runs this program as another user.
+    pub fn started_by_other_user() -> bool {
+        let procs = processes();
+        let Some(parent) = parent_in(&procs, std::process::id()) else {
+            return false;
+        };
+        // SAFETY: the handle is closed below.
+        let h = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, parent) };
+        if h.is_null() {
+            return false;
+        }
+        let runs_this = match (image_of(h), std::env::current_exe()) {
+            (Some(p), Ok(exe)) => p.to_lowercase() == exe.display().to_string().to_lowercase(),
+            _ => false,
+        };
+        let theirs = user_of(h);
+        // SAFETY: opened above.
+        unsafe { CloseHandle(h) };
+        // SAFETY: a pseudo handle for this process that needs no closing.
+        let mine = user_of(unsafe { GetCurrentProcess() });
+        super::started_for_other_user(runs_this, theirs, mine)
     }
 
     pub fn service_active() -> bool {
@@ -1868,6 +1967,9 @@ mod sys {
     }
     pub fn stop(_: &Path, _: Option<u32>) -> Vec<u32> {
         Vec::new()
+    }
+    pub fn started_by_other_user() -> bool {
+        false
     }
     pub fn service_active() -> bool {
         false
@@ -2601,6 +2703,21 @@ mod tests {
         let parent = |pid: u32| (pid == me).then_some(7);
         assert_eq!(spared(Some(8), parent), [7, me, 8]);
         assert_eq!(spared(None, |_| None), [me]);
+    }
+
+    #[test]
+    fn a_window_of_another_user_is_refused() {
+        let alice = || Some(vec![1, 5, 21, 1]);
+        let bob = || Some(vec![1, 5, 21, 2]);
+        assert!(started_for_other_user(true, alice(), bob()));
+        assert!(!started_for_other_user(true, alice(), alice()));
+        assert!(
+            !started_for_other_user(false, alice(), bob()),
+            "a shell of another user is not the window"
+        );
+        assert!(!started_for_other_user(true, None, bob()), "cannot tell");
+        assert!(!started_for_other_user(true, alice(), None), "cannot tell");
+        assert!(!sys::started_by_other_user(), "not from a window here");
     }
 
     #[cfg(target_os = "linux")]
