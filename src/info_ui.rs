@@ -454,7 +454,7 @@ pub fn native_options() -> eframe::NativeOptions {
 
 /// The language while no relay runs: `language` in `config`, else the
 /// system's.
-fn fallback_language(config: Option<&Path>) -> Lang {
+pub(crate) fn fallback_language(config: Option<&Path>) -> Lang {
     config
         .filter(|p| p.exists())
         .and_then(|p| config::load(p).ok())

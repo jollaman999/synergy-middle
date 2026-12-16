@@ -1,0 +1,752 @@
+//! The install and uninstall window (`--setup`): shows what will be
+//! written or removed and where, then does it with `setup::run`.
+//!
+//! Like the other windows it is a process of its own, one at a time
+//! (`LOCK` in the state folder). It installs when the program is not
+//! installed and uninstalls when it is. When a folder cannot be written in,
+//! it offers to run the same action as administrator.
+//!
+//! The relay that opens it passes its process id in `RELAY_PID_ENV`; the
+//! window leaves that process running on uninstall and tells it through its
+//! exit status what to do next: `INSTALLED_EXIT` starts the installed
+//! program in its place, `UNINSTALLED_EXIT` quits.
+
+use std::path::PathBuf;
+use std::process::ExitCode;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::time::Duration;
+
+use eframe::egui;
+
+use crate::config;
+use crate::i18n::{Key, Lang, fill};
+use crate::i18n_font;
+use crate::info_ui;
+use crate::instance::{self, Hold};
+use crate::settings_ui;
+use crate::setup::{self, Action, Elevated, Layout, Outcome, Row};
+
+/// The command line option that opens the window.
+pub const FLAG: &str = "--setup";
+
+/// The application name eframe runs the window under. The title bar shows
+/// the install or uninstall title in the window's language.
+pub const TITLE: &str = "synergy-middle setup";
+
+/// Held by the open window, in the state folder.
+pub const LOCK: &str = instance::SETUP;
+
+/// The window's inner size; what does not fit scrolls.
+pub const WINDOW_SIZE: [f32; 2] = [640.0, 460.0];
+
+/// Set by the relay on the window it opens, to its own process id.
+pub const RELAY_PID_ENV: &str = "SYNERGY_MIDDLE_RELAY_PID";
+
+/// The exit status after an install: the relay that opened the window
+/// starts the installed program in its place (when it is not that one).
+pub const INSTALLED_EXIT: u8 = 4;
+/// The exit status after an uninstall: the relay that opened the window
+/// quits.
+pub const UNINSTALLED_EXIT: u8 = 5;
+
+/// How often the window looks whether the work is done.
+const POLL_EVERY: Duration = Duration::from_millis(100);
+
+/// The relay that opened this window, from `RELAY_PID_ENV`.
+pub fn relay_pid() -> Option<u32> {
+    std::env::var(RELAY_PID_ENV).ok()?.parse().ok()
+}
+
+/// How an action ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Finished {
+    Ran(Outcome),
+    /// Run again as administrator.
+    Elevated(Result<Elevated, String>),
+}
+
+impl Finished {
+    pub fn ok(&self) -> bool {
+        match self {
+            Finished::Ran(o) => o.ok(),
+            Finished::Elevated(Ok(e)) => e.code == Some(0),
+            Finished::Elevated(Err(_)) => false,
+        }
+    }
+}
+
+enum Phase {
+    Ready,
+    Working(Receiver<Finished>),
+    Done(Finished),
+}
+
+pub struct SetupApp {
+    layout: Layout,
+    uninstall: bool,
+    purge: bool,
+    /// The relay that opened the window.
+    relay: Option<u32>,
+    /// The relay restarts from the installed program after an install.
+    restarts: bool,
+    rows: Vec<Row>,
+    /// Folders the action cannot write in without administrator rights.
+    blocked: Vec<PathBuf>,
+    phase: Phase,
+    /// The language when no font for another is found: the config file's,
+    /// or the system's.
+    wanted: Lang,
+    lang: Lang,
+    fonts_for: Option<Lang>,
+    styled: bool,
+    /// What the window exits with, set once the action is done.
+    exit: Arc<AtomicU8>,
+}
+
+impl SetupApp {
+    /// A window for `layout`, in `lang`, opened by the relay `relay`. It
+    /// uninstalls when the program is installed, else installs.
+    pub fn new(layout: Layout, lang: Lang, relay: Option<u32>) -> Self {
+        let uninstall = layout.is_installed();
+        let restarts = relay.is_some()
+            && !uninstall
+            && std::env::current_exe().is_ok_and(|e| !setup::same_file(&e, &layout.program));
+        let mut app = SetupApp {
+            layout,
+            uninstall,
+            purge: false,
+            relay,
+            restarts,
+            rows: Vec::new(),
+            blocked: Vec::new(),
+            phase: Phase::Ready,
+            wanted: lang,
+            lang: Lang::En,
+            fonts_for: None,
+            styled: false,
+            exit: Arc::new(AtomicU8::new(0)),
+        };
+        app.refresh();
+        app
+    }
+
+    pub fn action(&self) -> Action {
+        if self.uninstall {
+            Action::Uninstall { purge: self.purge }
+        } else {
+            Action::Install
+        }
+    }
+
+    /// What will be done and whether it needs an administrator, again.
+    fn refresh(&mut self) {
+        self.rows = setup::plan(&self.layout, self.action());
+        self.blocked = setup::unwritable(&self.layout, self.action());
+    }
+
+    pub fn set_purge(&mut self, purge: bool) {
+        self.purge = purge;
+        self.refresh();
+    }
+
+    pub fn lang(&self) -> Lang {
+        self.lang
+    }
+
+    pub fn rows(&self) -> &[Row] {
+        &self.rows
+    }
+
+    pub fn blocked(&self) -> &[PathBuf] {
+        &self.blocked
+    }
+
+    /// Takes the end of the action: the window shows it and exits so that
+    /// the relay follows.
+    pub fn finish(&mut self, finished: Finished) {
+        let code = match (&self.relay, finished.ok(), self.uninstall) {
+            (Some(_), true, false) => INSTALLED_EXIT,
+            (Some(_), true, true) => UNINSTALLED_EXIT,
+            _ => 0,
+        };
+        self.exit.store(code, Ordering::Relaxed);
+        self.phase = Phase::Done(finished);
+    }
+
+    /// The exit status the window has now.
+    pub fn exit_status(&self) -> u8 {
+        self.exit.load(Ordering::Relaxed)
+    }
+
+    /// Runs the action in a thread of its own; `elevated` runs it as
+    /// administrator.
+    fn start(&mut self, elevated: bool) {
+        let (tx, rx) = mpsc::channel();
+        let layout = self.layout.clone();
+        let action = self.action();
+        let keep = self.relay;
+        std::thread::spawn(move || {
+            let finished = if elevated {
+                Finished::Elevated(setup::elevate(action))
+            } else {
+                Finished::Ran(setup::run(&layout, action, keep))
+            };
+            let _ = tx.send(finished);
+        });
+        self.phase = Phase::Working(rx);
+    }
+
+    fn poll(&mut self) {
+        let Phase::Working(rx) = &self.phase else {
+            return;
+        };
+        match rx.try_recv() {
+            Ok(f) => self.finish(f),
+            Err(TryRecvError::Empty) => {}
+            Err(TryRecvError::Disconnected) => self.finish(Finished::Ran(Outcome {
+                done: Vec::new(),
+                error: Some("the work ended without a result".into()),
+            })),
+        }
+    }
+
+    fn title(&self) -> Key {
+        if self.uninstall {
+            Key::SetupUninstallTitle
+        } else {
+            Key::SetupInstallTitle
+        }
+    }
+
+    fn follow_language(&mut self, ctx: &egui::Context) {
+        if self.fonts_for == Some(self.wanted) {
+            return;
+        }
+        let got = i18n_font::install_fonts(ctx, self.wanted);
+        self.fonts_for = Some(self.wanted);
+        self.lang = got.shown;
+        ctx.send_viewport_cmd(egui::ViewportCommand::Title(
+            self.title().text(self.lang).to_string(),
+        ));
+        ctx.request_repaint();
+    }
+
+    /// The value of a row: the config file gets a note.
+    fn target(&self, row: &Row) -> String {
+        if row.what != Key::SetupConfig {
+            return row.target.clone();
+        }
+        let note = match (self.uninstall, self.purge) {
+            (false, _) => Key::SetupCreatedIfMissing,
+            (true, false) => Key::SetupKept,
+            (true, true) => return row.target.clone(),
+        };
+        format!("{} {}", row.target, note.text(self.lang))
+    }
+
+    fn draw(&mut self, ui: &mut egui::Ui) {
+        let lang = self.lang;
+        let t = |k: Key| k.text(lang);
+        ui.heading(t(self.title()));
+        ui.add_space(6.0);
+        ui.add(
+            egui::Label::new(t(if self.uninstall {
+                Key::SetupUninstallIntro
+            } else {
+                Key::SetupInstallIntro
+            }))
+            .wrap(),
+        );
+        ui.add_space(4.0);
+        egui::Frame::group(ui.style())
+            .inner_margin(egui::Margin::symmetric(12, 8))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                egui::Grid::new("setup-rows")
+                    .num_columns(2)
+                    .spacing([14.0, 6.0])
+                    .show(ui, |ui| {
+                        for row in &self.rows {
+                            ui.label(egui::RichText::new(t(row.what)).strong());
+                            ui.add(egui::Label::new(self.target(row)).wrap());
+                            ui.end_row();
+                        }
+                    });
+            });
+        let ready = matches!(self.phase, Phase::Ready);
+        if self.uninstall && (self.layout.config.exists() || self.purge) {
+            let mut purge = self.purge;
+            if ui
+                .add_enabled(ready, egui::Checkbox::new(&mut purge, t(Key::SetupPurge)))
+                .changed()
+            {
+                self.set_purge(purge);
+            }
+        }
+        if let Phase::Done(f) = &self.phase {
+            let f = f.clone();
+            ui.add_space(8.0);
+            self.draw_done(ui, &f);
+        }
+    }
+
+    /// What the relay does once the window closes, after the action went
+    /// well.
+    fn note(&self) -> Option<Key> {
+        if self.relay.is_none() {
+            None
+        } else if self.uninstall {
+            Some(Key::SetupQuitNote)
+        } else if self.restarts {
+            Some(Key::SetupRestartNote)
+        } else {
+            None
+        }
+    }
+
+    /// The buttons, kept in view below the rest; before them what stands
+    /// in the way.
+    fn draw_buttons(&mut self, ui: &mut egui::Ui) {
+        let lang = self.lang;
+        let t = |k: Key| k.text(lang);
+        ui.add_space(6.0);
+        let ready = matches!(self.phase, Phase::Ready);
+        if ready && !self.blocked.is_empty() {
+            let paths: Vec<String> = self
+                .blocked
+                .iter()
+                .map(|p| p.display().to_string())
+                .collect();
+            let warn = ui.visuals().warn_fg_color;
+            ui.add(
+                egui::Label::new(
+                    egui::RichText::new(fill(
+                        t(Key::SetupNeedsAdmin),
+                        &[("paths", &paths.join(", "))],
+                    ))
+                    .color(warn),
+                )
+                .wrap(),
+            );
+            ui.add_space(4.0);
+        }
+        let mut start = None;
+        ui.horizontal(|ui| {
+            match &self.phase {
+                Phase::Ready => {
+                    let (label, elevated) = match (self.blocked.is_empty(), self.uninstall) {
+                        (false, _) => (Key::SetupRunAsAdmin, true),
+                        (true, false) => (Key::SetupInstallButton, false),
+                        (true, true) => (Key::SetupUninstallButton, false),
+                    };
+                    let button = egui::Button::new(t(label)).fill(ui.visuals().selection.bg_fill);
+                    if ui.add(button).clicked() {
+                        start = Some(elevated);
+                    }
+                }
+                Phase::Working(_) => {
+                    ui.spinner();
+                    ui.label(t(Key::SetupWorking));
+                    return;
+                }
+                Phase::Done(_) => {}
+            }
+            if ui.button(t(Key::Close)).on_hover_text("Esc").clicked() {
+                ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+        });
+        ui.add_space(6.0);
+        if let Some(elevated) = start {
+            self.start(elevated);
+        }
+    }
+
+    fn draw_done(&mut self, ui: &mut egui::Ui, finished: &Finished) {
+        let lang = self.lang;
+        let t = |k: Key| k.text(lang);
+        let ok_key = if self.uninstall {
+            Key::SetupUninstalled
+        } else {
+            Key::SetupInstalled
+        };
+        let (lines, error, code): (Vec<String>, Option<String>, Option<String>) = match finished {
+            Finished::Ran(o) => (
+                o.done.iter().map(|d| d.text(lang)).collect(),
+                o.error.clone(),
+                None,
+            ),
+            Finished::Elevated(Ok(e)) => (
+                e.output.lines().map(str::to_string).collect(),
+                None,
+                Some(e.code.map_or_else(|| "-".to_string(), |c| c.to_string())),
+            ),
+            Finished::Elevated(Err(e)) => (Vec::new(), Some(e.clone()), None),
+        };
+        match (&error, finished.ok()) {
+            (Some(e), _) => {
+                ui.colored_label(
+                    ui.visuals().error_fg_color,
+                    fill(t(Key::SetupFailed), &[("error", e)]),
+                );
+            }
+            (None, true) => {
+                ui.label(egui::RichText::new(t(ok_key)).strong());
+                if let Some(k) = self.note() {
+                    ui.add(egui::Label::new(t(k)).wrap());
+                }
+            }
+            (None, false) => {}
+        }
+        if let Some(code) = code {
+            ui.label(fill(t(Key::SetupAdminExit), &[("code", &code)]));
+        }
+        if !lines.is_empty() {
+            egui::Frame::group(ui.style())
+                .inner_margin(egui::Margin::symmetric(12, 8))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    for line in &lines {
+                        ui.add(egui::Label::new(egui::RichText::new(line).small()).wrap());
+                    }
+                });
+        }
+    }
+}
+
+/// Lays out the whole window in `ui`. Esc closes it, except while the
+/// action runs.
+pub fn layout(app: &mut SetupApp, ui: &mut egui::Ui) {
+    if !app.styled {
+        settings_ui::style(ui.ctx());
+        #[cfg(target_os = "linux")]
+        settings_ui::system_theme::follow(ui.ctx().clone());
+        app.styled = true;
+        ui.ctx().request_repaint();
+    }
+    app.follow_language(ui.ctx());
+    app.poll();
+    if matches!(app.phase, Phase::Working(_)) {
+        ui.ctx().request_repaint_after(POLL_EVERY);
+    } else if ui
+        .ctx()
+        .input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+    {
+        ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+    }
+    egui::Panel::bottom("setup-buttons").show(ui, |ui| app.draw_buttons(ui));
+    egui::CentralPanel::default().show(ui, |ui| {
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show(ui, |ui| app.draw(ui));
+    });
+}
+
+impl eframe::App for SetupApp {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        layout(self, ui);
+    }
+}
+
+pub fn native_options() -> eframe::NativeOptions {
+    eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_title(TITLE)
+            .with_inner_size(WINDOW_SIZE)
+            .with_icon(settings_ui::window_icon()),
+        ..Default::default()
+    }
+}
+
+/// Opens the window and returns when it closes, with `INSTALLED_EXIT` or
+/// `UNINSTALLED_EXIT` when the action was done for the relay that opened
+/// it. While another such window is open it exits at once with 0.
+pub fn run() -> ExitCode {
+    let _instance = match instance::hold_named(LOCK) {
+        Hold::Held(f) => Some(f),
+        Hold::Taken => {
+            eprintln!(
+                "the setup window is already open (another one holds {}); exiting",
+                instance::shown(LOCK)
+            );
+            return ExitCode::SUCCESS;
+        }
+        Hold::Unknown(e) => {
+            eprintln!("cannot tell whether the setup window is already open ({e}); opening");
+            None
+        }
+    };
+    let Some(layout) = Layout::current() else {
+        eprintln!("no home folder: HOME (on Windows LOCALAPPDATA and APPDATA) is not set");
+        return ExitCode::FAILURE;
+    };
+    let lang = info_ui::fallback_language(config::default_path().as_deref());
+    let relay = relay_pid();
+    // As the other windows do: GNOME draws no frame around Wayland
+    // windows, so there the window opens through Xwayland.
+    let wayland = std::env::var_os("WAYLAND_DISPLAY");
+    let x11 = std::env::var_os("DISPLAY").is_some_and(|d| !d.is_empty());
+    let desktop = std::env::var("XDG_CURRENT_DESKTOP").ok();
+    let via_x11 = cfg!(target_os = "linux")
+        && wayland.is_some()
+        && settings_ui::prefer_x11(desktop.as_deref(), x11);
+    if via_x11 {
+        // SAFETY: no other thread exists yet in this process.
+        unsafe { std::env::remove_var("WAYLAND_DISPLAY") };
+    }
+    let mut result = open(&layout, lang, relay);
+    if let (Err(e), true) = (&result, via_x11) {
+        eprintln!("cannot open the setup window through X11 ({e}), trying Wayland");
+        if let Some(w) = &wayland {
+            // SAFETY: the failed window left no threads behind that read the environment.
+            unsafe { std::env::set_var("WAYLAND_DISPLAY", w) };
+        }
+        result = open(&layout, lang, relay);
+    }
+    match result {
+        Ok(code) => ExitCode::from(code),
+        Err(e) => {
+            eprintln!("cannot open the setup window: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn open(layout: &Layout, lang: Lang, relay: Option<u32>) -> Result<u8, String> {
+    let app = SetupApp::new(layout.clone(), lang, relay);
+    let exit = Arc::clone(&app.exit);
+    eframe::run_native(TITLE, native_options(), Box::new(|_| Ok(Box::new(app))))
+        .map(|()| exit.load(Ordering::Relaxed))
+        .map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::setup::{Done, Os};
+    use std::path::Path;
+
+    fn temp_home(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "synergy-middle-setup-ui-{}-{name}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn layout_in(home: &Path) -> Layout {
+        let home = home.as_os_str().to_owned();
+        Layout::of(Os::Linux, move |k| (k == "HOME").then(|| home.clone())).unwrap()
+    }
+
+    /// The texts the window draws after it settled, without a screen.
+    fn texts(app: &mut SetupApp) -> Vec<String> {
+        fn walk(s: &egui::Shape, out: &mut Vec<String>) {
+            match s {
+                egui::Shape::Vec(v) => v.iter().for_each(|s| walk(s, out)),
+                egui::Shape::Text(t) => out.push(t.galley.text().to_string()),
+                _ => {}
+            }
+        }
+        let ctx = egui::Context::default();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, WINDOW_SIZE.into());
+        let mut out = Vec::new();
+        for _ in 0..3 {
+            let input = egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            };
+            let mut full = ctx.run_ui(input, |ui| layout(app, ui));
+            full.textures_delta.clear();
+            out.clear();
+            for c in &full.shapes {
+                walk(&c.shape, &mut out);
+            }
+        }
+        out
+    }
+
+    fn has(texts: &[String], want: &str) -> bool {
+        let one = |t: &str| t.split_whitespace().collect::<Vec<_>>().join(" ");
+        texts.iter().any(|t| one(t) == one(want))
+    }
+
+    #[test]
+    fn install_window_lists_where_everything_goes() {
+        let home = temp_home("install");
+        let layout = layout_in(&home);
+        let mut app = SetupApp::new(layout.clone(), Lang::En, None);
+        assert_eq!(app.action(), Action::Install);
+        assert!(app.blocked().is_empty(), "{:?}", app.blocked());
+        let shown = texts(&mut app);
+        for want in [
+            "Install synergy-middle",
+            "Program",
+            "Start at login",
+            "Menu entry",
+            "Icon",
+            "Config file",
+            "Install",
+            "Close",
+        ] {
+            assert!(has(&shown, want), "{want:?} not in {shown:?}");
+        }
+        assert!(has(&shown, &layout.program.display().to_string()));
+        assert!(has(
+            &shown,
+            &format!(
+                "{} (created only if it does not exist)",
+                layout.config.display()
+            )
+        ));
+        assert!(!has(&shown, "Also delete the config file"));
+        assert!(!has(&shown, "Run as administrator"));
+        std::fs::remove_dir_all(&home).unwrap();
+    }
+
+    #[test]
+    fn uninstall_window_offers_to_delete_the_config_too() {
+        let home = temp_home("uninstall");
+        let layout = layout_in(&home);
+        std::fs::create_dir_all(layout.program.parent().unwrap()).unwrap();
+        std::fs::write(&layout.program, "x").unwrap();
+        std::fs::create_dir_all(layout.config.parent().unwrap()).unwrap();
+        std::fs::write(&layout.config, "upstream: a:1\n").unwrap();
+        let mut app = SetupApp::new(layout.clone(), Lang::En, Some(1));
+        assert_eq!(app.action(), Action::Uninstall { purge: false });
+        let shown = texts(&mut app);
+        for want in [
+            "Uninstall synergy-middle",
+            "Also delete the config file",
+            "Uninstall",
+        ] {
+            assert!(has(&shown, want), "{want:?} not in {shown:?}");
+        }
+        let config = layout.config.display().to_string();
+        assert!(has(&shown, &format!("{config} (kept)")));
+        app.set_purge(true);
+        assert_eq!(app.action(), Action::Uninstall { purge: true });
+        assert!(has(&texts(&mut app), &config));
+        std::fs::remove_dir_all(&home).unwrap();
+    }
+
+    #[test]
+    fn the_exit_status_tells_the_relay_what_to_do() {
+        let home = temp_home("exit");
+        let layout = layout_in(&home);
+        let ok = || {
+            Finished::Ran(Outcome {
+                done: vec![Done::Created(PathBuf::from("/x"))],
+                error: None,
+            })
+        };
+        let failed = Finished::Ran(Outcome {
+            done: Vec::new(),
+            error: Some("cannot write /x: denied".into()),
+        });
+
+        let mut app = SetupApp::new(layout.clone(), Lang::En, Some(1));
+        assert_eq!(app.exit_status(), 0, "nothing done yet");
+        app.finish(failed.clone());
+        assert_eq!(app.exit_status(), 0);
+        let shown = texts(&mut app);
+        assert!(has(&shown, "Failed: cannot write /x: denied"), "{shown:?}");
+        app.finish(ok());
+        assert_eq!(app.exit_status(), INSTALLED_EXIT);
+        let shown = texts(&mut app);
+        assert!(has(&shown, "Installed."), "{shown:?}");
+        assert!(has(&shown, "created /x"), "{shown:?}");
+        assert!(has(
+            &shown,
+            "When this window closes, synergy-middle restarts from the installed program."
+        ));
+        assert!(has(&shown, "Close") && !has(&shown, "Install"));
+
+        let mut alone = SetupApp::new(layout.clone(), Lang::En, None);
+        alone.finish(ok());
+        assert_eq!(alone.exit_status(), 0, "no relay to tell");
+
+        std::fs::create_dir_all(layout.program.parent().unwrap()).unwrap();
+        std::fs::write(&layout.program, "x").unwrap();
+        let mut un = SetupApp::new(layout.clone(), Lang::En, Some(1));
+        un.finish(Finished::Elevated(Ok(Elevated {
+            code: Some(0),
+            output: "removed /y\n".into(),
+        })));
+        assert_eq!(un.exit_status(), UNINSTALLED_EXIT);
+        let shown = texts(&mut un);
+        assert!(has(&shown, "removed /y"), "{shown:?}");
+        assert!(has(
+            &shown,
+            "When this window closes, synergy-middle quits."
+        ));
+        assert!(has(
+            &shown,
+            "The run as administrator ended with exit code 0."
+        ));
+        un.finish(Finished::Elevated(Ok(Elevated {
+            code: Some(1),
+            output: String::new(),
+        })));
+        assert_eq!(un.exit_status(), 0);
+        un.finish(Finished::Elevated(Err("cancelled".into())));
+        assert_eq!(un.exit_status(), 0);
+        std::fs::remove_dir_all(&home).unwrap();
+    }
+
+    #[test]
+    fn a_folder_that_cannot_be_written_asks_for_an_administrator() {
+        let home = temp_home("blocked");
+        let layout = layout_in(&home);
+        let bin = layout.program.parent().unwrap().to_path_buf();
+        std::fs::create_dir_all(&bin).unwrap();
+        set_mode(&bin, 0o555);
+        if std::fs::write(bin.join("probe"), "").is_ok() {
+            // Root, or a system without modes: nothing is blocked there.
+            set_mode(&bin, 0o755);
+            std::fs::remove_dir_all(&home).unwrap();
+            return;
+        }
+        let mut app = SetupApp::new(layout.clone(), Lang::En, None);
+        assert_eq!(app.blocked(), [bin.clone()]);
+        let shown = texts(&mut app);
+        assert!(has(&shown, "Run as administrator"), "{shown:?}");
+        assert!(has(
+            &shown,
+            &format!(
+                "Cannot write in {}. Run it as administrator to go on.",
+                bin.display()
+            )
+        ));
+        set_mode(&bin, 0o755);
+        std::fs::remove_dir_all(&home).unwrap();
+    }
+
+    #[cfg(unix)]
+    fn set_mode(p: &Path, mode: u32) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(p, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    #[cfg(not(unix))]
+    fn set_mode(_: &Path, _: u32) {}
+
+    #[test]
+    fn every_language_draws_the_window() {
+        let home = temp_home("langs");
+        let layout = layout_in(&home);
+        for lang in Lang::ALL {
+            let mut app = SetupApp::new(layout.clone(), lang, None);
+            let shown = texts(&mut app);
+            let want = app.lang();
+            assert!(
+                has(&shown, Key::SetupInstallTitle.text(want)),
+                "{lang:?}: {shown:?}"
+            );
+        }
+        std::fs::remove_dir_all(&home).unwrap();
+    }
+}

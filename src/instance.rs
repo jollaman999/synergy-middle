@@ -1,7 +1,7 @@
-//! One relay, one settings window and one info window at a time: each
-//! holds an exclusive lock on a file in the state folder while it runs,
-//! `instance.lock` for the relay, `settings.lock` and `info.lock` for the
-//! windows. The system lets go of the
+//! One relay, one settings window, one info window and one setup window
+//! at a time: each holds an exclusive lock on a file in the state folder
+//! while it runs, `instance.lock` for the relay, `settings.lock`,
+//! `info.lock` and `setup.lock` for the windows. The system lets go of the
 //! lock when the process ends, however it ends, so nothing is left behind
 //! after a crash or a kill.
 
@@ -14,6 +14,8 @@ pub const RELAY: &str = "instance.lock";
 pub const SETTINGS: &str = "settings.lock";
 /// Held by the open info window.
 pub const INFO: &str = "info.lock";
+/// Held by the open install or uninstall window.
+pub const SETUP: &str = "setup.lock";
 
 /// `name` in the state folder (`trace::default_dir`).
 pub fn path(name: &str) -> Option<PathBuf> {

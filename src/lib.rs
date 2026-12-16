@@ -20,6 +20,8 @@ pub mod resample;
 pub mod roundtrip;
 pub mod rt;
 pub mod settings_ui;
+pub mod setup;
+pub mod setup_ui;
 pub mod status_file;
 pub mod synergy_clip;
 pub mod trace;

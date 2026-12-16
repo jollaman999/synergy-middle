@@ -84,6 +84,7 @@ fn status(state: State) -> TrayStatus {
         clipboard: None,
         lang: Lang::En,
         update: Default::default(),
+        installed: false,
     }
 }
 

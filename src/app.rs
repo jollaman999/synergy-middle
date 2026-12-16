@@ -26,6 +26,8 @@ use crate::instance::{self, Hold};
 use crate::relay;
 use crate::roundtrip::RoundTrips;
 use crate::settings_ui;
+use crate::setup;
+use crate::setup_ui;
 use crate::status_file::{self, Snapshot};
 use crate::trace::{self, TRACE};
 use crate::tray::{self, State, TrayAction, TrayStatus};
@@ -717,6 +719,8 @@ struct Relay {
     /// it again. While set, `error` says why.
     retry_listen: Option<(SocketAddr, Instant)>,
     updater: Updater,
+    /// The program is installed for this user, as last looked.
+    installed: bool,
 }
 
 impl Relay {
@@ -900,6 +904,7 @@ impl Relay {
             clipboard: self.shared.clip.as_ref().map(Hub::state),
             lang: self.lang,
             update: self.updater.status(),
+            installed: self.installed,
         }
     }
 
@@ -1151,14 +1156,75 @@ impl Drop for InfoWindow {
     }
 }
 
+/// The install and uninstall window started from the tray. It is left
+/// open when the relay quits: it may be removing the relay's files.
+struct SetupWindow {
+    child: Option<Child>,
+}
+
+impl SetupWindow {
+    fn open(&mut self) {
+        if let Some(c) = self.child.as_mut()
+            && matches!(c.try_wait(), Ok(None))
+        {
+            return;
+        }
+        let exe = match std::env::current_exe() {
+            Ok(e) => e,
+            Err(e) => {
+                eprintln!("setup: cannot find this program: {e}");
+                return;
+            }
+        };
+        let mut cmd = Command::new(exe);
+        cmd.arg(setup_ui::FLAG)
+            .env(setup_ui::RELAY_PID_ENV, std::process::id().to_string());
+        // Its own process group: launchd ends the whole group of the relay
+        // it started when the window unloads the LaunchAgent.
+        #[cfg(unix)]
+        std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
+        match cmd.spawn() {
+            Ok(c) => self.child = Some(c),
+            Err(e) => eprintln!("setup: cannot open the window: {e}"),
+        }
+    }
+
+    /// The window's exit status once it closed, once.
+    fn ended(&mut self) -> Option<u8> {
+        let c = self.child.as_mut()?;
+        match c.try_wait() {
+            Ok(Some(status)) => {
+                self.child = None;
+                status.code().and_then(|c| u8::try_from(c).ok())
+            }
+            _ => None,
+        }
+    }
+}
+
+/// What the relay does once its loop ended.
+#[derive(Debug, PartialEq)]
+enum Next {
+    Exit,
+    /// Start this program in its place: an update or an install put it there.
+    Start(PathBuf),
+    /// Uninstalled: remove the logs and state it wrote meanwhile.
+    Forget,
+}
+
 /// Runs the relay until Quit is chosen. Errors before it is listening end
-/// it with 2 (settings) or 1 (cannot listen). Once an update is in place the
-/// new binary takes over (see `update::restart`).
+/// it with 2 (settings) or 1 (cannot listen). Once an update is in place, or
+/// the program was installed from the tray, the installed binary takes over
+/// (see `update::restart`); once it was uninstalled the relay ends.
 pub fn run(opts: Options) -> ExitCode {
-    let (code, installed) = serve(opts);
-    match installed {
-        Some(exe) => update::restart(&exe),
-        None => code,
+    let (code, next) = serve(opts);
+    match next {
+        Next::Start(exe) => update::restart(&exe),
+        Next::Forget => {
+            setup::forget_state();
+            code
+        }
+        Next::Exit => code,
     }
 }
 
@@ -1171,9 +1237,8 @@ fn hold_relay(after_update: bool) -> Hold {
     }
 }
 
-/// The relay until it ends, and the binary to start when it ended for an
-/// update.
-fn serve(opts: Options) -> (ExitCode, Option<PathBuf>) {
+/// The relay until it ends, and what to do then.
+fn serve(opts: Options) -> (ExitCode, Next) {
     let started = Started::now();
     #[cfg(windows)]
     let log = console::Log::early();
@@ -1186,7 +1251,7 @@ fn serve(opts: Options) -> (ExitCode, Option<PathBuf>) {
         Ok(f) => f,
         Err(e) => {
             eprintln!("{e}");
-            return (ExitCode::from(2), None);
+            return (ExitCode::from(2), Next::Exit);
         }
     };
     let source = match &path {
@@ -1197,7 +1262,7 @@ fn serve(opts: Options) -> (ExitCode, Option<PathBuf>) {
         Ok(s) => s,
         Err(e) => {
             eprintln!("invalid settings ({source}): {e}");
-            return (ExitCode::from(2), None);
+            return (ExitCode::from(2), Next::Exit);
         }
     };
     if let Some(w) = watch.as_mut() {
@@ -1211,7 +1276,7 @@ fn serve(opts: Options) -> (ExitCode, Option<PathBuf>) {
                 "synergy-middle is already running (another one holds {}); exiting",
                 instance::shown(instance::RELAY)
             );
-            return (ExitCode::SUCCESS, None);
+            return (ExitCode::SUCCESS, Next::Exit);
         }
         Hold::Unknown(e) => {
             eprintln!("cannot tell whether synergy-middle is already running ({e}); starting");
@@ -1230,7 +1295,7 @@ fn serve(opts: Options) -> (ExitCode, Option<PathBuf>) {
         Ok(l) => l,
         Err(e) => {
             eprintln!("cannot listen on {}: {e}", cfg.listen);
-            return (ExitCode::FAILURE, None);
+            return (ExitCode::FAILURE, Next::Exit);
         }
     };
     #[cfg(windows)]
@@ -1277,7 +1342,7 @@ fn serve(opts: Options) -> (ExitCode, Option<PathBuf>) {
     if let Some(p) = &opts.trace
         && !start_trace(p)
     {
-        return (ExitCode::FAILURE, None);
+        return (ExitCode::FAILURE, Next::Exit);
     }
 
     let interval_us = Arc::new(AtomicU64::new(config::interval_us(cfg.polling_rate)));
@@ -1311,7 +1376,7 @@ fn serve(opts: Options) -> (ExitCode, Option<PathBuf>) {
         Ok(l) => l,
         Err(e) => {
             eprintln!("cannot listen: {e}");
-            return (ExitCode::FAILURE, None);
+            return (ExitCode::FAILURE, Next::Exit);
         }
     };
     let mut window = SettingsWindow {
@@ -1319,6 +1384,7 @@ fn serve(opts: Options) -> (ExitCode, Option<PathBuf>) {
         child: None,
     };
     let mut info = InfoWindow { child: None };
+    let mut setup_window = SetupWindow { child: None };
     let (client, update_url) = update::Client::from_env();
     let wake = events.clone();
     let updater = Updater::new(
@@ -1342,12 +1408,13 @@ fn serve(opts: Options) -> (ExitCode, Option<PathBuf>) {
         error: None,
         retry_listen: None,
         updater,
+        installed: setup::is_installed(),
     };
 
     let mut shown = relay.status();
     let mut tray = opts.tray.then(|| start_tray(&shown, events));
 
-    let mut installed = None;
+    let mut next = Next::Exit;
     let mut next_poll = Instant::now() + WATCH_EVERY;
     loop {
         match rx.recv_timeout(next_poll.saturating_duration_since(Instant::now())) {
@@ -1360,6 +1427,7 @@ fn serve(opts: Options) -> (ExitCode, Option<PathBuf>) {
                 }
             }
             Ok(Event::Tray(TrayAction::InstallUpdate)) => relay.updater.install(),
+            Ok(Event::Tray(TrayAction::OpenSetup)) => setup_window.open(),
             Ok(Event::Tray(TrayAction::Quit)) => {
                 eprintln!("quit from the tray");
                 break;
@@ -1383,8 +1451,25 @@ fn serve(opts: Options) -> (ExitCode, Option<PathBuf>) {
             }
             if let Some(exe) = relay.updater.poll(Instant::now()) {
                 eprintln!("update: in place, starting {}", exe.display());
-                installed = Some(exe);
+                next = Next::Start(exe);
                 break;
+            }
+            relay.installed = setup::is_installed();
+            match setup_window.ended() {
+                Some(setup_ui::INSTALLED_EXIT) => {
+                    if let Some(exe) = setup::other_installed_program() {
+                        eprintln!("setup: installed, starting {}", exe.display());
+                        next = Next::Start(exe);
+                        break;
+                    }
+                    eprintln!("setup: installed");
+                }
+                Some(setup_ui::UNINSTALLED_EXIT) => {
+                    eprintln!("setup: uninstalled, quitting");
+                    next = Next::Forget;
+                    break;
+                }
+                _ => {}
             }
         }
         let status = relay.status();
@@ -1406,7 +1491,7 @@ fn serve(opts: Options) -> (ExitCode, Option<PathBuf>) {
     if let Some(ended) = TRACE.stop() {
         eprintln!("{ended}");
     }
-    (ExitCode::SUCCESS, installed)
+    (ExitCode::SUCCESS, next)
 }
 
 #[cfg(test)]

@@ -8,6 +8,8 @@ use synergy_middle::config::{self, RawConfig};
 use synergy_middle::i18n;
 use synergy_middle::info_ui;
 use synergy_middle::settings_ui;
+use synergy_middle::setup::{self, Action};
+use synergy_middle::setup_ui;
 use synergy_middle::tray;
 use synergy_middle::update::{self, Policy};
 
@@ -46,6 +48,14 @@ Rates are in Hz: 125, 250, 500, 1000, 2000, 4000 or 8000.
   --settings                 open the settings window
   --info                     open the info window: version and what the
                              running relay is doing
+  --setup                    open the window that installs synergy-middle
+                             for this user, or uninstalls it when installed
+  --install                  install it for this user: the program, start
+                             at login, the menu entry and a config file if
+                             there is none (the places install.sh,
+                             install.ps1 and install-mac.sh use)
+  --uninstall [--purge]      stop and remove it; the config file stays
+                             unless --purge is given
   --version                  print the version
   --help                     print this help";
 
@@ -57,6 +67,10 @@ struct Args {
     info: bool,
     no_tray: bool,
     trace: Option<PathBuf>,
+    setup: bool,
+    install: bool,
+    uninstall: bool,
+    purge: bool,
     /// Hidden: given by the relay that installed an update to the one it
     /// starts.
     after_update: bool,
@@ -113,6 +127,10 @@ fn parse_args(argv: impl IntoIterator<Item = String>) -> Result<Args, Exit> {
             "--no-tray" => out.no_tray = true,
             "--settings" => out.settings = true,
             "--info" => out.info = true,
+            setup_ui::FLAG => out.setup = true,
+            setup::INSTALL_FLAG => out.install = true,
+            setup::UNINSTALL_FLAG => out.uninstall = true,
+            setup::PURGE_FLAG => out.purge = true,
             "-V" | "--version" => return Err(Exit::Version),
             "-h" | "--help" => return Err(Exit::Help),
             _ => return Err(Exit::Usage(format!("unknown option {flag}"))),
@@ -122,6 +140,26 @@ fn parse_args(argv: impl IntoIterator<Item = String>) -> Result<Args, Exit> {
         return Err(Exit::Usage(
             "--settings and --info open different windows: give one".into(),
         ));
+    }
+    if out.purge && !out.uninstall {
+        return Err(Exit::Usage("--purge goes with --uninstall".into()));
+    }
+    let own = [
+        (out.setup, setup_ui::FLAG),
+        (out.install, setup::INSTALL_FLAG),
+        (out.uninstall, setup::UNINSTALL_FLAG),
+    ];
+    if let Some((_, flag)) = own.iter().find(|(given, _)| *given) {
+        let alone = Args {
+            setup: out.setup,
+            install: out.install,
+            uninstall: out.uninstall,
+            purge: out.purge,
+            ..Args::default()
+        };
+        if out != alone || own.iter().filter(|(given, _)| *given).count() > 1 {
+            return Err(Exit::Usage(format!("{flag} takes no other options")));
+        }
     }
     Ok(out)
 }
@@ -155,6 +193,15 @@ fn main() -> ExitCode {
     }
     if args.info {
         return info_ui::run(args.config.or_else(config::default_path).as_deref());
+    }
+    if args.setup {
+        return setup_ui::run();
+    }
+    if args.install {
+        return setup::cli(Action::Install);
+    }
+    if args.uninstall {
+        return setup::cli(Action::Uninstall { purge: args.purge });
     }
     let opts = Options {
         cli: args.cli,
@@ -230,6 +277,7 @@ mod tests {
                 no_tray: true,
                 trace: Some(PathBuf::from("t.tsv")),
                 after_update: true,
+                ..Args::default()
             }
         );
         assert!(parse(&["--settings"]).unwrap().settings);
@@ -239,6 +287,45 @@ mod tests {
         match parse(&["--settings", "--info"]) {
             Err(Exit::Usage(e)) => assert!(e.contains("give one"), "{e}"),
             other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn install_and_uninstall_stand_alone() {
+        let i = parse(&["--install"]).unwrap();
+        assert!(i.install && !i.uninstall && !i.purge);
+        let u = parse(&["--uninstall"]).unwrap();
+        assert!(u.uninstall && !u.purge);
+        let p = parse(&["--uninstall", "--purge"]).unwrap();
+        assert!(p.uninstall && p.purge);
+        assert_eq!(parse(&["--purge", "--uninstall"]).unwrap(), p);
+        assert!(parse(&["--setup"]).unwrap().setup);
+        for (args, want) in [
+            (&["--purge"][..], "--purge goes with --uninstall"),
+            (&["--install", "--purge"], "--purge goes with --uninstall"),
+            (
+                &["--install", "--uninstall"],
+                "--install takes no other options",
+            ),
+            (&["--setup", "--install"], "--setup takes no other options"),
+            (
+                &["--install", "--no-tray"],
+                "--install takes no other options",
+            ),
+            (
+                &["--uninstall", "--config", "c.yaml"],
+                "--uninstall takes no other options",
+            ),
+            (&["--setup", "--settings"], "--setup takes no other options"),
+            (
+                &["--install", "--install"],
+                "--install is given more than once",
+            ),
+        ] {
+            match parse(args) {
+                Err(Exit::Usage(e)) => assert_eq!(e, want, "{args:?}"),
+                other => panic!("{args:?} -> {other:?}"),
+            }
         }
     }
 

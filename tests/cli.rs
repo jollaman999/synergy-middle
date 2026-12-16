@@ -207,3 +207,86 @@ fn upstream_name_resolving_to_listen_is_not_connected() {
         "{err}"
     );
 }
+
+/// `--install`, `--uninstall` and `--uninstall --purge` in a home folder of
+/// their own. Linux only: elsewhere they would reach the registry or
+/// launchd of the user running the tests.
+#[cfg(target_os = "linux")]
+#[test]
+fn install_and_uninstall_in_a_home_of_their_own() {
+    let home = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("cli-install-home");
+    let _ = std::fs::remove_dir_all(&home);
+    std::fs::create_dir_all(&home).unwrap();
+    let run = |args: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_synergy-middle"))
+            .args(args)
+            .env("HOME", &home)
+            .env_remove("XDG_CONFIG_HOME")
+            .env_remove("XDG_DATA_HOME")
+            .env_remove("XDG_STATE_HOME")
+            .env_remove("SYNERGY_MIDDLE_RELAY_PID")
+            .output()
+            .unwrap();
+        (
+            out.status.code(),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+    let program = home.join(".local/bin/synergy-middle");
+    let config = home.join(".config/synergy-middle/config.yaml");
+    let autostart = home.join(".config/autostart/synergy-middle.desktop");
+
+    let (code, out, err) = run(&["--install"]);
+    assert_eq!(code, Some(0), "{err}");
+    assert_eq!(
+        out.lines().collect::<Vec<_>>(),
+        [
+            format!("installed {}", program.display()),
+            format!("created {}", config.display()),
+            format!(
+                "installed {}",
+                home.join(".local/share/icons/hicolor/scalable/apps/synergy-middle.svg")
+                    .display()
+            ),
+            format!(
+                "installed {}",
+                home.join(".local/share/applications/synergy-middle-settings.desktop")
+                    .display()
+            ),
+            format!("installed {}", autostart.display()),
+        ]
+    );
+    assert_eq!(
+        std::fs::read(&program).unwrap(),
+        std::fs::read(env!("CARGO_BIN_EXE_synergy-middle")).unwrap()
+    );
+    let (code, out, _) = run(&["--install"]);
+    assert_eq!(code, Some(0));
+    assert!(
+        out.contains(&format!("kept existing {}", config.display())),
+        "{out}"
+    );
+
+    let (code, out, err) = run(&["--uninstall"]);
+    assert_eq!(code, Some(0), "{err}");
+    assert!(
+        out.contains(&format!("removed {}", program.display())),
+        "{out}"
+    );
+    assert!(
+        out.ends_with(&format!("kept {}\n", config.display())),
+        "{out}"
+    );
+    assert!(!program.exists() && !autostart.exists() && config.exists());
+
+    let (code, out, _) = run(&["--uninstall", "--purge"]);
+    assert_eq!(code, Some(0));
+    assert_eq!(out, format!("removed {}\n", config.display()));
+    assert!(!config.exists());
+
+    let (code, _, err) = run(&["--purge"]);
+    assert_eq!(code, Some(2));
+    assert!(err.starts_with("--purge goes with --uninstall"), "{err}");
+    std::fs::remove_dir_all(&home).unwrap();
+}

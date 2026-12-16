@@ -34,6 +34,7 @@ const QUIT_ID: &str = "synergy-middle-quit";
 const TRACE_ID: &str = "synergy-middle-trace";
 const RECONNECT_ID: &str = "synergy-middle-reconnect-clipboard";
 const UPDATE_ID: &str = "synergy-middle-update";
+const SETUP_ID: &str = "synergy-middle-setup";
 
 /// NSApplicationActivationPolicyAccessory: no Dock icon and no menu of its
 /// own, like an `LSUIElement` app.
@@ -334,6 +335,8 @@ fn build_menu(status: &TrayStatus) -> Result<Menu, String> {
                 true,
                 None,
             )),
+            MenuEntry::Install => menu.append(&action(SETUP_ID, Key::MenuInstall)),
+            MenuEntry::Uninstall => menu.append(&action(SETUP_ID, Key::MenuUninstall)),
             MenuEntry::Quit => menu.append(&action(QUIT_ID, Key::MenuQuit)),
         }
         .map_err(e)?;
@@ -349,6 +352,7 @@ fn menu_action(id: &str) -> Option<TrayAction> {
         TRACE_ID => TrayAction::ToggleTrace,
         RECONNECT_ID => TrayAction::ReconnectClipboard,
         UPDATE_ID => TrayAction::InstallUpdate,
+        SETUP_ID => TrayAction::OpenSetup,
         QUIT_ID => TrayAction::Quit,
         _ => return None,
     })
@@ -412,6 +416,7 @@ mod tests {
             Some(TrayAction::ReconnectClipboard)
         );
         assert_eq!(menu_action(UPDATE_ID), Some(TrayAction::InstallUpdate));
+        assert_eq!(menu_action(SETUP_ID), Some(TrayAction::OpenSetup));
         assert_eq!(menu_action(QUIT_ID), Some(TrayAction::Quit));
         assert_eq!(menu_action("something-else"), None);
     }
@@ -429,6 +434,7 @@ mod tests {
             clipboard: None,
             lang: crate::i18n::Lang::En,
             update: crate::update::Status::default(),
+            installed: false,
         };
         assert!(spawn(status, tx).is_err());
         assert_eq!(rx.try_recv(), Err(mpsc::TryRecvError::Disconnected));

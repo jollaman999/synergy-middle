@@ -1,6 +1,6 @@
 //! The tray icon: shows how the relay is doing and offers the settings
 //! window, the info window, the trace, reconnecting the clipboard, a newer
-//! release and Quit.
+//! release, installing or uninstalling the program, and Quit.
 //!
 //! Linux tries a StatusNotifierItem first (KDE, GNOME with the AppIndicator
 //! extension, XFCE and others with an SNI host), then the older XEmbed
@@ -86,6 +86,9 @@ pub struct TrayStatus {
     pub lang: Lang,
     /// Where updates stand.
     pub update: update::Status,
+    /// The program is installed for this user (see `setup`): the menu
+    /// offers to uninstall it, else to install it.
+    pub installed: bool,
 }
 
 /// "Clipboard: ready" and so on in `lang`. Reasons stay in English.
@@ -156,6 +159,11 @@ impl TrayStatus {
         if self.clipboard.as_ref().is_some_and(|c| c.can_reconnect()) {
             entries.push(MenuEntry::ReconnectClipboard);
         }
+        entries.push(if self.installed {
+            MenuEntry::Uninstall
+        } else {
+            MenuEntry::Install
+        });
         entries.push(MenuEntry::Separator);
         entries.push(MenuEntry::Quit);
         entries
@@ -231,6 +239,10 @@ pub enum MenuEntry {
     ReconnectClipboard,
     /// "Update to v0.4.0", while a newer release is known.
     Update(String),
+    /// "Install...", while the program is not installed.
+    Install,
+    /// "Uninstall...", while it is.
+    Uninstall,
     Quit,
 }
 
@@ -252,6 +264,8 @@ pub enum TrayAction {
     ReconnectClipboard,
     /// Download and install the newer release, then start it.
     InstallUpdate,
+    /// Open the window that installs or uninstalls the program.
+    OpenSetup,
     Quit,
 }
 
@@ -502,6 +516,7 @@ mod tests {
             clipboard: None,
             lang: Lang::En,
             update: update::Status::default(),
+            installed: false,
         }
     }
 
@@ -531,6 +546,7 @@ mod tests {
                 Settings,
                 Info,
                 Trace { checked: false },
+                Install,
                 Separator,
                 Quit
             ]
@@ -710,6 +726,7 @@ mod tests {
                 Settings,
                 Info,
                 Trace { checked: false },
+                Install,
                 Separator,
                 Quit
             ]
@@ -730,6 +747,7 @@ mod tests {
                 Settings,
                 Info,
                 Trace { checked: true },
+                Install,
                 Separator,
                 Quit
             ]
@@ -820,9 +838,34 @@ mod tests {
             if offered {
                 want.push(ReconnectClipboard);
             }
-            want.extend([Separator, Quit]);
+            want.extend([Install, Separator, Quit]);
             assert_eq!(s.menu(), want, "{clip:?}");
         }
+    }
+
+    #[test]
+    fn the_menu_offers_install_or_uninstall_never_both() {
+        use MenuEntry::*;
+        let count = |s: &TrayStatus, e: &MenuEntry| s.menu().iter().filter(|m| *m == e).count();
+        for clipboard in [None, Some(ClipState::Stopped("x".into()))] {
+            let not = TrayStatus {
+                clipboard: clipboard.clone(),
+                ..status()
+            };
+            assert_eq!((count(&not, &Install), count(&not, &Uninstall)), (1, 0));
+            let yes = TrayStatus {
+                installed: true,
+                ..not.clone()
+            };
+            assert_eq!((count(&yes, &Install), count(&yes, &Uninstall)), (0, 1));
+            assert_ne!(yes, not, "installing is a change the tray is sent");
+            let menu = yes.menu();
+            let at = menu.iter().position(|e| *e == Uninstall).unwrap();
+            assert_eq!(&menu[at + 1..], [Separator, Quit], "just above Quit");
+        }
+        assert_eq!(Key::MenuInstall.text(Lang::En), "Install...");
+        assert_eq!(Key::MenuUninstall.text(Lang::En), "Uninstall...");
+        assert_eq!(Key::MenuUninstall.text(Lang::Ko), "제거...");
     }
 
     #[test]

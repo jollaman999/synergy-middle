@@ -256,6 +256,28 @@ On macOS:
 - The relay threads get the Mach time constraint policy (see How it works);
   the Synergy client's priority is left alone.
 
+### Install and uninstall from the tray
+
+The program also installs itself, in the same places as the install scripts,
+so the binary (on macOS `synergy-middle.app`) is all it needs. Start it and
+choose "Install..." in the tray menu: a window lists what goes where (the
+program, start at login, the menu entry, the icon, the config file if there is
+none yet), Install puts it there, and once the window is closed the relay
+starts again from the installed copy. When it is installed the menu offers
+"Uninstall..." instead: the window stops the other synergy-middle processes,
+removes what was installed and the logs and state, keeps the config file
+unless "Also delete the config file" is ticked, and synergy-middle quits once
+the window is closed. On Windows the running program cannot be deleted; it is
+moved to `%TEMP%` and deleted at the next restart. A systemd user service set
+up with `install.sh --systemd` is turned off and its unit removed, but a
+running one is not stopped. When a folder cannot be written in, the window
+says so and offers "Run as administrator" (pkexec on Linux, the system's
+administrator prompt on Windows and macOS). The XEmbed tray has no menu; there
+`synergy-middle --setup` opens the window. From the command line,
+`synergy-middle --install`, `synergy-middle --uninstall` and
+`synergy-middle --uninstall --purge` (the config file too) do the same and
+print each step.
+
 ### From source
 
 ```sh

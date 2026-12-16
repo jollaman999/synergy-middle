@@ -6,7 +6,7 @@
 //! Commands, one per line: `waiting`, `connected`, `unreachable`,
 //! `config-error`, `rate <hz>`, `fixed`, `adaptive`, `signal <text>`,
 //! `error <text>`, `trace <path>`, `lang <code>` (auto, en, ko, ja, zh-CN,
-//! zh-TW, de, fr, es), `clear`. Actions chosen in the tray are
+//! zh-TW, de, fr, es), `installed`, `not-installed`, `clear`. Actions chosen in the tray are
 //! printed as `action: <name>`. Quit from the tray or end of input exits.
 
 use std::io::BufRead;
@@ -31,6 +31,8 @@ fn apply(status: &mut TrayStatus, line: &str) -> Result<(), String> {
         "error" => status.last_error = Some(arg.to_string()),
         "trace" => status.trace = Some(arg.to_string()),
         "lang" => status.lang = i18n::parse_choice("lang", arg)?.resolve(),
+        "installed" => status.installed = true,
+        "not-installed" => status.installed = false,
         "clear" => {
             status.adaptive_signal = None;
             status.last_error = None;
@@ -57,6 +59,7 @@ fn demo() {
         clipboard: None,
         lang: i18n::detect(),
         update: Default::default(),
+        installed: false,
     };
     let (tx, rx) = mpsc::channel();
     let Some(handle) = tray::spawn(status.clone(), tx) else {

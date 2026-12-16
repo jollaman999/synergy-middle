@@ -127,6 +127,8 @@ impl ksni::Tray for Item {
                     ..Default::default()
                 }
                 .into(),
+                MenuEntry::Install => action(Key::MenuInstall, TrayAction::OpenSetup),
+                MenuEntry::Uninstall => action(Key::MenuUninstall, TrayAction::OpenSetup),
                 MenuEntry::Quit => action(Key::MenuQuit, TrayAction::Quit),
             })
             .collect()
