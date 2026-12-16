@@ -916,8 +916,8 @@ fn rate_combo(ui: &mut egui::Ui, id: &str, value: &mut u32) {
         });
 }
 
-/// Green that reads on the light and the dark theme.
-fn ok_color(v: &egui::Visuals) -> egui::Color32 {
+/// Green that reads on the light and the dark theme, for what went well.
+pub(crate) fn ok_color(v: &egui::Visuals) -> egui::Color32 {
     if v.dark_mode {
         egui::Color32::from_rgb(90, 200, 120)
     } else {

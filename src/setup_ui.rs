@@ -392,7 +392,7 @@ impl SetupApp {
                 );
             }
             (None, true) => {
-                ui.label(egui::RichText::new(t(ok_key)).strong());
+                ui.colored_label(settings_ui::ok_color(ui.visuals()), t(ok_key));
                 if let Some(k) = self.note() {
                     ui.add(egui::Label::new(t(k)).wrap());
                 }
@@ -567,6 +567,51 @@ mod tests {
             }
         }
         out
+    }
+
+    /// The colour `want` is drawn in on the light theme, after the window
+    /// settled.
+    fn color_of(app: &mut SetupApp, want: &str) -> Option<egui::Color32> {
+        fn walk(s: &egui::Shape, want: &str, out: &mut Option<egui::Color32>) {
+            match s {
+                egui::Shape::Vec(v) => v.iter().for_each(|s| walk(s, want, out)),
+                egui::Shape::Text(t) if t.galley.text() == want => {
+                    *out = t.galley.job.sections.first().map(|s| s.format.color);
+                }
+                _ => {}
+            }
+        }
+        let ctx = egui::Context::default();
+        ctx.set_theme(egui::Theme::Light);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, WINDOW_SIZE.into());
+        let mut out = None;
+        for _ in 0..3 {
+            let input = egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            };
+            let mut full = ctx.run_ui(input, |ui| layout(app, ui));
+            full.textures_delta.clear();
+            out = None;
+            for c in &full.shapes {
+                walk(&c.shape, want, &mut out);
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn a_finished_action_is_told_in_green() {
+        let home = temp_home("green");
+        let layout = layout_in(&home);
+        let mut app = SetupApp::new(layout, Lang::En, None);
+        app.finish(Finished::Ran(Outcome {
+            done: Vec::new(),
+            error: None,
+        }));
+        let green = settings_ui::ok_color(&egui::Visuals::light());
+        assert_eq!(color_of(&mut app, "Installed."), Some(green));
+        std::fs::remove_dir_all(&home).unwrap();
     }
 
     fn has(texts: &[String], want: &str) -> bool {
