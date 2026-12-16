@@ -1265,9 +1265,20 @@ mod sys {
         unix::stop(running(program, keep), |pid| runs(pid, &target))
     }
 
+    /// The options that reach the systemd user manager of `owner`, the
+    /// owner of the home folder when this runs as root (pkexec): plain
+    /// `--user` would reach root's own.
+    pub(super) fn user_scope(owner: Option<(u32, u32)>) -> Vec<String> {
+        let mut out = vec!["--user".to_string()];
+        if let Some((uid, _)) = owner {
+            out.push(format!("--machine={uid}@"));
+        }
+        out
+    }
+
     fn systemctl(args: &[&str]) -> bool {
         Command::new("systemctl")
-            .arg("--user")
+            .args(user_scope(owner_for_root()))
             .args(args)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
@@ -2718,6 +2729,16 @@ mod tests {
         assert!(!started_for_other_user(true, None, bob()), "cannot tell");
         assert!(!started_for_other_user(true, alice(), None), "cannot tell");
         assert!(!sys::started_by_other_user(), "not from a window here");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn systemctl_as_root_reaches_the_manager_of_the_home_folders_owner() {
+        assert_eq!(sys::user_scope(None), ["--user"]);
+        assert_eq!(
+            sys::user_scope(Some((1000, 1000))),
+            ["--user", "--machine=1000@"]
+        );
     }
 
     #[cfg(target_os = "linux")]
