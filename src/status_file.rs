@@ -3,7 +3,8 @@
 //! at most once every `WRITE_EVERY`, to a temporary file that is then
 //! renamed over it, so a reader never sees half of it. It is removed when
 //! the relay ends; one left behind by a relay that was killed names a
-//! process that is gone, and reads as no relay.
+//! process that is gone, or one that runs another program since, and
+//! reads as no relay.
 //!
 //! The text is JSON written here by hand and read back with the YAML
 //! parser the config file uses (JSON is YAML), so no JSON library is
@@ -472,18 +473,40 @@ pub fn read(path: &Path, alive: impl Fn(u32) -> bool) -> Found {
     }
 }
 
-/// Whether a process with this id runs.
-#[cfg(target_os = "linux")]
-pub fn alive(pid: u32) -> bool {
-    Path::new("/proc").join(pid.to_string()).exists()
+/// Whether `program`, the file a process runs, is this program: named
+/// like it, also as an update leaves it behind, or like `me`, the file
+/// this process runs. A pid of a relay that was killed may have gone to
+/// another program since.
+pub fn is_this_program(program: &Path, me: Option<&Path>) -> bool {
+    let name = |p: &Path| {
+        let n = p.file_name()?.to_string_lossy().to_lowercase();
+        let n = n.strip_suffix(" (deleted)").unwrap_or(&n);
+        Some(n.strip_suffix(".exe").unwrap_or(n).to_string())
+    };
+    let Some(n) = name(program) else {
+        return false;
+    };
+    n == "synergy-middle" || n == "synergy-middle.old" || me.and_then(name).is_some_and(|m| m == n)
 }
 
-/// Whether a process with this id runs.
+/// Whether a relay with this id runs: the process exists and runs this
+/// program (`is_this_program`). A zombie or a process of another user
+/// shows no program and is no relay of this one.
+#[cfg(target_os = "linux")]
+pub fn alive(pid: u32) -> bool {
+    let exe = Path::new("/proc").join(pid.to_string()).join("exe");
+    std::fs::read_link(exe)
+        .is_ok_and(|program| is_this_program(&program, std::env::current_exe().ok().as_deref()))
+}
+
+/// Whether a relay with this id runs: the process runs and runs this
+/// program (`is_this_program`).
 #[cfg(windows)]
 pub fn alive(pid: u32) -> bool {
     use windows_sys::Win32::Foundation::CloseHandle;
     use windows_sys::Win32::System::Threading::{
-        GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+        GetExitCodeProcess, OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+        QueryFullProcessImageNameW,
     };
     const STILL_ACTIVE: u32 = 259;
     // SAFETY: plain call; a null handle means no such process to look at.
@@ -494,19 +517,33 @@ pub fn alive(pid: u32) -> bool {
     let mut code = 0u32;
     // SAFETY: h is open and code outlives the call.
     let ok = unsafe { GetExitCodeProcess(h, &mut code) } != 0;
+    let mut buf = vec![0u16; 32768];
+    let mut len = buf.len() as u32;
+    // SAFETY: h is open and `len` is the buffer's size in characters.
+    let named =
+        unsafe { QueryFullProcessImageNameW(h, PROCESS_NAME_WIN32, buf.as_mut_ptr(), &mut len) }
+            != 0;
     // SAFETY: h was opened above.
     unsafe { CloseHandle(h) };
-    ok && code == STILL_ACTIVE
+    if !ok || code != STILL_ACTIVE || !named {
+        return false;
+    }
+    let program = PathBuf::from(String::from_utf16_lossy(&buf[..len as usize]));
+    is_this_program(&program, std::env::current_exe().ok().as_deref())
 }
 
-/// Whether a process with this id runs: signal 0 checks that it could be
-/// sent a signal. EPERM means it runs as another user.
+/// Whether a relay with this id runs: signal 0 checks that it could be
+/// sent a signal, and proc_pidpath names the program it runs
+/// (`is_this_program`). A process of another user is no relay of this one.
 #[cfg(target_os = "macos")]
 pub fn alive(pid: u32) -> bool {
-    const EPERM: i32 = 1;
+    use std::os::unix::ffi::OsStringExt;
     unsafe extern "C" {
         fn kill(pid: i32, sig: i32) -> i32;
+        fn proc_pidpath(pid: i32, buffer: *mut std::ffi::c_void, buffersize: u32) -> i32;
     }
+    /// PROC_PIDPATHINFO_MAXSIZE.
+    const PATH_MAX: usize = 4096;
     let Ok(pid) = i32::try_from(pid) else {
         return false;
     };
@@ -514,7 +551,18 @@ pub fn alive(pid: u32) -> bool {
         return false;
     }
     // SAFETY: signal 0 sends nothing; it only checks.
-    unsafe { kill(pid, 0) == 0 || io::Error::last_os_error().raw_os_error() == Some(EPERM) }
+    if unsafe { kill(pid, 0) } != 0 {
+        return false;
+    }
+    let mut buf = vec![0u8; PATH_MAX];
+    // SAFETY: the buffer holds PATH_MAX bytes.
+    let n = unsafe { proc_pidpath(pid, buf.as_mut_ptr().cast(), PATH_MAX as u32) };
+    if n <= 0 {
+        return false;
+    }
+    buf.truncate(n as usize);
+    let program = PathBuf::from(std::ffi::OsString::from_vec(buf));
+    is_this_program(&program, std::env::current_exe().ok().as_deref())
 }
 
 /// Whether a process with this id runs.
@@ -736,6 +784,64 @@ mod tests {
         let pid = child.id();
         child.wait().unwrap();
         assert!(!alive(pid), "{pid} still alive");
+    }
+
+    #[test]
+    fn only_this_program_counts_as_a_relay() {
+        let me = Path::new("/build/deps/synergy_middle-0123abcd");
+        for (program, want) in [
+            ("/home/u/.local/bin/synergy-middle", true),
+            ("/home/u/.local/bin/synergy-middle (deleted)", true),
+            (
+                "C:\\Users\\u\\AppData\\Local\\synergy-middle\\Synergy-Middle.exe",
+                true,
+            ),
+            (
+                "C:\\Users\\u\\AppData\\Local\\synergy-middle\\synergy-middle.old.exe",
+                true,
+            ),
+            (
+                "/Users/u/Applications/synergy-middle.app/Contents/MacOS/synergy-middle",
+                true,
+            ),
+            ("/other/place/synergy_middle-0123abcd", true),
+            ("/usr/bin/sleep", false),
+            ("/usr/bin/synergy-middle-helper", false),
+            ("/usr/lib/firefox/firefox", false),
+            ("", false),
+        ] {
+            let program = program.replace("\\", std::path::MAIN_SEPARATOR_STR);
+            assert_eq!(
+                is_this_program(Path::new(&program), Some(me)),
+                want,
+                "{program}"
+            );
+        }
+        assert!(!is_this_program(
+            Path::new("/build/deps/synergy_middle-0123abcd"),
+            None
+        ));
+    }
+
+    /// A relay killed without removing its file, whose pid another program
+    /// got since, is no relay.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn another_program_on_the_pid_of_a_killed_relay_is_no_relay() {
+        let dir = temp_dir("reused");
+        let path = dir.join(FILE);
+        let mut other = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        let mut s = snapshot();
+        s.pid = other.id();
+        write_atomic(&path, &s.to_json()).unwrap();
+        let found = read(&path, alive);
+        let _ = other.kill();
+        let _ = other.wait();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(found, Found::NotRunning);
     }
 
     #[test]
