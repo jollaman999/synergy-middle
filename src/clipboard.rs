@@ -187,6 +187,8 @@ enum Input {
     },
     Enable(bool),
     Reconnect,
+    /// A desktop closed on a thread of its own has closed.
+    Closed,
     Stop,
 }
 
@@ -644,6 +646,10 @@ struct Core {
     enabled: bool,
     generation: u64,
     desktop: Option<Box<dyn Desktop>>,
+    /// Desktops being closed on threads of their own.
+    closing: usize,
+    /// A desktop is to be opened once none is closing.
+    open_waiting: bool,
     conn: Option<Conn>,
     /// Digest per format of what the desktop clipboard last got from the
     /// server or last sent to it, in Synergy's encoding as read back from
@@ -668,6 +674,8 @@ impl Core {
             enabled: false,
             generation: 0,
             desktop: None,
+            closing: 0,
+            open_waiting: false,
             conn: None,
             last: BTreeMap::new(),
             local: None,
@@ -681,6 +689,12 @@ impl Core {
                 Input::Stop => break,
                 Input::Enable(on) => self.enable(on),
                 Input::Reconnect => self.reconnect(),
+                Input::Closed => {
+                    self.closing = self.closing.saturating_sub(1);
+                    if self.closing == 0 && std::mem::take(&mut self.open_waiting) {
+                        self.open();
+                    }
+                }
                 Input::Attach {
                     conn,
                     uplink,
@@ -735,14 +749,22 @@ impl Core {
         }
     }
 
+    /// Opens the desktop, or once the one closing has closed: a portal
+    /// session that has not ended may still use the restore token, which
+    /// works once, and a second session at the same time makes the desktop
+    /// ask the user again.
     fn open(&mut self) {
         self.generation += 1;
         self.reading = None;
+        self.set_state(ClipState::Opening);
+        if self.closing > 0 {
+            self.open_waiting = true;
+            return;
+        }
         let sink = EventSink {
             tx: self.tx.clone(),
             generation: self.generation,
         };
-        self.set_state(ClipState::Opening);
         match (self.opener)(sink) {
             Ok(d) => self.desktop = Some(d),
             Err(e) => {
@@ -758,6 +780,7 @@ impl Core {
     fn close(&mut self, wait: bool) {
         self.generation += 1;
         self.reading = None;
+        self.open_waiting = false;
         let desktop = self.desktop.take();
         self.set_state(ClipState::Off);
         let Some(desktop) = desktop else {
@@ -767,9 +790,17 @@ impl Core {
             drop(desktop);
             return;
         }
-        let _ = thread::Builder::new()
+        let tx = self.tx.clone();
+        let closer = thread::Builder::new()
             .name("clipboard-close".into())
-            .spawn(move || drop(desktop));
+            .spawn(move || {
+                drop(desktop);
+                let _ = tx.send(Input::Closed);
+            });
+        // A thread that did not start dropped the desktop already.
+        if closer.is_ok() {
+            self.closing += 1;
+        }
     }
 
     fn reconnect(&mut self) {
@@ -1875,14 +1906,37 @@ mod tests {
         rig.hub.set_enabled(false);
         rig.until(|| rig.hub.state() == ClipState::Off);
         assert!(!rig.hub.active());
-        rig.hub.set_enabled(true);
-        let _new = rig.sink();
         assert!(
             t0.elapsed() < Duration::from_millis(500),
-            "off and on again took {:?}",
+            "off took {:?}",
             t0.elapsed()
         );
+        // The old session may still use the portal's one-time restore
+        // token: the new one opens after it has closed.
+        rig.hub.set_enabled(true);
+        rig.until(|| rig.hub.state() == ClipState::Opening);
+        assert!(
+            rig.sinks.recv_timeout(Duration::from_millis(300)).is_err(),
+            "opened while the old desktop was closing"
+        );
         assert_eq!(rig.call(), Call::Closed);
+        let _new = rig.sink();
+        assert_eq!(rig.hub.state(), ClipState::Opening);
+    }
+
+    #[test]
+    fn turning_off_again_while_the_old_desktop_closes_opens_nothing() {
+        let rig = Rig::closing_in(true, Duration::from_millis(300));
+        let _sink = rig.ready();
+        rig.hub.set_enabled(false);
+        rig.hub.set_enabled(true);
+        rig.hub.set_enabled(false);
+        rig.until(|| rig.hub.state() == ClipState::Off);
+        assert_eq!(rig.call(), Call::Closed);
+        assert!(rig.sinks.recv_timeout(Duration::from_millis(300)).is_err());
+        assert_eq!(rig.hub.state(), ClipState::Off);
+        rig.hub.set_enabled(true);
+        let _new = rig.sink();
     }
 
     #[test]
