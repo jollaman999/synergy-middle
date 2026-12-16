@@ -2457,7 +2457,7 @@ mod tests {
                     to: PathBuf::from("/t/z"),
                     at_reboot: false,
                 },
-                "moved /x/y to /t/z; delete it once synergy-middle has quit",
+                "moved /x/y to /t/z; the next install or uninstall deletes it",
             ),
         ] {
             assert_eq!(d.text(Lang::En), want);
