@@ -239,7 +239,7 @@ fn downward(
             Ok(Some(0)) => break,
             Ok(Some(n)) => {
                 let now = Instant::now();
-                let (mut n_moves, mut n_other) = (0, 0);
+                let (mut n_moves, mut n_other, mut key_bytes) = (0, 0, 0);
                 frames.extend(&buf[..n]);
                 while let Some(frame) = frames
                     .next_frame()
@@ -260,7 +260,11 @@ fn downward(
                                 Down::Pass => {}
                             }
                         }
-                        n_other += 1;
+                        let traced = TRACE.on() && !trace::is_key(&frame);
+                        n_other += u32::from(traced);
+                        if !traced {
+                            key_bytes += frame.len();
+                        }
                         if let Some(c) = trips
                             && roundtrip::is_query(&frame)
                         {
@@ -269,26 +273,28 @@ fn downward(
                         let tick = moves.tick_at();
                         if let Some(m) = moves.on_other(&frame, now) {
                             out.extend_from_slice(&m);
-                            if TRACE.on() {
+                            if traced {
                                 trace_send(conn, now, tick, SendKind::Flush, us);
                             }
                         }
-                        if TRACE.on() && !trace::is_key(&frame) {
+                        if traced {
                             let code = trace::code_of(&frame);
                             TRACE.record(now, Event::Msg { conn, code });
                         }
                         out.extend_from_slice(&frame);
                     }
                 }
-                TRACE.record(
-                    now,
-                    Event::Recv {
-                        conn,
-                        bytes: n,
-                        moves: n_moves,
-                        other: n_other,
-                    },
-                );
+                if n_moves + n_other > 0 {
+                    TRACE.record(
+                        now,
+                        Event::Recv {
+                            conn,
+                            bytes: n.saturating_sub(key_bytes),
+                            moves: n_moves,
+                            other: n_other,
+                        },
+                    );
+                }
             }
             Ok(None) => {}
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,

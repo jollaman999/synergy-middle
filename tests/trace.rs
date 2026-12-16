@@ -234,6 +234,80 @@ fn trace_has_timing_and_no_content() {
     assert!(count.get("msg").copied().unwrap_or(0) >= 2);
 }
 
+/// A fake server that types: key downs and ups only, then one mouse
+/// button press after a pause.
+fn typing_server(keys: usize) -> SocketAddr {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = l.local_addr().unwrap();
+    thread::spawn(move || {
+        let Ok((mut s, _)) = l.accept() else { return };
+        let _ = s.set_nodelay(true);
+        thread::sleep(Duration::from_millis(300));
+        for i in 0..keys {
+            let code: &[u8] = if i % 2 == 0 { b"DKDN" } else { b"DKUP" };
+            let mut key = code.to_vec();
+            key.extend_from_slice(&[0, 0x61, 0, 0, 0, 0x1e]);
+            if s.write_all(&encode(&key)).is_err() {
+                return;
+            }
+            thread::sleep(Duration::from_millis(30 + 20 * (i as u64 % 3)));
+        }
+        thread::sleep(Duration::from_millis(100));
+        let _ = s.write_all(&encode(b"DMDN\x01"));
+        thread::sleep(Duration::from_secs(10));
+    });
+    addr
+}
+
+#[test]
+fn key_presses_leave_no_time_in_the_trace() {
+    const KEYS: usize = 12;
+    let d = dir("keys");
+    let file = d.join("t.tsv");
+    let port = free_port();
+    let relay = start(
+        &d,
+        typing_server(KEYS),
+        port,
+        &["--trace", file.to_str().unwrap()],
+    );
+    assert!(relay.wait_line("trace: recording to"));
+    let mut c = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    c.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let (mut fb, mut buf, mut codes) = (FrameBuf::new(), [0u8; 4096], Vec::new());
+    while codes.len() < KEYS + 1 {
+        let n = c.read(&mut buf).unwrap();
+        assert!(n > 0, "relay closed after {codes:?}");
+        fb.extend(&buf[..n]);
+        while let Ok(Some(f)) = fb.next_frame() {
+            codes.push(String::from_utf8_lossy(&f[4..8]).into_owned());
+        }
+    }
+    assert_eq!(codes.iter().filter(|c| c.starts_with("DK")).count(), KEYS);
+    assert_eq!(codes.last().map(String::as_str), Some("DMDN"));
+    // The writer flushes every 500 ms; the relay is killed, not stopped.
+    thread::sleep(Duration::from_secs(1));
+    drop(relay);
+
+    let text = std::fs::read_to_string(&file).unwrap();
+    let events: Vec<Vec<&str>> = text
+        .lines()
+        .filter(|l| !l.starts_with('#'))
+        .map(|l| l.split('\t').collect())
+        .collect();
+    let kinds: Vec<&str> = events
+        .iter()
+        .filter(|f| f[1] != "open" && f[1] != "rate")
+        .map(|f| f[1])
+        .collect();
+    // Only the button press shows: one read with one message in it.
+    assert_eq!(kinds, ["msg", "recv"], "{text}");
+    let recv = events.iter().find(|f| f[1] == "recv").unwrap();
+    assert_eq!(recv[4..], ["0", "1"], "{text}");
+    let msg = events.iter().find(|f| f[1] == "msg").unwrap();
+    assert_eq!(msg[3], "DMDN", "{text}");
+}
+
 #[test]
 fn without_trace_nothing_is_written() {
     let d = dir("off");

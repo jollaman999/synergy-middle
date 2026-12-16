@@ -10,8 +10,10 @@
 //! trace ends by itself at `MAX_BYTES`.
 //!
 //! Only timing goes in: no cursor positions, and of messages other than
-//! moves only their 4-letter code, so key presses and clipboard contents
-//! stay out of the file.
+//! moves only their 4-letter code, so clipboard contents stay out of the
+//! file. Key presses are left out entirely, their times included: they are
+//! not counted in a read, and a read that carried nothing else is not
+//! recorded.
 //!
 //! The file is tab separated, one event per line. Lines starting with `#`
 //! are comments; `FIELDS` lists the fields of each kind. Times are
