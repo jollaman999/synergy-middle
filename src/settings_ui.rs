@@ -148,6 +148,20 @@ impl Form {
         }
     }
 
+    /// `polling_rate` as the file gets it. In adaptive mode it is only the
+    /// rate to start at and the window does not show it, so it is kept
+    /// within the range shown: a range moved past it would otherwise be
+    /// refused for a value nobody sees.
+    fn start_rate(&self) -> u32 {
+        match self.mode {
+            Mode::Adaptive => self
+                .polling_rate
+                .max(self.min_polling_rate)
+                .min(self.max_polling_rate),
+            Mode::Fixed => self.polling_rate,
+        }
+    }
+
     /// The values as the config file would hold them, before checking.
     pub fn to_raw(&self) -> RawConfig {
         let adaptive = self.mode == Mode::Adaptive;
@@ -156,7 +170,7 @@ impl Form {
             listen: Some(self.listen.trim().to_string()),
             upstream: (!upstream.is_empty()).then(|| upstream.to_string()),
             mode: Some(self.mode.as_str().to_string()),
-            polling_rate: Some(self.polling_rate),
+            polling_rate: Some(self.start_rate()),
             min_polling_rate: adaptive.then_some(self.min_polling_rate),
             max_polling_rate: adaptive.then_some(self.max_polling_rate),
             smoothing: Some(self.smoothing),
@@ -268,6 +282,7 @@ impl Field {
     pub fn is_shown(self, form: &Form) -> bool {
         match self {
             Field::Range => form.mode == Mode::Adaptive,
+            Field::PollingRate => form.mode == Mode::Fixed,
             Field::Mode => modes().len() > 1,
             Field::Clipboard => cfg!(target_os = "linux"),
             _ => true,
@@ -769,11 +784,15 @@ impl SettingsApp {
                         });
                 });
             }
-            let (help, summary) = (t(Key::PollingRateHelp), t(Key::PollingRateSummary));
-            let e = error_of(Field::PollingRate);
-            row(ui, w, "polling_rate", help, summary, e, |ui| {
-                rate_combo(ui, "polling_rate", &mut form.polling_rate);
-            });
+            // Adaptive mode picks the rate itself within min and max;
+            // polling_rate is only where it starts, so it is not shown.
+            if form.mode == Mode::Fixed {
+                let (help, summary) = (t(Key::PollingRateHelp), t(Key::PollingRateSummary));
+                let e = error_of(Field::PollingRate);
+                row(ui, w, "polling_rate", help, summary, e, |ui| {
+                    rate_combo(ui, "polling_rate", &mut form.polling_rate);
+                });
+            }
             if form.mode == Mode::Adaptive {
                 row(
                     ui,
@@ -1259,6 +1278,39 @@ mod tests {
     }
 
     #[test]
+    fn adaptive_keeps_its_hidden_start_rate_within_the_range() {
+        let start = |rate, min, max| form(Mode::Adaptive, rate, min, max).to_raw().polling_rate;
+        assert_eq!(start(1000, 250, 8000), Some(1000));
+        assert_eq!(start(1000, 2000, 8000), Some(2000));
+        assert_eq!(start(1000, 125, 500), Some(500));
+        assert_eq!(
+            form(Mode::Fixed, 125, 250, 8000).to_raw().polling_rate,
+            Some(125)
+        );
+        // A range the wrong way round is still refused, at the range row.
+        let e = form(Mode::Adaptive, 1000, 4000, 500)
+            .to_settings()
+            .unwrap_err();
+        assert_eq!(Field::of_error(&e), Some(Field::Range), "{e}");
+    }
+
+    #[test]
+    fn polling_rate_is_shown_in_fixed_mode_only() {
+        let dir = temp_dir("rows-by-mode");
+        let mut app = new_app(&dir.join("config.yaml"));
+        for (mode, rate_shown, range_shown) in
+            [(Mode::Adaptive, false, true), (Mode::Fixed, true, false)]
+        {
+            app.form_mut().mode = mode;
+            let shown = texts(&mut app);
+            let has = |label: &str| shown.iter().any(|(t, ..)| t == label);
+            assert_eq!(has("polling_rate"), rate_shown, "{mode:?}");
+            assert_eq!(has("min_polling_rate"), range_shown, "{mode:?}");
+            assert_eq!(Field::PollingRate.is_shown(app.form_mut()), rate_shown);
+        }
+    }
+
+    #[test]
     fn fixed_form_sends_the_default_range() {
         let f = form(Mode::Fixed, 8000, 125, 500);
         assert_eq!(f.to_raw().min_polling_rate, None);
@@ -1310,13 +1362,10 @@ mod tests {
 
     #[test]
     fn errors_match_the_file_checks() {
-        let e = form(Mode::Adaptive, 4000, 250, 2000)
-            .to_settings()
-            .unwrap_err();
-        assert_eq!(
-            e,
-            "polling_rate 4000 is outside min_polling_rate..max_polling_rate (250..2000)"
-        );
+        // The hidden start rate of adaptive mode is kept inside the range,
+        // so the form never meets the file's check that refuses it outside.
+        let s = form(Mode::Adaptive, 4000, 250, 2000).to_settings().unwrap();
+        assert_eq!(s.polling_rate, 2000);
         let e = form(Mode::Adaptive, 500, 1000, 250)
             .to_settings()
             .unwrap_err();
@@ -1444,7 +1493,7 @@ mod tests {
         assert_eq!(back.listen, f.listen);
 
         let before = std::fs::read_to_string(&path).unwrap();
-        let bad = form(Mode::Adaptive, 8000, 250, 2000);
+        let bad = form(Mode::Adaptive, 500, 2000, 250);
         assert!(save_form(&path, &bad).is_err());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
 
@@ -1749,7 +1798,6 @@ mod tests {
             t(Key::UpstreamSummary),
             "listen",
             t(Key::SectionCursor),
-            "polling_rate",
             t(Key::SmoothingLabel),
             t(Key::SmoothingSummary),
             t(Key::LogTitle),
@@ -1760,6 +1808,8 @@ mod tests {
         }
         if default_mode() == Mode::Adaptive {
             want.extend(["min_polling_rate", "max_polling_rate", t(Key::MaxSummary)]);
+        } else {
+            want.push("polling_rate");
         }
         if cfg!(target_os = "linux") {
             want.extend([
