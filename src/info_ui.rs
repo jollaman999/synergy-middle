@@ -22,7 +22,7 @@ use crate::i18n_font;
 use crate::instance::{self, Hold};
 use crate::settings_ui;
 use crate::status_file::{self, Found, Snapshot};
-use crate::tray::{APP_NAME, State};
+use crate::tray::{APP_NAME, State, icon};
 use crate::update::{self, Phase, Request};
 
 /// The command line option that opens the window.
@@ -307,15 +307,53 @@ fn update_row(ui: &mut egui::Ui, w: f32, s: &Snapshot, lang: Lang) -> Option<Req
     asked
 }
 
+/// Radius of the state dot before the state.
+const DOT_RADIUS: f32 = 5.0;
+
+/// The colour of the tray's dot for `state`, and the colour the state is
+/// written in on `v`, where it is not the usual one: green while
+/// connected, amber while the server cannot be reached, red for an error in
+/// the config file. The dot's own green and amber are too light to read as
+/// text on the light theme.
+pub fn state_colors(state: State, v: &egui::Visuals) -> (egui::Color32, Option<egui::Color32>) {
+    let icon::Rgb(r, g, b) = icon::dot(state).unwrap_or(icon::GRAY);
+    let dot = egui::Color32::from_rgb(r, g, b);
+    let text = match state {
+        State::Connected => Some(settings_ui::ok_color(v)),
+        State::WaitingForClient => None,
+        State::UpstreamUnreachable if v.dark_mode => Some(dot),
+        State::UpstreamUnreachable => Some(egui::Color32::from_rgb(160, 100, 0)),
+        State::ConfigError => Some(v.error_fg_color),
+    };
+    (dot, text)
+}
+
+/// The state row: the tray's dot, then the state.
+fn state_row(ui: &mut egui::Ui, w: f32, name: &str, state: State, lang: Lang) {
+    let (dot, color) = state_colors(state, ui.visuals());
+    let mut text = egui::RichText::new(state.label(lang));
+    if let Some(c) = color {
+        text = text.color(c);
+    }
+    ui.vertical(|ui| ui.label(name));
+    ui.horizontal_top(|ui| {
+        ui.set_width(w);
+        let size = egui::vec2(
+            2.0 * DOT_RADIUS + 2.0,
+            ui.text_style_height(&egui::TextStyle::Body),
+        );
+        let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+        let edge = egui::Stroke::new(1.0, egui::Color32::from_black_alpha(90));
+        ui.painter().circle(rect.center(), DOT_RADIUS, dot, edge);
+        ui.add(egui::Label::new(text).wrap());
+    });
+    ui.end_row();
+}
+
 /// The rows about the running relay.
 fn relay_rows(ui: &mut egui::Ui, w: f32, s: &Snapshot, lang: Lang, now_unix: u64) {
     let t = |k: Key| k.text(lang);
-    let state = egui::RichText::new(s.state.label(lang));
-    let state = match s.state {
-        State::ConfigError | State::UpstreamUnreachable => state.color(ui.visuals().error_fg_color),
-        State::WaitingForClient | State::Connected => state,
-    };
-    row(ui, w, t(Key::InfoState), &[state]);
+    state_row(ui, w, t(Key::InfoState), s.state, lang);
     if let Some(e) = &s.error {
         let e = egui::RichText::new(e).color(ui.visuals().error_fg_color);
         row(ui, w, t(Key::InfoError), &[e]);
@@ -795,6 +833,92 @@ mod tests {
             "no taller than MAX_HEIGHT"
         );
         assert!(tall.spare < 0.0, "the rest scrolls");
+    }
+
+    #[test]
+    fn the_state_has_the_trays_dot_and_colour() {
+        for v in [egui::Visuals::light(), egui::Visuals::dark()] {
+            let text = |s| state_colors(s, &v).1;
+            assert_eq!(text(State::Connected), Some(settings_ui::ok_color(&v)));
+            assert_eq!(text(State::WaitingForClient), None);
+            assert_eq!(text(State::ConfigError), Some(v.error_fg_color));
+            let amber = text(State::UpstreamUnreachable).unwrap();
+            assert_ne!(amber, v.error_fg_color, "red is for the config file");
+            assert!(
+                amber.r() > amber.g() && amber.g() > amber.b(),
+                "{amber:?} is not amber"
+            );
+        }
+        let light = egui::Visuals::light();
+        let (_, amber) = state_colors(State::UpstreamUnreachable, &light);
+        let amber = amber.unwrap();
+        let lum = |c: egui::Color32| {
+            0.2126 * f32::from(c.r()) + 0.7152 * f32::from(c.g()) + 0.0722 * f32::from(c.b())
+        };
+        assert!(lum(amber) < 110.0, "{amber:?} too light to read");
+
+        for state in [
+            State::Connected,
+            State::WaitingForClient,
+            State::UpstreamUnreachable,
+            State::ConfigError,
+        ] {
+            let icon::Rgb(r, g, b) = icon::dot(state).unwrap();
+            let want = egui::Color32::from_rgb(r, g, b);
+            let mut app = InfoApp::showing(
+                Found::Running(Snapshot {
+                    state,
+                    ..snapshot(Lang::En)
+                }),
+                Lang::En,
+            );
+            let dots = circles(&mut app);
+            assert!(
+                dots.iter()
+                    .any(|c| c.fill == want && c.radius == DOT_RADIUS),
+                "{state:?}: no {want:?} dot in {dots:?}"
+            );
+            let shown = texts(&mut app);
+            let top = |want: &str| {
+                let found = shown.iter().find(|(t, ..)| t == want);
+                found
+                    .unwrap_or_else(|| panic!("{want:?} not drawn"))
+                    .1
+                    .top()
+            };
+            let (name, value) = (top("State"), top(state.label(Lang::En)));
+            assert!(
+                (name - value).abs() < 0.5,
+                "{state:?}: the state at {value}, its name at {name}"
+            );
+        }
+    }
+
+    /// The circles the window draws after it settled.
+    fn circles(app: &mut InfoApp) -> Vec<egui::epaint::CircleShape> {
+        fn walk(s: &egui::Shape, out: &mut Vec<egui::epaint::CircleShape>) {
+            match s {
+                egui::Shape::Vec(v) => v.iter().for_each(|s| walk(s, out)),
+                egui::Shape::Circle(c) => out.push(*c),
+                _ => {}
+            }
+        }
+        let ctx = egui::Context::default();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, WINDOW_SIZE.into());
+        let mut out = Vec::new();
+        for _ in 0..3 {
+            let input = egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            };
+            let mut full = ctx.run_ui(input, |ui| layout(app, ui));
+            full.textures_delta.clear();
+            out.clear();
+            for c in &full.shapes {
+                walk(&c.shape, &mut out);
+            }
+        }
+        out
     }
 
     #[test]
