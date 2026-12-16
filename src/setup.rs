@@ -989,16 +989,16 @@ fn uninstall_steps(
     {
         done.push(Done::Stopped(pid));
     }
+    match &layout.app {
+        Some(app) => remove(app, done)?,
+        None => remove_program(layout, sys, done)?,
+    }
     retire_service(layout, sys, done)?;
     if layout.os == Os::Windows && (sys.remove_run_value)()? {
         done.push(Done::LoginOff(RUN_SHOWN.into()));
     }
     for p in [&layout.login, &layout.menu].into_iter().flatten() {
         remove(p, done)?;
-    }
-    match &layout.app {
-        Some(app) => remove(app, done)?,
-        None => remove_program(layout, sys, done)?,
     }
     if let Some(icon) = &layout.icon {
         remove(icon, done)?;
@@ -1022,8 +1022,9 @@ fn uninstall_steps(
     Ok(())
 }
 
-/// Removes the program; on Windows one still running (this one, say) is
-/// moved to the temporary folder instead and deleted at the next restart.
+/// Removes the program, before anything else, so that what starts it stays
+/// when it cannot go. On Windows one still running (this one, say) is
+/// moved aside instead (`move_aside`) and deleted at the next restart.
 /// The copy an update left beside it goes too.
 fn remove_program(layout: &Layout, sys: &System, done: &mut Vec<Done>) -> Result<(), String> {
     let mut paths = vec![layout.program.clone()];
@@ -1039,19 +1040,11 @@ fn remove_program(layout: &Layout, sys: &System, done: &mut Vec<Done>) -> Result
             Ok(false) => continue,
             Err(e) => format!("cannot remove {}: {e}", path.display()),
         };
-        let Some(temp) = layout.temp.as_ref().filter(|_| layout.os == Os::Windows) else {
+        if layout.os != Os::Windows {
             return Err(error);
-        };
-        let to = Os::Windows.join(
-            temp,
-            &[&format!(
-                "synergy-middle-removed-{}-{n}.exe",
-                std::process::id()
-            )],
-        );
-        let _ = std::fs::remove_file(&to);
-        std::fs::rename(path, &to)
-            .map_err(|e| format!("{error}; moving it away failed too: {e}"))?;
+        }
+        let to = move_aside(layout.os, path, layout.temp.as_deref(), n)
+            .map_err(|e| format!("{error}; {e}"))?;
         let at_reboot = (sys.delete_at_reboot)(&to);
         done.push(Done::MovedAside {
             from: path.clone(),
@@ -1060,6 +1053,27 @@ fn remove_program(layout: &Layout, sys: &System, done: &mut Vec<Done>) -> Result
         });
     }
     Ok(())
+}
+
+/// Moves the program `path`, which cannot be deleted while it runs, out of
+/// the way under a name of its own (`n` tells the copies apart): to the
+/// temporary folder `temp`, or beside itself when `temp` is on another
+/// drive, where a file cannot be renamed to. Gives where it went.
+fn move_aside(os: Os, path: &Path, temp: Option<&Path>, n: usize) -> Result<PathBuf, String> {
+    let name = format!("synergy-middle-removed-{}-{n}.exe", std::process::id());
+    let places = temp
+        .map(|t| os.join(t, &[&name]))
+        .into_iter()
+        .chain(Some(path.with_file_name(&name)));
+    let mut failed = Vec::new();
+    for to in places {
+        let _ = std::fs::remove_file(&to);
+        match std::fs::rename(path, &to) {
+            Ok(()) => return Ok(to),
+            Err(e) => failed.push(format!("to {}: {e}", to.display())),
+        }
+    }
+    Err(format!("moving it away failed too ({})", failed.join("; ")))
 }
 
 /// Removes the logs and state in `dir`, all but `config` when that is in
@@ -2465,9 +2479,9 @@ mod tests {
         assert_eq!(
             out.done,
             [
+                Done::Removed(l.program.clone()),
                 Done::Removed(l.login.clone().unwrap()),
                 Done::Removed(l.menu.clone().unwrap()),
-                Done::Removed(l.program.clone()),
                 Done::Removed(l.icon.clone().unwrap()),
                 Done::StateRemoved(state.clone()),
                 Done::Kept(l.config.clone()),
@@ -2635,6 +2649,61 @@ mod tests {
     }
 
     #[test]
+    fn a_program_in_use_moves_to_the_temporary_folder_or_beside_itself() {
+        let home = temp_home("aside");
+        let prog = fake_program(&home.join("bin"), "running");
+        let temp = home.join("temp");
+        std::fs::create_dir_all(&temp).unwrap();
+        let name = format!("synergy-middle-removed-{}-0.exe", std::process::id());
+
+        let to = move_aside(Os::Linux, &prog, Some(&temp), 0).unwrap();
+        assert_eq!(to, temp.join(&name));
+        assert_eq!(std::fs::read_to_string(&to).unwrap(), "running");
+        assert!(!prog.exists());
+
+        // A temporary folder it cannot be renamed to, as one on another drive.
+        std::fs::write(&prog, "running").unwrap();
+        let other = home.join("no-such-drive");
+        let to = move_aside(Os::Linux, &prog, Some(&other), 0).unwrap();
+        assert_eq!(to, home.join("bin").join(&name));
+        assert_eq!(std::fs::read_to_string(&to).unwrap(), "running");
+        assert!(!prog.exists());
+
+        let gone = home.join("bin").join("gone");
+        let e = move_aside(Os::Linux, &gone, Some(&temp), 1).unwrap_err();
+        assert!(e.starts_with("moving it away failed too (to "), "{e}");
+        std::fs::remove_dir_all(&home).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_program_that_cannot_go_leaves_what_starts_it() {
+        use std::os::unix::fs::PermissionsExt;
+        let home = temp_home("stuck");
+        let l = linux(&home);
+        let src = fake_program(&home.join("download"), "p");
+        assert!(install(&l, &src, &quiet()).ok());
+        let bin = l.program.parent().unwrap().to_path_buf();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o555)).unwrap();
+        if std::fs::write(bin.join("probe"), "").is_ok() {
+            // Root writes anywhere.
+            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+            std::fs::remove_dir_all(&home).unwrap();
+            return;
+        }
+        let out = uninstall(&l, false, None, &quiet());
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(out.error.unwrap().starts_with("cannot remove"));
+        assert!(l.program.exists());
+        assert!(
+            l.login.as_ref().unwrap().exists(),
+            "it still starts at login"
+        );
+        assert!(l.menu.as_ref().unwrap().exists());
+        std::fs::remove_dir_all(&home).unwrap();
+    }
+
+    #[test]
     fn macos_install_copies_the_app_and_loads_the_agent() {
         let home = temp_home("macos");
         let home_s = home.as_os_str().to_owned();
@@ -2699,8 +2768,8 @@ mod tests {
         assert_eq!(
             out.done,
             [
-                Done::Removed(agent.clone()),
                 Done::Removed(app.clone()),
+                Done::Removed(agent.clone()),
                 Done::StateRemoved(support.clone()),
                 Done::StateRemoved(l.state[1].clone()),
                 Done::Kept(l.config.clone()),
