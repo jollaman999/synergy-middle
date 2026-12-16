@@ -163,6 +163,17 @@ fn nice_of(pid: u32, tid: u32) -> i32 {
     nices(pid).into_iter().find(|t| t.0 == tid).unwrap().1
 }
 
+/// rtkit refuses a user more than about 25 requests per 20 s, counting
+/// every process of the user: other relays and test runs of the same user
+/// can use it up. Says so when `line` shows such a refusal.
+fn burst_limit(line: &str) -> bool {
+    let refused = line.contains("refused: ") && line.contains("Device or resource busy");
+    if refused {
+        println!("skipped: rtkit's burst limit for this user refused a thread");
+    }
+    refused
+}
+
 #[test]
 fn the_client_threads_get_rtkits_nice() {
     wait_for_rtkit();
@@ -223,6 +234,9 @@ fn the_client_threads_get_rtkits_nice() {
         println!("skipped: rtkit did not raise the client");
         return;
     }
+    if burst_limit(&line) {
+        return;
+    }
     let nice: i32 = line
         .split(" nice ")
         .nth(1)
@@ -254,6 +268,9 @@ fn the_client_threads_get_rtkits_nice() {
     assert_eq!(nice_of(pid, tid), 0);
     let line = wait_line(&log, "client priority: ", 15 * s, &seen);
     println!("{line}");
+    if burst_limit(&line) {
+        return;
+    }
     assert_eq!(nice_of(pid, tid), nice, "{line}");
     assert_eq!(nice_of(pid, pid), 0, "asked again for the main thread");
     assert!(
