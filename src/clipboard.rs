@@ -2146,6 +2146,75 @@ mod tests {
         }
     }
 
+    /// Writes to `end` until the kernel has taken nothing for a while,
+    /// in smaller pieces when a large one is refused: a system may refuse
+    /// a write larger than the room left while a small one still fits.
+    fn fill(end: &TcpStream) -> usize {
+        let data = [0u8; 64 << 10];
+        let mut piece = data.len();
+        let mut filled = 0;
+        let mut last_taken = Instant::now();
+        end.set_nonblocking(true).unwrap();
+        while last_taken.elapsed() < Duration::from_millis(300) {
+            match (&*end).write(&data[..piece]) {
+                Ok(n) => {
+                    filled += n;
+                    last_taken = Instant::now();
+                    piece = (piece * 2).min(data.len());
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    if piece > 1 {
+                        piece /= 2;
+                    } else {
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                }
+                Err(e) => panic!("{e}"),
+            }
+        }
+        end.set_nonblocking(false).unwrap();
+        filled
+    }
+
+    #[derive(Debug, PartialEq)]
+    enum Seen {
+        Wrote(usize),
+        /// The error, and how long the write waited.
+        Failed(io::ErrorKind, Duration),
+        Cut,
+    }
+
+    /// A server end that tells how the hub's writes to it went.
+    struct Watched {
+        stream: TcpStream,
+        seen: Sender<Seen>,
+    }
+
+    impl Write for Watched {
+        fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+            self.stream.write(b)
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            self.stream.flush()
+        }
+    }
+
+    impl ServerEnd for Watched {
+        fn write_within(&mut self, data: &[u8], wait: Duration) -> io::Result<()> {
+            let t0 = Instant::now();
+            let result = self.stream.write_within(data, wait);
+            let _ = self.seen.send(match &result {
+                Ok(()) => Seen::Wrote(data.len()),
+                Err(e) => Seen::Failed(e.kind(), t0.elapsed()),
+            });
+            result
+        }
+        fn cut(&mut self) {
+            self.stream.cut();
+            let _ = self.seen.send(Seen::Cut);
+        }
+    }
+
     #[test]
     fn a_server_that_takes_nothing_is_cut_off_and_the_next_one_served() {
         let rig = Rig::new(true);
@@ -2155,28 +2224,30 @@ mod tests {
         let (mut server, _) = listener.accept().unwrap();
         // The server stops reading: fill what the kernel buffers.
         let filler = server_end.try_clone().unwrap();
-        filler.set_nonblocking(true).unwrap();
-        let mut filled = 0;
-        loop {
-            match (&filler).write(&[0u8; 64 << 10]) {
-                Ok(n) => filled += n,
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
-                Err(e) => panic!("{e}"),
-            }
-        }
-        filler.set_nonblocking(false).unwrap();
+        let filled = fill(&filler);
         let _unstick = ShutOnDrop(filler);
-        let link = rig.hub.link(Arc::new(Mutex::new(server_end)));
+        let (seen_tx, seen) = mpsc::channel();
+        let link = rig.hub.link(Arc::new(Mutex::new(Watched {
+            stream: server_end,
+            seen: seen_tx,
+        })));
         link.send_down(cinn(1));
         link.send_down(encode(b"COUT"));
         copy(&rig, &sink, sc::MIME_TEXT, b"stuck");
-
         // The client connects again; the new connection's clipboard works.
         let next = rig.hub.link(Arc::new(Mutex::new(Wire::default())));
         for f in sc::clipboard_frames(0, 0, &text_clip(b"next")) {
             next.send_down(f);
         }
-        match rig.calls.recv_timeout(SEND_WAIT + WAIT) {
+        match seen.recv_timeout(SEND_WAIT + WAIT) {
+            Ok(Seen::Failed(_, waited)) => assert!(
+                waited >= SEND_WAIT / 2,
+                "failed after {waited:?}, before its time limit"
+            ),
+            other => panic!("the hub's first write: {other:?}, after {filled} bytes filled"),
+        }
+        assert_eq!(seen.recv_timeout(WAIT), Ok(Seen::Cut));
+        match rig.calls.recv_timeout(WAIT) {
             Ok(Call::Set(_)) => {}
             other => panic!("expected an offer, got {other:?}"),
         }
