@@ -285,6 +285,10 @@ fn listen_change_moves_new_clients_and_keeps_old_ones() {
         line,
         format!("settings applied: listen 127.0.0.1:{old} -> 127.0.0.1:{new}")
     );
+    assert!(
+        !relay.has_line("did not wake up"),
+        "the old accept thread was left behind"
+    );
 
     let refused = TcpStream::connect(("127.0.0.1", old)).map(|_| ());
     assert_eq!(

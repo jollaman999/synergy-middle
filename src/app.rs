@@ -357,12 +357,18 @@ fn serve_client(shared: &Arc<Shared>, client: TcpStream, listen: SocketAddr) {
     shared.changed();
 }
 
+/// How long stopping a listening socket waits for its accept thread to
+/// end before leaving it behind.
+const ACCEPT_STOP_WAIT: Duration = Duration::from_secs(1);
+
 /// A listening socket and the thread accepting on it.
 struct Listening {
     addr: SocketAddr,
     socket: TcpListener,
     stop: Arc<AtomicBool>,
     thread: JoinHandle<()>,
+    /// Disconnected once the thread has ended.
+    ended: mpsc::Receiver<()>,
 }
 
 impl Listening {
@@ -372,7 +378,9 @@ impl Listening {
         let stop = Arc::new(AtomicBool::new(false));
         let stopped = Arc::clone(&stop);
         let shared = Arc::clone(shared);
+        let (ending, ended) = mpsc::channel::<()>();
         let thread = thread::spawn(move || {
+            let _ending = ending;
             let mut door = Door::default();
             for conn in accepting.incoming() {
                 if stopped.load(Ordering::Relaxed) {
@@ -410,15 +418,36 @@ impl Listening {
             socket,
             stop,
             thread,
+            ended,
         })
     }
 
     /// Stops accepting and closes the socket. Connections already accepted
-    /// keep running.
+    /// keep running. An accept thread that could not be woken, e.g. when
+    /// the interface of the address went away, is left behind rather than
+    /// waited for: it ends at the next connection it accepts.
     fn stop(self) {
         self.stop.store(true, Ordering::Relaxed);
         wake_accept(&self.socket, self.addr);
-        let _ = self.thread.join();
+        if !join_within(self.thread, &self.ended, ACCEPT_STOP_WAIT) {
+            eprintln!(
+                "stopped listening on {}, but its thread did not wake up; left behind",
+                self.addr
+            );
+        }
+    }
+}
+
+/// Joins `thread` if `ended` disconnects within `wait`, as it does when
+/// the thread ends; otherwise lets the thread run on. Returns whether it
+/// was joined.
+fn join_within(thread: JoinHandle<()>, ended: &mpsc::Receiver<()>, wait: Duration) -> bool {
+    match ended.recv_timeout(wait) {
+        Err(RecvTimeoutError::Timeout) => false,
+        Ok(()) | Err(RecvTimeoutError::Disconnected) => {
+            let _ = thread.join();
+            true
+        }
     }
 }
 
@@ -1719,6 +1748,36 @@ mod tests {
             d.failed("Invalid argument (os error 22)".to_string(), at(61_100))
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn an_accept_thread_that_is_not_woken_is_left_behind() {
+        let socket = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = socket.local_addr().unwrap();
+        let (ending, ended) = mpsc::channel::<()>();
+        let stuck = thread::spawn(move || {
+            let _ending = ending;
+            let _ = socket.accept();
+        });
+        let t0 = Instant::now();
+        assert!(!join_within(stuck, &ended, Duration::from_millis(200)));
+        let waited = t0.elapsed();
+        assert!(
+            waited >= Duration::from_millis(200) && waited < Duration::from_secs(2),
+            "{waited:?}"
+        );
+        let _ = TcpStream::connect(addr).unwrap();
+        assert_eq!(
+            ended.recv_timeout(Duration::from_secs(5)),
+            Err(RecvTimeoutError::Disconnected),
+            "the thread left behind ends at the next connection"
+        );
+
+        let (ending, ended) = mpsc::channel::<()>();
+        let quick = thread::spawn(move || drop(ending));
+        let t0 = Instant::now();
+        assert!(join_within(quick, &ended, Duration::from_secs(5)));
+        assert!(t0.elapsed() < Duration::from_secs(1), "{:?}", t0.elapsed());
     }
 
     #[test]
