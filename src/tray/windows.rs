@@ -2,20 +2,28 @@
 //! the thread that created the icon, so the icon lives on its own thread
 //! and updates are posted to it.
 //!
+//! They are posted to a message-only window of that thread rather than to
+//! the thread itself: while the menu is open its own loop runs and drops
+//! messages that have no window, and a quit lost that way would leave
+//! `Drop` waiting for the thread forever.
+//!
 //! tray-icon keeps the first click handler it is given for the life of the
 //! process, so that handler only forwards to `CLICKS`, which the tray thread
 //! empties when it ends; otherwise the action sender would never be dropped.
 
+use std::cell::Cell;
+use std::sync::atomic::{AtomicIsize, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex, Once};
 use std::thread::JoinHandle;
 
 use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
-use windows_sys::Win32::System::Threading::GetCurrentThreadId;
+use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    DispatchMessageW, GetMessageW, GetSystemMetrics, MSG, PM_NOREMOVE, PeekMessageW,
-    PostThreadMessageW, SM_CXSMICON, TranslateMessage, WM_APP, WM_USER,
+    CallWindowProcW, CreateWindowExW, DestroyWindow, DispatchMessageW, EndMenu, GWLP_WNDPROC,
+    GetMessageW, GetSystemMetrics, HWND_MESSAGE, MSG, PostMessageW, SM_CXSMICON, SetWindowLongPtrW,
+    TranslateMessage, WM_APP, WNDPROC,
 };
 
 use super::{APP_NAME, MenuEntry, TrayAction, TrayStatus, icon};
@@ -38,9 +46,18 @@ const SETUP_ID: &str = "synergy-middle-setup";
 /// Where left clicks on the icon go while a tray thread runs.
 static CLICKS: Mutex<Option<Sender<TrayAction>>> = Mutex::new(None);
 static CLICK_HANDLER: Once = Once::new();
+/// The window procedure of the STATIC class, which the message window
+/// passes on to for everything but its own messages.
+static STATIC_PROC: AtomicIsize = AtomicIsize::new(0);
+
+thread_local! {
+    /// Set on the tray thread when the quit message arrived.
+    static QUITTING: Cell<bool> = const { Cell::new(false) };
+}
 
 pub struct Handle {
-    thread_id: u32,
+    /// The message window, as an integer so that the handle can be sent.
+    window: usize,
     pending: Arc<Mutex<Option<TrayStatus>>>,
     thread: Option<JoinHandle<()>>,
 }
@@ -49,7 +66,7 @@ impl Handle {
     pub fn update(&self, status: TrayStatus) {
         *self.pending.lock().unwrap() = Some(status);
         unsafe {
-            PostThreadMessageW(self.thread_id, WM_TRAY_UPDATE, 0, 0);
+            PostMessageW(self.window as HWND, WM_TRAY_UPDATE, 0, 0);
         }
     }
 }
@@ -59,7 +76,7 @@ impl Handle {
 impl Drop for Handle {
     fn drop(&mut self) {
         unsafe {
-            PostThreadMessageW(self.thread_id, WM_TRAY_QUIT, 0, 0);
+            PostMessageW(self.window as HWND, WM_TRAY_QUIT, 0, 0);
         }
         if let Some(t) = self.thread.take() {
             let _ = t.join();
@@ -182,25 +199,82 @@ fn click_action(event: &TrayIconEvent) -> Option<TrayAction> {
     }
 }
 
+/// Handles the messages `Handle` posts. The menu's loop calls it too, so a
+/// quit ends an open menu; an update is applied by `run` once the menu's
+/// loop has returned.
+unsafe extern "system" fn window_proc(
+    window: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match message {
+        WM_TRAY_QUIT => {
+            QUITTING.with(|q| q.set(true));
+            unsafe {
+                EndMenu();
+            }
+            0
+        }
+        WM_TRAY_UPDATE => 0,
+        _ => {
+            let previous = STATIC_PROC.load(Ordering::Relaxed);
+            // SAFETY: `previous` is what SetWindowLongPtrW returned for
+            // GWLP_WNDPROC, a window procedure or 0, the same size as WNDPROC.
+            let previous = unsafe { std::mem::transmute::<isize, WNDPROC>(previous) };
+            unsafe { CallWindowProcW(previous, window, message, wparam, lparam) }
+        }
+    }
+}
+
+/// A message-only window on this thread whose procedure is `window_proc`.
+/// It is of the system's STATIC class, so no class has to be registered.
+fn message_window() -> Result<HWND, String> {
+    let class: Vec<u16> = "STATIC\0".encode_utf16().collect();
+    let window = unsafe {
+        CreateWindowExW(
+            0,
+            class.as_ptr(),
+            std::ptr::null(),
+            0,
+            0,
+            0,
+            0,
+            0,
+            HWND_MESSAGE,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null(),
+        )
+    };
+    if window.is_null() {
+        return Err(format!(
+            "cannot create the tray message window: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    let proc: unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT = window_proc;
+    let previous = unsafe { SetWindowLongPtrW(window, GWLP_WNDPROC, proc as usize as isize) };
+    STATIC_PROC.store(previous, Ordering::Relaxed);
+    Ok(window)
+}
+
 fn run(
     initial: TrayStatus,
     actions: Sender<TrayAction>,
     pending: Arc<Mutex<Option<TrayStatus>>>,
-    ready: Sender<Result<u32, String>>,
+    ready: Sender<Result<usize, String>>,
 ) {
     let mut msg: MSG = unsafe { std::mem::zeroed() };
-    // Creates this thread's message queue before anyone posts to it.
-    unsafe {
-        PeekMessageW(
-            &mut msg,
-            std::ptr::null_mut(),
-            WM_USER,
-            WM_USER,
-            PM_NOREMOVE,
-        );
-    }
     let tray = match build(&initial) {
         Ok(tray) => tray,
+        Err(e) => {
+            let _ = ready.send(Err(e));
+            return;
+        }
+    };
+    let window = match message_window() {
+        Ok(window) => window,
         Err(e) => {
             let _ = ready.send(Err(e));
             return;
@@ -237,26 +311,26 @@ fn run(
             }
         }));
     });
-    let _ = ready.send(Ok(unsafe { GetCurrentThreadId() }));
+    let _ = ready.send(Ok(window as usize));
 
     loop {
         let r = unsafe { GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) };
         if r <= 0 {
             break;
         }
-        if msg.hwnd.is_null() && msg.message == WM_TRAY_QUIT {
-            break;
-        }
-        if msg.hwnd.is_null() && msg.message == WM_TRAY_UPDATE {
-            if let Some(status) = pending.lock().unwrap().take() {
-                apply(&tray, &status);
-            }
-            continue;
-        }
         unsafe {
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
+        if QUITTING.with(Cell::get) {
+            break;
+        }
+        if let Some(status) = pending.lock().unwrap().take() {
+            apply(&tray, &status);
+        }
+    }
+    unsafe {
+        DestroyWindow(window);
     }
     MenuEvent::set_event_handler(None);
     *CLICKS.lock().unwrap_or_else(|e| e.into_inner()) = None;
@@ -271,7 +345,7 @@ pub fn spawn(initial: TrayStatus, actions: Sender<TrayAction>) -> Result<Handle,
         .name("tray-windows".into())
         .spawn(move || run(initial, actions, thread_pending, ready_tx))
         .map_err(|e| e.to_string())?;
-    let thread_id = match ready_rx.recv() {
+    let window = match ready_rx.recv() {
         Ok(Ok(id)) => id,
         Ok(Err(e)) => {
             let _ = thread.join();
@@ -283,7 +357,7 @@ pub fn spawn(initial: TrayStatus, actions: Sender<TrayAction>) -> Result<Handle,
         }
     };
     Ok(Handle {
-        thread_id,
+        window,
         pending,
         thread: Some(thread),
     })
@@ -327,6 +401,31 @@ mod tests {
                 "round {round}"
             );
             assert!(CLICKS.lock().unwrap().is_none(), "round {round}");
+        }
+    }
+
+    #[test]
+    fn a_quit_reaches_the_window_through_a_loop_that_knows_nothing_of_it() {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{PM_REMOVE, PeekMessageW};
+        let window = message_window().unwrap();
+        unsafe {
+            PostMessageW(window, WM_TRAY_UPDATE, 0, 0);
+            PostMessageW(window, WM_TRAY_QUIT, 0, 0);
+        }
+        // Like the menu's loop: it dispatches what it gets and drops thread
+        // messages, which have no window to go to.
+        let mut msg: MSG = unsafe { std::mem::zeroed() };
+        let mut dispatched = 0;
+        while unsafe { PeekMessageW(&mut msg, std::ptr::null_mut(), 0, 0, PM_REMOVE) } != 0 {
+            dispatched += 1;
+            unsafe {
+                DispatchMessageW(&msg);
+            }
+        }
+        assert!(dispatched >= 2, "{dispatched}");
+        assert!(QUITTING.with(Cell::get));
+        unsafe {
+            DestroyWindow(window);
         }
     }
 
