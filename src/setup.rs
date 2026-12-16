@@ -235,6 +235,19 @@ impl Layout {
     }
 }
 
+/// The Windows program `path` under `%SystemRoot%\System32`: started by a
+/// bare name, Windows looks for it beside this program first.
+pub fn windows_program(path: &str) -> PathBuf {
+    windows_program_in(std::env::var_os("SystemRoot"), path)
+}
+
+fn windows_program_in(root: Option<OsString>, path: &str) -> PathBuf {
+    let root = root
+        .filter(|r| !r.is_empty())
+        .map_or_else(|| PathBuf::from(r"C:\Windows"), PathBuf::from);
+    Os::Windows.join(&root, &["System32", path])
+}
+
 /// True when this program is installed for this user.
 pub fn is_installed() -> bool {
     Layout::current().is_some_and(|l| l.is_installed())
@@ -1943,7 +1956,8 @@ mod sys {
              $l.Description = 'Set the Synergy server and polling rate for synergy-middle'; \
              $l.Save()";
         let dir = s.program.parent().unwrap_or(Path::new(""));
-        let out = Command::new("powershell")
+        let powershell = super::windows_program(r"WindowsPowerShell\v1.0\powershell.exe");
+        let out = Command::new(powershell)
             .args([
                 "-NoProfile",
                 "-NonInteractive",
@@ -2247,6 +2261,22 @@ mod tests {
         assert_eq!(
             Layout::of(Os::Windows, env_of(&[("LOCALAPPDATA", r"C:\L")])),
             None
+        );
+    }
+
+    #[test]
+    fn windows_programs_are_started_by_their_full_path() {
+        assert_eq!(
+            windows_program_in(Some(r"D:\Win".into()), "rundll32.exe"),
+            PathBuf::from(r"D:\Win\System32\rundll32.exe")
+        );
+        assert_eq!(
+            windows_program_in(None, r"WindowsPowerShell\v1.0\powershell.exe"),
+            PathBuf::from(r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe")
+        );
+        assert_eq!(
+            windows_program_in(Some("".into()), "rundll32.exe"),
+            PathBuf::from(r"C:\Windows\System32\rundll32.exe")
         );
     }
 

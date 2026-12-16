@@ -376,7 +376,7 @@ fn row(ui: &mut egui::Ui, width: f32, name: &str, lines: &[egui::RichText]) {
 fn open_url(url: &str) {
     #[cfg(windows)]
     let mut cmd = {
-        let mut c = Command::new("rundll32");
+        let mut c = Command::new(crate::setup::windows_program("rundll32.exe"));
         c.arg("url.dll,FileProtocolHandler");
         c
     };
