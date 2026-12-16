@@ -874,6 +874,7 @@ fn install_steps(
             retire_service(layout, sys, done)?;
         }
         Os::Windows => {
+            remove_moved_aside(layout, done);
             if let Some(icon) = &layout.icon {
                 files.write(icon, ICO_ICON, false)?;
                 done.push(Done::Installed(icon.clone()));
@@ -1009,7 +1010,12 @@ fn uninstall_steps(
     }
     match &layout.app {
         Some(app) => remove(app, done)?,
-        None => remove_program(layout, sys, done)?,
+        None => {
+            if layout.os == Os::Windows {
+                remove_moved_aside(layout, done);
+            }
+            remove_program(layout, sys, done)?
+        }
     }
     retire_service(layout, sys, done)?;
     if layout.os == Os::Windows && (sys.remove_run_value)()? {
@@ -1073,12 +1079,41 @@ fn remove_program(layout: &Layout, sys: &System, done: &mut Vec<Done>) -> Result
     Ok(())
 }
 
+/// How `move_aside` names the programs it moves, before the process id.
+const MOVED_ASIDE: &str = "synergy-middle-removed-";
+
+/// Deletes the programs an earlier uninstall moved aside (`move_aside`), in
+/// the program's folder and the temporary folder: Windows deletes them at
+/// the next restart only for an administrator. One still running stays.
+fn remove_moved_aside(layout: &Layout, done: &mut Vec<Done>) {
+    let dirs = layout
+        .program
+        .parent()
+        .into_iter()
+        .chain(layout.temp.as_deref());
+    for dir in dirs {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if name.starts_with(MOVED_ASIDE)
+                && name.ends_with(".exe")
+                && std::fs::remove_file(entry.path()).is_ok()
+            {
+                done.push(Done::Removed(entry.path()));
+            }
+        }
+    }
+}
+
 /// Moves the program `path`, which cannot be deleted while it runs, out of
 /// the way under a name of its own (`n` tells the copies apart): to the
 /// temporary folder `temp`, or beside itself when `temp` is on another
 /// drive, where a file cannot be renamed to. Gives where it went.
 fn move_aside(os: Os, path: &Path, temp: Option<&Path>, n: usize) -> Result<PathBuf, String> {
-    let name = format!("synergy-middle-removed-{}-{n}.exe", std::process::id());
+    let name = format!("{MOVED_ASIDE}{}-{n}.exe", std::process::id());
     let places = temp
         .map(|t| os.join(t, &[&name]))
         .into_iter()
@@ -2715,6 +2750,40 @@ mod tests {
         let gone = home.join("bin").join("gone");
         let e = move_aside(Os::Linux, &gone, Some(&temp), 1).unwrap_err();
         assert!(e.starts_with("moving it away failed too (to "), "{e}");
+        std::fs::remove_dir_all(&home).unwrap();
+    }
+
+    #[test]
+    fn programs_moved_aside_before_are_deleted_later() {
+        let home = temp_home("moved");
+        let prog = fake_program(&home.join("bin"), "installed");
+        let temp = home.join("temp");
+        std::fs::create_dir_all(&temp).unwrap();
+        let beside = home.join("bin").join("synergy-middle-removed-11-0.exe");
+        let in_temp = temp.join("synergy-middle-removed-12-1.exe");
+        let other = temp.join("other.exe");
+        for p in [&beside, &in_temp, &other] {
+            std::fs::write(p, "x").unwrap();
+        }
+        let l = Layout {
+            program: prog.clone(),
+            temp: Some(temp.clone()),
+            ..linux(&home)
+        };
+        let mut done = Vec::new();
+        remove_moved_aside(&l, &mut done);
+        assert_eq!(
+            done,
+            [
+                Done::Removed(beside.clone()),
+                Done::Removed(in_temp.clone())
+            ]
+        );
+        assert!(!beside.exists() && !in_temp.exists());
+        assert!(other.exists() && prog.exists(), "nothing else");
+        let mut again = Vec::new();
+        remove_moved_aside(&l, &mut again);
+        assert!(again.is_empty());
         std::fs::remove_dir_all(&home).unwrap();
     }
 

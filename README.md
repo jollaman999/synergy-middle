@@ -276,8 +276,10 @@ starts again from the installed copy. When it is installed the menu offers
 removes what was installed and the logs and state, keeps the config file
 unless "Also delete the config file" is ticked, and synergy-middle quits once
 the window is closed. On Windows the running program cannot be deleted; it is
-moved to `%TEMP%` (beside itself when `%TEMP%` is on another drive) and
-deleted at the next restart. A systemd user service set up with
+moved to `%TEMP%` (beside itself when `%TEMP%` is on another drive). Windows
+deletes it at the next restart when the uninstall ran as administrator;
+otherwise the window says where it went, and the next install or uninstall
+deletes it. A systemd user service set up with
 `install.sh --systemd` is turned off and its unit removed; uninstall stops a
 running one first, install leaves it running. When a folder cannot be
 written in, the window
