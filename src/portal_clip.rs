@@ -138,12 +138,17 @@ pub struct Portal {
 impl Portal {
     /// Starts the portal thread, which opens a session right away.
     pub fn start(opts: Options) -> io::Result<Self> {
+        Self::start_on(opts, None)
+    }
+
+    /// Like `start`, on the bus at `address`; `None` is the session bus.
+    fn start_on(opts: Options, address: Option<String>) -> io::Result<Self> {
         let (tx, rx) = mpsc::channel();
         let (events_tx, events) = mpsc::channel();
         let back = tx.clone();
         let worker = thread::Builder::new()
             .name("portal-clipboard".into())
-            .spawn(move || Worker::new(opts, rx, back, events_tx).run())?;
+            .spawn(move || Worker::new(opts, address, rx, back, events_tx).run())?;
         Ok(Self {
             tx,
             events,
@@ -487,12 +492,29 @@ struct Bus {
     portal: String,
 }
 
-/// Connects and subscribes to the portal's signals before any call.
-fn connect(generation: u64, tx: &Sender<Msg>) -> Result<Bus, Failure> {
-    let bus = |e: zbus::Error| Failure::Bus(e.to_string());
-    let conn = connection::Builder::session()
+/// Connects to the bus at `address`, or the session bus, and subscribes
+/// to the portal's signals before any call.
+fn connect(generation: u64, tx: &Sender<Msg>, address: Option<&str>) -> Result<Bus, Failure> {
+    let builder = match address {
+        Some(a) => connection::Builder::address(a),
+        None => connection::Builder::session(),
+    };
+    let conn = builder
         .and_then(|b| b.method_timeout(CALL_WAIT).build())
-        .map_err(bus)?;
+        .map_err(|e| Failure::Bus(e.to_string()))?;
+    match find_portal(&conn, generation, tx) {
+        Ok(portal) => Ok(Bus { conn, portal }),
+        Err(f) => {
+            // The signal threads hold the connection; closing it ends them.
+            let _ = conn.close();
+            Err(f)
+        }
+    }
+}
+
+/// Subscribes to the portal's signals and returns the portal's unique name.
+fn find_portal(conn: &Connection, generation: u64, tx: &Sender<Msg>) -> Result<String, Failure> {
+    let bus = |e: zbus::Error| Failure::Bus(e.to_string());
     let portal_signals = MatchRule::builder()
         .msg_type(Type::Signal)
         .path_namespace(PORTAL_PATH)
@@ -507,7 +529,7 @@ fn connect(generation: u64, tx: &Sender<Msg>) -> Result<Bus, Failure> {
         .map_err(bus)?
         .build();
     for rule in [portal_signals, owner_signals] {
-        let iter = MessageIterator::for_match_rule(rule, &conn, Some(64)).map_err(bus)?;
+        let iter = MessageIterator::for_match_rule(rule, conn, Some(64)).map_err(bus)?;
         let tx = tx.clone();
         thread::Builder::new()
             .name("portal-signals".into())
@@ -532,8 +554,7 @@ fn connect(generation: u64, tx: &Sender<Msg>) -> Result<Bus, Failure> {
             &(PORTAL,),
         )
         .map_err(bus)?;
-    let portal: String = reply.body().deserialize().map_err(bus)?;
-    Ok(Bus { conn, portal })
+    reply.body().deserialize().map_err(bus)
 }
 
 fn forward(iter: MessageIterator, generation: u64, tx: Sender<Msg>) {
@@ -569,6 +590,8 @@ fn new_token(n: u64) -> String {
 
 struct Worker {
     opts: Options,
+    /// The bus to use; `None` is the session bus.
+    address: Option<String>,
     rx: Receiver<Msg>,
     tx: Sender<Msg>,
     events: Sender<Event>,
@@ -586,9 +609,16 @@ struct Worker {
 }
 
 impl Worker {
-    fn new(opts: Options, rx: Receiver<Msg>, tx: Sender<Msg>, events: Sender<Event>) -> Self {
+    fn new(
+        opts: Options,
+        address: Option<String>,
+        rx: Receiver<Msg>,
+        tx: Sender<Msg>,
+        events: Sender<Event>,
+    ) -> Self {
         Self {
             opts,
+            address,
             rx,
             tx,
             events,
@@ -731,7 +761,7 @@ impl Worker {
     fn open(&mut self) -> Result<(), Failure> {
         if self.bus.is_none() {
             self.generation += 1;
-            self.bus = Some(connect(self.generation, &self.tx)?);
+            self.bus = Some(connect(self.generation, &self.tx, self.address.as_deref())?);
         }
         let conn = self.bus.as_ref().expect("set above").conn.clone();
         let call = |e: zbus::Error| match e {
@@ -1211,7 +1241,9 @@ fn read_all(fd: OwnedFd, limit: usize, wait: Duration) -> io::Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::{BufRead, BufReader};
     use std::os::unix::net::UnixStream;
+    use std::process::{Child, Command, Stdio};
 
     fn dict(items: &[(&str, Value)]) -> Dict {
         items
@@ -1438,5 +1470,150 @@ mod tests {
         let e = write_all(OwnedFd::from(w), &data, Duration::from_millis(50)).unwrap_err();
         assert_eq!(e.kind(), io::ErrorKind::TimedOut);
         drop(r);
+    }
+
+    /// A bus of its own, for as long as it lives.
+    struct PrivateBus {
+        daemon: Child,
+        dir: PathBuf,
+        address: String,
+    }
+
+    impl PrivateBus {
+        /// A bus with no services to start, or with `portal_file` one
+        /// naming the portal that cannot start (the bus refuses
+        /// `StartServiceByName` for a name no file names, even when the
+        /// name has an owner). `None` when there is no `dbus-daemon`.
+        fn start(name: &str, portal_file: bool) -> Option<PrivateBus> {
+            let dir = temp_dir(name);
+            let mut services = String::new();
+            if portal_file {
+                let sd = dir.join("services");
+                fs::create_dir_all(&sd).unwrap();
+                fs::write(
+                    sd.join("portal.service"),
+                    format!("[D-BUS Service]\nName={PORTAL}\nExec=/bin/false\n"),
+                )
+                .unwrap();
+                services = format!("<servicedir>{}</servicedir>", sd.display());
+            }
+            let config = dir.join("bus.conf");
+            fs::write(
+                &config,
+                format!(
+                    "<busconfig><type>session</type>\
+                     <listen>unix:dir={}</listen><auth>EXTERNAL</auth>{services}\
+                     <policy context=\"default\"><allow send_destination=\"*\"/>\
+                     <allow receive_sender=\"*\"/><allow own=\"*\"/></policy></busconfig>",
+                    dir.display()
+                ),
+            )
+            .unwrap();
+            let mut daemon = Command::new("dbus-daemon")
+                .arg(format!("--config-file={}", config.display()))
+                .args(["--nofork", "--print-address=1"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .ok()?;
+            let mut address = String::new();
+            BufReader::new(daemon.stdout.take().unwrap())
+                .read_line(&mut address)
+                .unwrap();
+            let address = address.trim().to_owned();
+            assert!(address.starts_with("unix:"), "{address:?}");
+            Some(PrivateBus {
+                daemon,
+                dir,
+                address,
+            })
+        }
+    }
+
+    impl Drop for PrivateBus {
+        fn drop(&mut self) {
+            let _ = self.daemon.kill();
+            let _ = self.daemon.wait();
+            let _ = fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    fn threads_named(name: &str) -> usize {
+        fs::read_dir("/proc/self/task")
+            .unwrap()
+            .filter_map(|t| fs::read_to_string(t.ok()?.path().join("comm")).ok())
+            .filter(|comm| comm.trim_end() == name)
+            .count()
+    }
+
+    fn open_fds() -> usize {
+        fs::read_dir("/proc/self/fd").unwrap().count()
+    }
+
+    fn until(what: &str, ok: impl Fn() -> bool) {
+        let t0 = Instant::now();
+        while !ok() {
+            assert!(t0.elapsed() < Duration::from_secs(3), "timed out: {what}");
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    const SIGNALS: &str = "portal-signals";
+
+    #[test]
+    fn signal_threads_end_with_their_connection() {
+        let Some(bus) = PrivateBus::start("signals", false) else {
+            eprintln!("no dbus-daemon; skipped");
+            return;
+        };
+        let fds = open_fds();
+        // Nothing on the bus is the portal: each attempt fails once it has
+        // subscribed to the portal's signals.
+        let opts = Options {
+            token_file: None,
+            ..Options::default()
+        };
+        let portal = Portal::start_on(opts, Some(bus.address.clone())).unwrap();
+        for _ in 0..3 {
+            match portal.events().recv_timeout(Duration::from_secs(10)) {
+                Ok(Event::Lost { retry: Some(_), .. }) => {}
+                other => panic!("expected a retry, got {other:?}"),
+            }
+        }
+        eprintln!(
+            "after 3 failed attempts: {} {SIGNALS} threads, fds {fds} -> {}",
+            threads_named(SIGNALS),
+            open_fds()
+        );
+        until("threads of failed attempts", || threads_named(SIGNALS) == 0);
+        portal.shutdown();
+
+        drop(bus);
+        eprintln!("after shutdown: fds {fds} -> {}", open_fds());
+
+        // A connection that found the portal: closing it as `drop_bus`
+        // does ends its threads.
+        let bus = PrivateBus::start("found", true).unwrap();
+        let owner = zbus::blocking::connection::Builder::address(bus.address.as_str())
+            .and_then(|b| b.name(PORTAL))
+            .and_then(|b| b.build())
+            .unwrap();
+        let (tx, rx) = mpsc::channel();
+        let found = connect(7, &tx, Some(&bus.address)).unwrap();
+        assert_eq!(
+            Some(found.portal.as_str()),
+            owner.unique_name().map(|n| n.as_str())
+        );
+        assert_eq!(threads_named(SIGNALS), 2);
+        let _ = found.conn.close();
+        until("threads of a closed connection", || {
+            threads_named(SIGNALS) == 0
+        });
+        assert!(matches!(
+            rx.recv_timeout(Duration::from_secs(1)),
+            Ok(Msg::BusLost { generation: 7, .. })
+        ));
+        eprintln!("at the end: fds {fds} -> {}", open_fds());
     }
 }
