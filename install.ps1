@@ -52,6 +52,20 @@ function Test-DeleteConfig {
     return ($answer -match '^\s*(y|yes)\s*$')
 }
 
+# Removes $Path and says so. What cannot go (in use, locked) is named and
+# kept in $Left, and the uninstall goes on, as the program's own does.
+function Remove-Path([string]$Path, [string]$Note = '', [switch]$Recurse) {
+    try {
+        Remove-Item -LiteralPath $Path -Recurse:$Recurse -Force -ErrorAction Stop
+    } catch {
+        Write-Host "could not remove ${Path}: $($_.Exception.Message)"
+        $script:Left += $Path
+        return $false
+    }
+    Write-Host "removed $Path$Note"
+    return $true
+}
+
 function Find-Source([string[]]$Candidates) {
     foreach ($c in $Candidates) {
         $path = Join-Path $PSScriptRoot $c
@@ -77,6 +91,7 @@ $Shortcut = Join-Path ([Environment]::GetFolderPath('Programs')) 'synergy-middle
 $StateDir = Join-Path $env:LOCALAPPDATA 'synergy-middle'
 
 if ($Uninstall -or $Purge) {
+    $Left = @()
     Remove-ItemProperty -Path $RunKey -Name $RunName -ErrorAction SilentlyContinue
     $procs = Get-Installed
     if ($procs.Count -gt 0) {
@@ -86,27 +101,30 @@ if ($Uninstall -or $Purge) {
     }
     foreach ($path in @($Shortcut, $Exe, $Ico)) {
         if (Test-Path -LiteralPath $path) {
-            Remove-Item -LiteralPath $path
-            Write-Host "removed $path"
+            Remove-Path $path | Out-Null
         }
     }
     if ((Test-Path -LiteralPath $InstallDir) -and -not (Get-ChildItem -LiteralPath $InstallDir -Force)) {
-        Remove-Item -LiteralPath $InstallDir
+        Remove-Item -LiteralPath $InstallDir -ErrorAction SilentlyContinue
     }
     if (Test-Path -LiteralPath $StateDir) {
-        Remove-Item -LiteralPath $StateDir -Recurse -Force
-        Write-Host "removed $StateDir (log, status, recorded traces)"
+        Remove-Path $StateDir ' (log, status, recorded traces)' -Recurse | Out-Null
     }
     if (Test-Path -LiteralPath $Conf) {
         if (Test-DeleteConfig) {
-            Remove-Item -LiteralPath $Conf
-            Write-Host "removed $Conf"
-            if (-not (Get-ChildItem -LiteralPath $ConfDir -Force)) {
-                Remove-Item -LiteralPath $ConfDir
+            if ((Remove-Path $Conf) -and -not (Get-ChildItem -LiteralPath $ConfDir -Force)) {
+                Remove-Item -LiteralPath $ConfDir -ErrorAction SilentlyContinue
             }
         } else {
             Write-Host "kept $Conf"
         }
+    }
+    if ($Left.Count -gt 0) {
+        Write-Host ''
+        Write-Host 'Left in place: in use, by a synergy-middle started from another folder, say.'
+        Write-Host 'Quit it from its tray icon and run this script again to remove:'
+        $Left | ForEach-Object { Write-Host "  $_" }
+        exit 1
     }
     exit 0
 }
