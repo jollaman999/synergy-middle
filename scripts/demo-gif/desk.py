@@ -6,6 +6,7 @@
 #   desk.py serve                 hold the sessions, answer on SOCK
 #   desk.py CMD ARGS...           send one command to the server
 # Commands: move X Y [SECONDS] | click [left|right] | key KEYSYM |
+#   keys KEYSYM... (held down in order, then let go, as for Ctrl+V) |
 #   shot PATH | rec PATH | stop | windows | movewin TITLE X Y | pos
 import json, math, os, socket, subprocess, sys, threading, time
 
@@ -90,6 +91,15 @@ def serve():
             rds.NotifyKeyboardKeysym(k, True)
             time.sleep(0.04)
             rds.NotifyKeyboardKeysym(k, False)
+            return "ok"
+        if cmd == "keys":
+            ks = [int(k, 0) for k in a[1:]]
+            for k in ks:
+                rds.NotifyKeyboardKeysym(k, True)
+                time.sleep(0.04)
+            for k in reversed(ks):
+                rds.NotifyKeyboardKeysym(k, False)
+                time.sleep(0.04)
             return "ok"
         if cmd == "pos":
             return f"{state['x']:.0f} {state['y']:.0f}"

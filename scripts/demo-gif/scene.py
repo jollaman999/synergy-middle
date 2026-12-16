@@ -13,12 +13,20 @@ from layout import L
 OUT = sys.argv[1]
 LOG = os.path.expanduser("~/.local/state/synergy-middle/synergy-middle.log")
 LATE = "/tmp/late"
+COPY = "/tmp/copy"
 RATE_RE = re.compile(r"polling rate ([0-9]+)Hz -> ([0-9]+)Hz")
-SETTINGS = "synergy-middle settings"
-INFO = "synergy-middle info"
+LANG = os.environ.get("DEMO_LANG", "en")
+# Window titles are the relay's, in the take's language; GNOME's dialog
+# and the text editor are found by their window class.
+SETTINGS = {"en": "synergy-middle settings", "ko": "synergy-middle 설정"}[LANG]
+INFO = {"en": "synergy-middle info", "ko": "synergy-middle 정보"}[LANG]
+DIALOG = "xdg-desktop-portal-gnome"
+EDITOR = "org.gnome.TextEditor"
+# What the fake Synergy server copies.
+COPIED = {"en": "Copied on the Synergy server", "ko": "Synergy 서버에서 복사한 글"}[LANG]
 LATE_MS = int(os.environ.get("LATE_MS", "20"))
 LATE_SECS = float(os.environ.get("LATE_SECS", "2.5"))
-RISE_TO = int(os.environ.get("RISE_TO", "2000"))
+RISE_TO = int(os.environ.get("RISE_TO", "8000"))
 DOWN_TIMEOUT = float(os.environ.get("DOWN_TIMEOUT", "45"))
 UP_TIMEOUT = float(os.environ.get("UP_TIMEOUT", "90"))
 
@@ -39,22 +47,24 @@ def mark(name, *vals):
 
 
 def fail(why):
+    if t_rec is None:
+        sys.exit("scene: " + why)
     mark("fail", why)
     stop()
     sys.exit("scene: " + why)
 
 
-def window(title):
+def window(title, key="title"):
     for w in json.loads(d("windows")):
-        if w["title"] == title:
+        if w[key] == title:
             return w
     return None
 
 
-def wait_window(title, present=True, timeout=15):
+def wait_window(title, present=True, timeout=15, key="title"):
     end = time.time() + timeout
     while time.time() < end:
-        w = window(title)
+        w = window(title, key)
         if (w is not None) == present:
             return w
         time.sleep(0.1)
@@ -129,54 +139,52 @@ def stop():
     print(f"recorded {frames} frames, startup lag {lag:.2f}s", flush=True)
 
 
-try:
-    os.unlink(LATE)
-except FileNotFoundError:
-    pass
+for f in (LATE, COPY):
+    try:
+        os.unlink(f)
+    except FileNotFoundError:
+        pass
+# The relay asked for the clipboard when it started; GNOME shows its
+# Remote Desktop dialog until it is answered.
+dlg = wait_window(DIALOG, key="wmclass")
 d("move", *L["park"])
 time.sleep(0.5)
 t_rec = float(d("rec", f"{OUT}/take.mkv").split()[1])
 time.sleep(1.5)
 mark("start")
+at(dlg, "dlg_input", 1.0)
+time.sleep(0.3)
+d("click")
+time.sleep(0.8)                                  # the toggle turns on, Share wakes
+at(dlg, "dlg_share", 0.6)
+time.sleep(0.3)
+d("click")
+if not wait_log(r"clipboard: ready", 0, 10):
+    fail("no 'clipboard: ready' in the log")
+wait_window(DIALOG, present=False, key="wmclass")
+d("move", *L["park"], 0.6)
+time.sleep(1.0)
+mark("allowed")
 d("move", *L["tray"], 0.8)
 d("click")
-time.sleep(2.2)                                  # menu: Connected, 1000 Hz
-mark("menu_fixed")
+time.sleep(2.2)                                  # menu: Connected, the rate
+mark("menu")
 d("move", *L["menu_settings"], 0.5)
 time.sleep(0.2)
 d("click")
 w = wait_window(SETTINGS)
 time.sleep(0.3)
 mark("settings_open", w["x"], w["y"], w["w"], w["h"])
+# egui keeps showing a tooltip for a window the pointer never entered;
+# crossing it clears that.
+at(w, "inside", 0.5)
 d("move", *L["park"], 0.6)
-time.sleep(1.8)                                  # form above, live log below
+time.sleep(1.8)                                  # adaptive 250-8000 Hz, clipboard on
 mark("settings")
-w = window(SETTINGS)
-at(w, "mode_combo", 0.6)
-time.sleep(0.15)
-d("click")
-time.sleep(0.6)                                  # combo open
-at(w, "mode_adaptive", 0.35)
-time.sleep(0.25)
-d("click")
-time.sleep(1.2)                                  # adaptive: min/max appear
-n = len(lines())
-at(w, "save", 0.5)
-time.sleep(0.25)
-d("click")
-if not wait_log(r"settings applied: mode fixed -> adaptive", n, 5):
-    fail("no 'settings applied' in the log")
-if not wait_log(r"adaptive signal: round trip to the Synergy client", n, 15):
-    fail("no round trip signal in the log")
-d("move", *L["park"], 0.6)
-mark("saved")
-r = wait_rate(n, "up", 1001, 15)
-if not r:
-    fail("no rate rise after the save")
-time.sleep(3.0)                                  # the panel reads the log every 0.5 s
-mark("rising", *r)
-# Quick answers: let it climb further before the client falls behind.
-r = wait_rate(n, "up", RISE_TO, 30)
+time.sleep(3.0)                                  # the live log: the rate climbing
+mark("rising")
+# Quick answers: let it climb to the top before the client falls behind.
+r = wait_rate(0, "up", RISE_TO, 60)
 if not r:
     fail(f"rate not up to {RISE_TO} Hz")
 time.sleep(1.5)
@@ -210,18 +218,63 @@ if not r:
     fail(f"rate not up to {goal} Hz in {UP_TIMEOUT}s")
 time.sleep(1.5)
 mark("up", *r)
+time.sleep(1.5)
+
+# The clipboard: a text editor opens here, the server copies a line, and
+# Ctrl+V pastes it.
+mark("editor_start")
+subprocess.Popen(["gnome-text-editor", "--standalone", "--new-window"],
+                 stdout=open("/tmp/editor.log", "w"), stderr=subprocess.STDOUT)
+e = wait_window(EDITOR, key="wmclass", timeout=30)
+time.sleep(1.0)
+e = window(EDITOR, key="wmclass")
+mark("editor", e["x"], e["y"], e["w"], e["h"])
+time.sleep(1.0)
+n = len(lines())
+with open(COPY, "w", encoding="utf-8") as f:
+    f.write(COPIED)
+if not wait_log(r"clipboard: server -> desktop", n, 10):
+    fail("no 'clipboard: server -> desktop' in the log")
+at(e, "editor_text", 0.7)
+time.sleep(0.2)
+d("click")
 time.sleep(0.5)
+d("keys", "0xffe3", "0x76")                      # Ctrl+V
+time.sleep(0.4)
+d("move", *L["park"], 0.6)
+time.sleep(2.5)
+mark("pasted")
+
+# Fixed mode: one rate, always.
 w = window(SETTINGS)
+at(w, "title", 0.7)
+time.sleep(0.15)
+d("click")
+time.sleep(0.6)                                  # the settings window comes up
+mark("fixed_start")
+at(w, "mode_combo", 0.6)
+time.sleep(0.15)
+d("click")
+time.sleep(0.6)                                  # combo open
+at(w, "mode_fixed", 0.35)
+time.sleep(0.25)
+d("click")
+time.sleep(1.2)                                  # polling_rate in place of min/max
+n = len(lines())
+at(w, "save", 0.5)
+time.sleep(0.25)
+d("click")
+if not wait_log(r"settings applied: mode adaptive -> fixed", n, 5):
+    fail("no 'settings applied' in the log")
+time.sleep(1.5)
+mark("fixed")
 at(w, "close", 0.8)
 time.sleep(0.2)
 d("click")
 wait_window(SETTINGS, present=False)
-d("move", *L["park"], 0.6)
-time.sleep(1.2)
-mark("closed")
 d("move", *L["tray"], 0.8)
 d("click")
-time.sleep(0.8)
+time.sleep(2.0)                                  # menu: the fixed rate
 mark("info_menu")
 d("move", *L["menu_info"], 0.5)
 time.sleep(0.2)

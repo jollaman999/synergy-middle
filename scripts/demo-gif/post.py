@@ -49,27 +49,68 @@ def edited(t, segments):
     return base
 
 
+# Caption texts by DEMO_LANG; "{later}" becomes "(N s later) " where a wait
+# was cut out just before.
+TEXTS = {
+    "en": {
+        "font": "Ubuntu Sans",
+        "later": "({} s later) ",
+        "ask": "First start: GNOME asks once to share the clipboard",
+        "tray": "synergy-middle runs in the tray, in adaptive mode by default",
+        "settings": "Settings...: adaptive 250-8000 Hz, clipboard shared, live log",
+        "timing": "No display server socket here, so it times the client's answers",
+        "climb": "{later}The client answers quickly, so the rate climbs",
+        "late": "Now the client answers late for a moment (busy, simulated)...",
+        "down": "{later}...so the rate steps down, to any Hz in between",
+        "calm": "The client keeps up again...",
+        "back": "{later}...so the rate climbs back, towards 8000 Hz",
+        "paste": "Copied on the server PC, pasted here",
+        "fixed": "Or pick fixed: one rate, always",
+        "info": "Info...: the version and the relay's live state",
+    },
+    "ko": {
+        "font": "Noto Sans CJK KR",
+        "later": "({}초 뒤) ",
+        "ask": "처음 시작하면 GNOME 이 클립보드 공유를 한 번 묻습니다",
+        "tray": "synergy-middle 은 트레이에서 실행됩니다. 기본은 adaptive 모드",
+        "settings": "설정...: adaptive 250-8000 Hz, 클립보드 공유, 실시간 로그",
+        "timing": "여기엔 디스플레이 서버 소켓이 없어 클라이언트 응답 시간을 잽니다",
+        "climb": "{later}클라이언트가 빨리 응답하니 레이트가 오릅니다",
+        "late": "이번엔 클라이언트가 잠깐 늦게 응답합니다(바쁜 상황 흉내)...",
+        "down": "{later}...그래서 레이트가 내려갑니다(사이의 어떤 Hz 로든)",
+        "calm": "클라이언트가 다시 따라옵니다...",
+        "back": "{later}...그래서 레이트가 다시 8000 Hz 쪽으로 오릅니다",
+        "paste": "서버 PC 에서 복사, 여기에 붙여넣기",
+        "fixed": "고정 모드도 고를 수 있습니다: 늘 같은 레이트",
+        "info": "정보...: 버전과 중계기의 실시간 상태",
+    },
+}
+T = TEXTS[os.environ.get("DEMO_LANG", "en")]
+
+
 def plan(m):
     raw = [  # source time ranges kept, in order
         (m["start"] - 1.2, m["rising"]),
         (m["risen"] - 2.0, m["late_shown"]),
         (m["down"] - 1.0, m["calm_shown"]),
-        (m["up"] - 1.0, m["end"] + 0.3),
+        (m["up"] - 1.0, m["editor_start"]),
+        (m["editor"] - 0.3, m["end"] + 0.3),
     ]
     segments, gaps = cut(raw)
-    later = [f"({g} s later) " if g else "" for g in gaps]
+    later = [T["later"].format(g) if g else "" for g in gaps]
     captions = [  # (source start, source end, text)
-        (raw[0][0], m["menu_fixed"], "synergy-middle runs in the tray: fixed 1000 Hz for now"),
-        (m["menu_fixed"], m["settings"], "Tray menu: Settings... opens the settings, with the live log"),
-        (m["settings"], m["saved"], "Switch mode to adaptive and Save: applied at once"),
-        (m["saved"], raw[1][0], "No display server socket here, so it times the client's answers"),
-        (raw[1][0], m["late_on"], f"{later[1]}The client answers quickly, so the rate climbs"),
-        (m["late_on"], raw[2][0], "Now the client answers late for a moment (busy, simulated)..."),
-        (raw[2][0], m["late_off"], f"{later[2]}...so the rate steps down, to any Hz in between"),
-        (m["late_off"], raw[3][0], "The client keeps up again..."),
-        (raw[3][0], m["up"] + 1.5, f"{later[3]}...so the rate climbs back, towards 8000 Hz"),
-        (m["up"] + 1.5, m["info_menu"], "Close: the window goes, the relay keeps running in the tray"),
-        (m["info_menu"], raw[3][1], "Info...: the version and the relay's live state"),
+        (raw[0][0], m["allowed"], T["ask"]),
+        (m["allowed"], m["menu"], T["tray"]),
+        (m["menu"], m["settings"], T["settings"]),
+        (m["settings"], raw[1][0], T["timing"]),
+        (raw[1][0], m["late_on"], T["climb"].format(later=later[1])),
+        (m["late_on"], raw[2][0], T["late"]),
+        (raw[2][0], m["late_off"], T["down"].format(later=later[2])),
+        (m["late_off"], raw[3][0], T["calm"]),
+        (raw[3][0], m["up"] + 1.5, T["back"].format(later=later[3])),
+        (m["up"] + 1.5, m["pasted"], T["paste"]),
+        (m["pasted"], m["info_menu"], T["fixed"]),
+        (m["info_menu"], raw[4][1], T["info"]),
     ]
     return segments, captions
 
@@ -106,7 +147,7 @@ def main(out, gif, frames):
             "BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, "
             "Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n"
             # dark text on a light box, so the caption reads in a light themed GIF
-            f"Style: Cap,Ubuntu Sans,{fs},&H00302C2C,&H00302C2C,&H18F2F2F2,&H00000000,0,0,0,0,100,100,0,0,3,"
+            f"Style: Cap,{T['font']},{fs},&H00302C2C,&H00302C2C,&H18F2F2F2,&H00000000,0,0,0,0,100,100,0,0,3,"
             "7,0,2,20,20,14,1\n\n"
             "[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
         )

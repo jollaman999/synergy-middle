@@ -10,6 +10,12 @@ export WAYLAND_DISPLAY=wayland-0 DISPLAY=:0
 export XCURSOR_THEME=Yaru XCURSOR_SIZE=24
 export DBUS_SYSTEM_BUS_ADDRESS=unix:path=/tmp/sysbus
 export SCREEN=${SCREEN:-1024x976}
+# The language of the take: en keeps the image's default locale, ko runs
+# the whole session (GNOME and the relay) in Korean.
+export DEMO_LANG=${DEMO_LANG:-en}
+if [ "$DEMO_LANG" = ko ]; then
+    export LANG=ko_KR.UTF-8 LANGUAGE=ko
+fi
 if [ -s /tmp/bus ]; then
     DBUS_SESSION_BUS_ADDRESS=$(cat /tmp/bus)
     export DBUS_SESSION_BUS_ADDRESS

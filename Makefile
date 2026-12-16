@@ -12,6 +12,9 @@ OUT ?= dist/out
 # windows-x86_64 windows-aarch64, or linux, windows, x86_64, aarch64 for two
 # of them. Empty builds all four.
 TARGETS ?=
+# The languages `make demo-gif` films: en writes docs/demo.gif, ko
+# docs/demo.ko.gif.
+DEMO_LANGS ?= en ko
 # The commit the info window shows for the docker-* targets.
 COMMIT := $(shell git rev-parse --short HEAD 2>/dev/null || echo unknown)
 
@@ -46,8 +49,10 @@ help:
 	@echo "  docker-linux     same as docker-linux-x86_64"
 	@echo "  docker-windows   same as docker-windows-x86_64"
 	@echo "  icons            redraw contrib/synergy-middle.ico"
-	@echo "  demo-gif         build, then film docs/demo.gif in a throwaway"
-	@echo "                   Ubuntu 26.04 GNOME container (docker)"
+	@echo "  demo-gif         build, then film docs/demo.gif (English) and"
+	@echo "                   docs/demo.ko.gif (Korean) in a throwaway"
+	@echo "                   Ubuntu 26.04 GNOME container (docker);"
+	@echo "                   DEMO_LANGS=ko films that one only"
 	@echo "  clean            cargo clean (dist/ is kept)"
 
 build:
@@ -101,7 +106,10 @@ icons:
 	$(CARGO) run --example make_icons -- contrib/synergy-middle.ico
 
 demo-gif: build
-	scripts/demo-gif/record.sh target/release/synergy-middle docs/demo.gif
+	for l in $(DEMO_LANGS); do \
+		gif=docs/demo.gif; [ "$$l" = en ] || gif=docs/demo.$$l.gif; \
+		DEMO_LANG=$$l scripts/demo-gif/record.sh target/release/synergy-middle "$$gif" || exit 1; \
+	done
 
 clean:
 	$(CARGO) clean

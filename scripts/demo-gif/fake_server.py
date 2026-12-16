@@ -1,9 +1,13 @@
 # Stand-in Synergy server: hello, QINF, then CIAK, CROP, DSOP, CINN and a
 # cursor that keeps circling (DMMV at about 1000 Hz), CALV every second.
-# usage: fake_server.py PORT
-import math, socket, struct, sys, threading, time
+# When the file COPY_FILE appears, its text is copied on the server: the
+# cursor leaves (COUT), the server takes the clipboard (CCLP), and on the next
+# enter (CINN) sends it as DCLP chunks, as a Synergy server does.
+# usage: fake_server.py PORT [COPY_FILE]
+import math, os, socket, struct, sys, threading, time
 
 port = int(sys.argv[1])
+copy_file = sys.argv[2] if len(sys.argv) > 2 else None
 
 
 def frame(payload):
@@ -25,6 +29,27 @@ def frames(c):
             buf = buf[4 + n:]
 
 
+def clipboard_frames(seq, text):
+    """The text clipboard (id 0) as DCLP start, data and end chunks."""
+    data = text.encode()
+    marshalled = struct.pack(">III", 1, 0, len(data)) + data
+
+    def dclp(mark, chunk):
+        return frame(b"DCLP" + struct.pack(">BIBI", 0, seq, mark, len(chunk)) + chunk)
+
+    return dclp(1, str(len(marshalled)).encode()) + dclp(2, marshalled) + dclp(3, b"")
+
+
+def take_copy():
+    """The text to copy, once, when COPY_FILE has appeared."""
+    if not copy_file or not os.path.exists(copy_file):
+        return None
+    with open(copy_file, encoding="utf-8") as f:
+        text = f.read().strip()
+    os.unlink(copy_file)
+    return text
+
+
 def reader(c, got):
     for f in frames(c):
         tag = f[:7] if f.startswith(b"Synergy") else f[:4]
@@ -44,7 +69,8 @@ def serve(c):
     c.sendall(frame(b"QINF"))
     time.sleep(0.2)
     c.sendall(frame(b"CIAK") + frame(b"CROP") + frame(b"DSOP" + struct.pack(">I", 0)))
-    c.sendall(frame(b"CINN" + struct.pack(">hhIH", 960, 540, 1, 0)))
+    seq = 1
+    c.sendall(frame(b"CINN" + struct.pack(">hhIH", 960, 540, seq, 0)))
     print("entered, client said:", got, flush=True)
     t0 = time.monotonic()
     next_calv = t0 + 1
@@ -58,6 +84,12 @@ def serve(c):
         if now >= next_calv:
             out += frame(b"CALV")
             next_calv += 1
+        text = take_copy() if i % 50 == 0 else None
+        if text is not None:
+            seq += 1
+            out += frame(b"COUT") + frame(b"CCLP" + struct.pack(">BI", 0, 0))
+            out += frame(b"CINN" + struct.pack(">hhIH", x, y, seq, 0)) + clipboard_frames(seq, text)
+            print("copied on the server:", repr(text), "seq", seq, flush=True)
         c.sendall(out)
         i += 1
         # about 1000 moves a second

@@ -4,9 +4,9 @@
 # shellcheck source=/dev/null
 . /v/env.sh
 cp /v/config.yaml "$HOME"/.config/synergy-middle/config.yaml
-rm -f /tmp/late
+rm -f /tmp/late /tmp/copy
 cd "$HOME" || exit 1
-python3 /v/fake_server.py 24799 > /tmp/fs.log 2>&1 &
+python3 /v/fake_server.py 24799 /tmp/copy > /tmp/fs.log 2>&1 &
 echo $! > /tmp/fs.pid
 # Without WAYLAND_DISPLAY the windows open through Xwayland.
 env -u WAYLAND_DISPLAY "$HOME"/bin/synergy-middle > /tmp/relay.out 2> /tmp/relay.err &

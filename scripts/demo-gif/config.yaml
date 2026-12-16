@@ -1,6 +1,4 @@
 upstream: 127.0.0.1:24799
 listen: 127.0.0.1:24800
-mode: fixed
-polling_rate: 1000
-clipboard: false
+clipboard: true
 update: off

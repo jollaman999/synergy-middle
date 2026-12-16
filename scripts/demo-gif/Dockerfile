@@ -1,4 +1,6 @@
-# Stock Ubuntu 26.04 GNOME session pieces, run headless for recording.
+# Stock Ubuntu 26.04 GNOME session pieces, run headless for recording,
+# with the desktop portal for the clipboard, a text editor to paste into and
+# Korean for the Korean take.
 FROM ubuntu:26.04
 ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -13,5 +15,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
       ffmpeg python3-pil fonts-dejavu-core libxkbcommon0 libwayland-client0 libwayland-egl1 \
       libxcursor1 libxrandr2 libxi6 libx11-xcb1 libxkbcommon-x11-0 gir1.2-dbusmenu-glib-0.4 at-spi2-core procps iproute2 \
       gnome-control-center-data gsettings-desktop-schemas \
+      xdg-desktop-portal xdg-desktop-portal-gnome gnome-text-editor \
+      locales language-pack-ko language-pack-gnome-ko fonts-noto-cjk \
+ && locale-gen en_US.UTF-8 ko_KR.UTF-8 \
  && rm -rf /var/lib/apt/lists/*
 RUN id ubuntu >/dev/null 2>&1 && (usermod -l user -d /home/user -m ubuntu && groupmod -n user ubuntu) || useradd -m -u 1000 -s /bin/bash user
