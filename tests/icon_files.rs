@@ -65,3 +65,15 @@ fn ico_is_the_drawing_at_every_size() {
         );
     }
 }
+
+#[test]
+fn the_demo_palette_keeps_the_tray_dot_colours() {
+    let post = std::fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/demo-gif/post.py"),
+    )
+    .unwrap();
+    for icon::Rgb(r, g, b) in [icon::LIME, icon::AMBER, icon::GRAY, icon::RED] {
+        let hex = format!("\"{r:02x}{g:02x}{b:02x}\"");
+        assert!(post.contains(&hex), "post.py's DOT_COLORS lacks {hex}");
+    }
+}

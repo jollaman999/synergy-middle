@@ -10,6 +10,11 @@ FPS = int(os.environ.get("GIF_FPS", "12"))
 COLORS = int(os.environ.get("GIF_COLORS", "80"))
 STATS = os.environ.get("GIF_STATS", "full")
 DITHER = os.environ.get("GIF_DITHER", "none")
+# The tray dot's colours (LIME, AMBER, GRAY, RED in src/tray/icon.rs). The
+# dot is a few pixels, too few to earn a place among the palette's colours,
+# so without these lime came out beige. Boxes of them go into what the
+# palette is made from, not into the GIF.
+DOT_COLORS = ["8fd14f", "d29922", "8c959f", "cf222e"]
 
 
 def read_marks(path):
@@ -116,7 +121,9 @@ def main(out, gif, frames):
         + "".join(f"[s{i}]" for i in range(len(segments)))
         + f"concat=n={len(segments)}:v=1[c];"
         + f"[c]fps={FPS},scale={w}:{h}:flags=lanczos,ass={ass},split[x][y];"
-        + f"[x]palettegen=max_colors={COLORS}:stats_mode={STATS}[p];"
+        + "[x]format=rgb24,"
+        + ",".join(f"drawbox=x={20 + 60 * i}:y=20:w=40:h=40:color=0x{c}:t=fill" for i, c in enumerate(DOT_COLORS))
+        + f",palettegen=max_colors={COLORS}:stats_mode={STATS}[p];"
         + f"[y][p]paletteuse=dither={DITHER}:diff_mode=rectangle"
     )
     subprocess.run(["ffmpeg", "-loglevel", "error", "-y", "-i", take, "-filter_complex", graph, gif], check=True)
