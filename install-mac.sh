@@ -4,7 +4,11 @@
 #
 #   install-mac.sh              copy synergy-middle.app to ~/Applications,
 #                               start it now and at every login (LaunchAgent)
-#   install-mac.sh --uninstall  remove everything but the config file
+#   install-mac.sh --uninstall  stop it and remove it with its log and state;
+#                               asks whether to delete the config file too
+#                               (kept when there is no terminal to ask on)
+#   install-mac.sh --purge      the same, and delete the config file without
+#                               asking
 #
 # The app is not signed by a known developer. Running this script with sh
 # takes the quarantine flag off the installed copy, so macOS opens it
@@ -12,7 +16,7 @@
 set -eu
 
 usage() {
-    echo "usage: $0 [--uninstall]"
+    echo "usage: $0 [--uninstall | --purge]"
 }
 
 action=install
@@ -21,6 +25,7 @@ case $# in
 1)
     case $1 in
     --uninstall) action=uninstall ;;
+    --purge) action=purge ;;
     -h | --help)
         usage
         exit 0
@@ -49,6 +54,7 @@ program="$app/Contents/MacOS/synergy-middle"
 agent="$HOME/Library/LaunchAgents/$label.plist"
 conf_dir="$HOME/Library/Application Support/synergy-middle"
 conf="$conf_dir/config.yaml"
+log_dir="$HOME/Library/Logs/synergy-middle"
 domain="gui/$(id -u)"
 
 pick() {
@@ -69,6 +75,53 @@ agent_loaded() {
     launchctl print "$domain/$label" >/dev/null 2>&1
 }
 
+# This user's processes that run the installed program: the relay and its
+# settings or info window, also when started by hand.
+installed_pids() {
+    ps -x -o pid= -o comm= | while read -r pid comm; do
+        if [ "$comm" = "$program" ]; then
+            echo "$pid"
+        fi
+    done
+}
+
+stop_installed() {
+    pids=$(installed_pids)
+    [ -n "$pids" ] || return 0
+    # shellcheck disable=SC2086
+    kill $pids 2>/dev/null || true
+    n=0
+    while [ "$n" -lt 50 ]; do
+        left=
+        for pid in $pids; do
+            if kill -0 "$pid" 2>/dev/null; then
+                left="$left $pid"
+            fi
+        done
+        [ -n "$left" ] || break
+        sleep 0.1
+        n=$((n + 1))
+    done
+    if [ -n "$left" ]; then
+        # shellcheck disable=SC2086
+        kill -9 $left 2>/dev/null || true
+    fi
+    echo "stopped synergy-middle ($(printf '%s' "$pids" | tr '\n' ' '))"
+}
+
+# True when the config file should go: always with --purge, else when the
+# answer on the terminal is yes.
+delete_config() {
+    [ "$action" = purge ] && return 0
+    [ -t 0 ] || return 1
+    printf 'Also delete the config file %s? [y/N] ' "$conf"
+    read -r answer || return 1
+    case $answer in
+    y | Y | yes | Yes | YES) return 0 ;;
+    *) return 1 ;;
+    esac
+}
+
 # Stops the copy launchd started and unloads the agent.
 stop_agent() {
     if agent_loaded; then
@@ -82,8 +135,9 @@ stop_agent() {
     fi
 }
 
-if [ "$action" = uninstall ]; then
+if [ "$action" = uninstall ] || [ "$action" = purge ]; then
     stop_agent
+    stop_installed
     if [ -e "$agent" ]; then
         rm -f "$agent"
         echo "removed $agent"
@@ -92,10 +146,24 @@ if [ "$action" = uninstall ]; then
         rm -rf "$app"
         echo "removed $app"
     fi
-    echo "kept $conf"
-    if running; then
-        echo
-        echo "synergy-middle is still running; quit it from its menu bar icon."
+    if [ -d "$log_dir" ]; then
+        rm -rf "${log_dir:?}"
+        echo "removed $log_dir"
+    fi
+    # The state (status, locks, recorded traces) shares the folder with the
+    # config file.
+    if [ -d "$conf_dir" ]; then
+        find "$conf_dir" -mindepth 1 -maxdepth 1 ! -name config.yaml -exec rm -rf {} +
+        echo "removed the state in $conf_dir (status, recorded traces)"
+    fi
+    if [ -e "$conf" ]; then
+        if delete_config; then
+            rm -f "$conf"
+            echo "removed $conf"
+            rmdir "$conf_dir" 2>/dev/null || true
+        else
+            echo "kept $conf"
+        fi
     fi
     exit 0
 fi

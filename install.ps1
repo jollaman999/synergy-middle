@@ -2,11 +2,16 @@
 # Run from the unpacked release archive:
 #   powershell -ExecutionPolicy Bypass -File install.ps1
 #   powershell -ExecutionPolicy Bypass -File install.ps1 -Uninstall
+#   powershell -ExecutionPolicy Bypass -File install.ps1 -Purge
 # The program goes to %LOCALAPPDATA%\Programs\synergy-middle, starts at login
 # (HKCU Run key) and gets a "synergy-middle settings" Start menu shortcut.
-# -Uninstall removes all of that but keeps %APPDATA%\synergy-middle\config.yaml.
+# -Uninstall stops it and removes all of that with its log and state in
+# %LOCALAPPDATA%\synergy-middle, and asks whether to delete
+# %APPDATA%\synergy-middle\config.yaml too (kept when nobody can answer).
+# -Purge does the same and deletes the config file without asking.
 param(
-    [switch]$Uninstall
+    [switch]$Uninstall,
+    [switch]$Purge
 )
 
 $ErrorActionPreference = 'Stop'
@@ -24,14 +29,27 @@ function Convert-ToWindowsConfig([string]$Text) {
     return ($out -join "`n")
 }
 
+# The relay and its settings or info windows started from the installed copy.
+function Get-Installed {
+    @(Get-Process -Name 'synergy-middle' -ErrorAction SilentlyContinue |
+        Where-Object { $_.Path -and ($_.Path -ieq $Exe) })
+}
+
 function Test-Running {
-    $procs = Get-Process -Name 'synergy-middle' -ErrorAction SilentlyContinue
-    foreach ($p in $procs) {
-        if ($p.Path -and ($p.Path -ieq $Exe)) {
-            return $true
-        }
+    return (Get-Installed).Count -gt 0
+}
+
+# True when the config file should go: always with -Purge, else when the
+# answer is yes. Nobody to ask (input redirected) keeps it.
+function Test-DeleteConfig {
+    if ($Purge) {
+        return $true
     }
-    return $false
+    if (-not [Environment]::UserInteractive -or [Console]::IsInputRedirected) {
+        return $false
+    }
+    $answer = Read-Host "Also delete the config file $Conf? [y/N]"
+    return ($answer -match '^\s*(y|yes)\s*$')
 }
 
 function Find-Source([string[]]$Candidates) {
@@ -56,15 +74,16 @@ $Conf = Join-Path $ConfDir 'config.yaml'
 $RunKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
 $RunName = 'synergy-middle'
 $Shortcut = Join-Path ([Environment]::GetFolderPath('Programs')) 'synergy-middle settings.lnk'
+$StateDir = Join-Path $env:LOCALAPPDATA 'synergy-middle'
 
-if (Test-Running) {
-    Write-Host "synergy-middle is running from $Exe."
-    Write-Host 'Quit it from its tray icon, then run this script again.'
-    exit 1
-}
-
-if ($Uninstall) {
+if ($Uninstall -or $Purge) {
     Remove-ItemProperty -Path $RunKey -Name $RunName -ErrorAction SilentlyContinue
+    $procs = Get-Installed
+    if ($procs.Count -gt 0) {
+        $procs | Stop-Process -Force
+        $procs | Wait-Process -Timeout 10 -ErrorAction SilentlyContinue
+        Write-Host ("stopped synergy-middle (" + (($procs | ForEach-Object { $_.Id }) -join ' ') + ")")
+    }
     foreach ($path in @($Shortcut, $Exe, $Ico)) {
         if (Test-Path -LiteralPath $path) {
             Remove-Item -LiteralPath $path
@@ -74,8 +93,28 @@ if ($Uninstall) {
     if ((Test-Path -LiteralPath $InstallDir) -and -not (Get-ChildItem -LiteralPath $InstallDir -Force)) {
         Remove-Item -LiteralPath $InstallDir
     }
-    Write-Host "kept $Conf"
+    if (Test-Path -LiteralPath $StateDir) {
+        Remove-Item -LiteralPath $StateDir -Recurse -Force
+        Write-Host "removed $StateDir (log, status, recorded traces)"
+    }
+    if (Test-Path -LiteralPath $Conf) {
+        if (Test-DeleteConfig) {
+            Remove-Item -LiteralPath $Conf
+            Write-Host "removed $Conf"
+            if (-not (Get-ChildItem -LiteralPath $ConfDir -Force)) {
+                Remove-Item -LiteralPath $ConfDir
+            }
+        } else {
+            Write-Host "kept $Conf"
+        }
+    }
     exit 0
+}
+
+if (Test-Running) {
+    Write-Host "synergy-middle is running from $Exe."
+    Write-Host 'Quit it from its tray icon, then run this script again.'
+    exit 1
 }
 
 $src = Find-Source @('synergy-middle.exe', 'target\x86_64-pc-windows-gnu\release\synergy-middle.exe', 'target\release\synergy-middle.exe')

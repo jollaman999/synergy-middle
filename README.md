@@ -193,7 +193,11 @@ error in the config file.
 
 `./install.sh --systemd` runs it as a systemd user service without a tray
 instead (`systemctl --user enable --now synergy-middle`).
-`./install.sh --uninstall` removes everything but the config file.
+`./install.sh --uninstall` stops synergy-middle and removes it with its log
+and state (`~/.local/state/synergy-middle`, recorded traces included); run
+in a terminal it asks whether to delete the config file too, and keeps it
+when there is no terminal to ask on. `./install.sh --purge` deletes the
+config file without asking.
 To go back, set the server address in the Synergy client to the real server
 again and quit synergy-middle from the tray.
 
@@ -213,8 +217,10 @@ program to `%LOCALAPPDATA%\Programs\synergy-middle`, creates
 `%APPDATA%\synergy-middle\config.yaml` from the example with `clipboard:
 false`, starts it at login and
 adds a "synergy-middle settings" Start menu entry with the icon from
-`synergy-middle.ico`. `install.ps1 -Uninstall`
-removes it. Adaptive mode is the default here too: with no compositor queue
+`synergy-middle.ico`. `install.ps1 -Uninstall` stops it and removes it with
+its log and state (`%LOCALAPPDATA%\synergy-middle`), and asks whether to
+delete the config file too; `install.ps1 -Purge` deletes that without
+asking. Adaptive mode is the default here too: with no compositor queue
 to read, the relay times the client's answers (see How it works). A config
 made by an older install.ps1 says `mode: fixed` and stays fixed until it is
 changed.
@@ -240,7 +246,9 @@ with `clipboard: false` if it does not exist yet, starts synergy-middle at login
 it right away: a pointer icon appears in the menu bar. Then choose Settings
 from that icon, set `upstream` to your Synergy server, and set the server
 address in the Synergy client to `127.0.0.1` (port 24800).
-`sh install-mac.sh --uninstall` removes everything but the config file.
+`sh install-mac.sh --uninstall` stops it and removes it with its log
+(`~/Library/Logs/synergy-middle`) and state, and asks whether to delete the
+config file too; `sh install-mac.sh --purge` deletes that without asking.
 
 The app is not signed by a registered developer. `install-mac.sh` takes the
 quarantine flag off the copy it installs, so macOS opens it without asking.

@@ -169,7 +169,9 @@ XEmbed 트레이로도 띄웁니다. 확장이 없는 순정 GNOME 에는 트레
 
 `./install.sh --systemd` 는 트레이 없이 systemd 사용자 서비스로 돌립니다
 (`systemctl --user enable --now synergy-middle`). `./install.sh --uninstall` 은
-설정 파일만 남기고 지웁니다. 되돌리려면 Synergy 클라이언트의 서버 주소를 원래
+synergy-middle 을 멈추고 로그·상태(`~/.local/state/synergy-middle`, 기록한 트레이스
+포함)와 함께 지웁니다. 터미널에서 돌리면 설정 파일도 지울지 묻고, 물을 터미널이
+없으면 남깁니다. `./install.sh --purge` 는 묻지 않고 설정 파일까지 지웁니다. 되돌리려면 Synergy 클라이언트의 서버 주소를 원래
 서버로 다시 바꾸고 트레이에서 synergy-middle 을 끕니다.
 
 ### Windows
@@ -186,8 +188,9 @@ CPU 에 맞는 압축 파일을 내려받습니다(PowerShell 에서 `$env:PROCE
 프로그램을 `%LOCALAPPDATA%\Programs\synergy-middle` 에 복사하고,
 `%APPDATA%\synergy-middle\config.yaml` 을 예시에서 `clipboard: false` 로 바꿔 만들고, 로그인할 때 자동으로
 띄우고, 시작 메뉴에 "synergy-middle settings" 를 `synergy-middle.ico` 아이콘으로
-넣습니다. `install.ps1 -Uninstall`
-로 지웁니다. 여기서도 자동 조절 모드가 기본입니다. 읽을 컴포지터 대기열이 없으므로
+넣습니다. `install.ps1 -Uninstall` 은 실행 중인 것을 멈추고 로그·상태
+(`%LOCALAPPDATA%\synergy-middle`)와 함께 지우며, 설정 파일도 지울지 묻습니다.
+`install.ps1 -Purge` 는 묻지 않고 설정 파일까지 지웁니다. 여기서도 자동 조절 모드가 기본입니다. 읽을 컴포지터 대기열이 없으므로
 클라이언트의 답 시간을 잽니다(동작 방식 참고). 예전 install.ps1 이 만든 설정은
 `mode: fixed` 라서 바꾸기 전까지 fixed 로 돕니다.
 
@@ -210,8 +213,9 @@ sh install-mac.sh
 `~/Library/LaunchAgents/io.github.jollaman999.synergy-middle.plist` 로 로그인할 때
 띄우게 한 뒤 바로 띄웁니다. 메뉴 막대에 포인터 아이콘이 나옵니다. 그 아이콘의 설정에서
 `upstream` 을 Synergy 서버로 정하고, Synergy 클라이언트의 서버 주소를 `127.0.0.1`
-(포트 24800)로 바꿉니다. `sh install-mac.sh --uninstall` 은 설정 파일만 남기고
-지웁니다.
+(포트 24800)로 바꿉니다. `sh install-mac.sh --uninstall` 은 실행 중인 것을 멈추고
+로그(`~/Library/Logs/synergy-middle`)·상태와 함께 지우며, 설정 파일도 지울지 묻습니다.
+`sh install-mac.sh --purge` 는 묻지 않고 설정 파일까지 지웁니다.
 
 앱은 등록된 개발자 서명이 없습니다. `install-mac.sh` 가 설치한 사본의 격리(quarantine)
 표시를 지우므로 macOS 가 묻지 않고 엽니다. 압축을 푼 앱을 직접 열려면 오른쪽 버튼으로

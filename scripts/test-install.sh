@@ -14,8 +14,12 @@ mkdir -p "$pkg" "$stub"
 cp "$repo/install.sh" "$repo/contrib/config.example.yaml" \
     "$repo/contrib/synergy-middle.service" "$repo/contrib/synergy-middle.desktop" \
     "$repo/contrib/synergy-middle-settings.desktop" "$repo/contrib/synergy-middle.svg" "$pkg/"
-printf '#!/bin/sh\necho fake\n' >"$pkg/synergy-middle"
+# A copy of perl stands in for the program, so a running "synergy-middle"
+# can be started from the installed path and stopped by --uninstall. (sleep
+# will not do: coreutils may be one program that goes by its own name.)
+cp "$(command -v perl)" "$pkg/synergy-middle"
 chmod 755 "$pkg/synergy-middle"
+real_pgrep=$(command -v pgrep)
 
 cat >"$stub/systemctl" <<'EOF'
 #!/bin/sh
@@ -26,9 +30,10 @@ is-enabled) [ "${STUB_ENABLED:-0}" = 1 ] ;;
 *) exit 0 ;;
 esac
 EOF
-cat >"$stub/pgrep" <<'EOF'
+cat >"$stub/pgrep" <<EOF
 #!/bin/sh
-[ "${STUB_RUNNING:-0}" = 1 ]
+[ "\${STUB_RUNNING:-0}" = 1 ] && exit 0
+exec "$real_pgrep" "\$@"
 EOF
 chmod 755 "$stub/systemctl" "$stub/pgrep"
 
@@ -40,6 +45,7 @@ autostart="$home/.config/autostart/synergy-middle.desktop"
 menu="$home/.local/share/applications/synergy-middle-settings.desktop"
 icon="$home/.local/share/icons/hicolor/scalable/apps/synergy-middle.svg"
 unit="$home/.config/systemd/user/synergy-middle.service"
+state="$home/.local/state/synergy-middle"
 
 failed=0
 check() {
@@ -61,8 +67,8 @@ not_stopped() {
 run() {
     : >"$log"
     rc=0
-    env -u XDG_CONFIG_HOME -u XDG_DATA_HOME HOME="$home" PATH="$stub:$PATH" \
-        STUB_LOG="$log" "$pkg/install.sh" "$@" >"$tmp/out" 2>&1 || rc=$?
+    env -u XDG_CONFIG_HOME -u XDG_DATA_HOME -u XDG_STATE_HOME HOME="$home" PATH="$stub:$PATH" \
+        STUB_LOG="$log" "$pkg/install.sh" "$@" </dev/null >"$tmp/out" 2>&1 || rc=$?
 }
 
 mkdir -p "$home"
@@ -107,14 +113,40 @@ check "stopped service is disabled" grep -qx -- "--user disable synergy-middle" 
 check "stopped service loses its unit file" test ! -e "$unit"
 
 run --systemd
+mkdir -p "$state"
+echo log >"$state/synergy-middle.log"
+"$bin" -e 'sleep 300' &
+relay=$!
+sleep 0.2
+check "the stand-in program runs" kill -0 "$relay"
 STUB_ENABLED=1 run --uninstall
+stopped=1
+if kill -0 "$relay" 2>/dev/null; then
+    stopped=0
+    kill "$relay"
+fi
+wait "$relay" 2>/dev/null || true
 check "uninstall exits 0" test "$rc" = 0
+check "uninstall stops the installed program" test "$stopped" = 1
+check "uninstall says it stopped it" grep -q "^stopped synergy-middle ($relay" "$tmp/out"
+check "uninstall removes the log and state" test ! -e "$state"
 check "uninstall removes the binary" test ! -e "$bin"
 check "uninstall removes autostart" test ! -e "$autostart"
 check "uninstall removes the menu entry" test ! -e "$menu"
 check "uninstall removes the icon" test ! -e "$icon"
 check "uninstall removes the unit" test ! -e "$unit"
-check "uninstall keeps the config" test -f "$conf"
+check "uninstall keeps the config without a terminal to ask on" test -f "$conf"
+
+run --systemd
+STUB_ENABLED=1 STUB_ACTIVE=1 run --uninstall
+check "uninstall stops a running service" grep -qx -- "--user stop synergy-middle" "$log"
+
+run
+run --purge
+check "purge exits 0" test "$rc" = 0
+check "purge removes the binary" test ! -e "$bin"
+check "purge removes the config" test ! -e "$conf"
+check "purge removes the empty config folder" test ! -e "$(dirname "$conf")"
 
 run --bogus
 check "unknown option exits 2" test "$rc" = 2
