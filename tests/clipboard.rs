@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use synergy_middle::clipboard::{Desktop, DesktopEvent, EventSink, Hub, Opener};
+use synergy_middle::clipboard::{Desktop, DesktopEvent, EventSink, Hub, Opener, ServerEnd};
 use synergy_middle::frame::{FrameBuf, abs_move, encode};
 use synergy_middle::relay;
 use synergy_middle::synergy_clip::{
@@ -346,6 +346,7 @@ fn the_hub_follows_the_newest_connection() {
             Ok(())
         }
     }
+    impl ServerEnd for W {}
     let newer = rig.hub.link(Arc::new(Mutex::new(W(Arc::clone(&wire)))));
     newer.send_down(cinn(42));
     rig.copy_on_desktop(b"to the newer one");
@@ -356,6 +357,34 @@ fn the_hub_follows_the_newest_connection() {
     }
     assert_eq!(*wire.lock().unwrap(), encode_cclp(ID_CLIPBOARD, 42));
     drop(newer);
+    rig.finish();
+}
+
+#[test]
+fn a_server_that_stops_reading_is_disconnected() {
+    let mut rig = Rig::new(true);
+    let mut options = b"DSOP\x00\x00\x00\x02CLSZ".to_vec();
+    options.extend_from_slice(&(16u32 << 10).to_be_bytes());
+    let mut stream = encode(&options);
+    stream.extend(cinn(1));
+    stream.extend(encode(b"COUT"));
+    rig.server.write_all(&stream).unwrap();
+    read_until(&mut rig.client, &encode(b"COUT"));
+    // More than the kernel buffers; the server reads none of it. Over
+    // loopback a little more gets in now and then, which puts off the cut.
+    rig.copy_on_desktop(&vec![b'x'; 12 << 20]);
+    rig.client
+        .set_read_timeout(Some(Duration::from_secs(60)))
+        .unwrap();
+    let t0 = Instant::now();
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        match rig.client.read(&mut buf) {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err(e) => panic!("still connected after {:?}: {e}", t0.elapsed()),
+        }
+    }
     rig.finish();
 }
 

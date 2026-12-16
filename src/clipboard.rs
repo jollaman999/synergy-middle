@@ -32,6 +32,7 @@ use std::collections::BTreeMap;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::io::{self, Write};
+use std::net::{Shutdown, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
@@ -61,6 +62,9 @@ const GIVE_WAY_MAX: Duration = Duration::from_millis(50);
 /// How long the hub then leaves the server end to the upward thread, for
 /// the client's frames that came in while it waited.
 const GIVE_WAY_AFTER: Duration = Duration::from_millis(1);
+/// Longest the server may take none of a frame the hub writes before the
+/// connection is taken for gone and cut off.
+const SEND_WAIT: Duration = Duration::from_secs(5);
 
 /// What the desktop clipboard is doing, as the tray shows it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -166,7 +170,36 @@ pub type Opener = Box<dyn FnMut(EventSink) -> io::Result<Box<dyn Desktop>> + Sen
 
 /// The server end of a connection. The relay's upward thread and the hub
 /// write whole frames to it, each holding the lock for the frame.
-pub type Uplink = Arc<Mutex<dyn Write + Send>>;
+pub type Uplink = Arc<Mutex<dyn ServerEnd>>;
+
+/// What the hub needs of the server end besides writing.
+pub trait ServerEnd: Write + Send {
+    /// Writes all of `data`, failing when the server takes none of it for
+    /// `wait`.
+    fn write_within(&mut self, data: &[u8], wait: Duration) -> io::Result<()> {
+        let _ = wait;
+        self.write_all(data)
+    }
+
+    /// Ends the connection both ways, so the relay ends it too.
+    fn cut(&mut self) {}
+}
+
+/// The time limit holds for this write only: the relay's own writes, made
+/// under the same lock, keep the socket's setting.
+impl ServerEnd for TcpStream {
+    fn write_within(&mut self, data: &[u8], wait: Duration) -> io::Result<()> {
+        let before = self.write_timeout()?;
+        self.set_write_timeout(Some(wait))?;
+        let written = self.write_all(data);
+        let restored = self.set_write_timeout(before);
+        written.and(restored)
+    }
+
+    fn cut(&mut self) {
+        let _ = self.shutdown(Shutdown::Both);
+    }
+}
 
 enum Input {
     Attach {
@@ -570,7 +603,7 @@ fn format_names(formats: impl Iterator<Item = Format>) -> String {
         .join(", ")
 }
 
-fn lock(uplink: &Uplink) -> MutexGuard<'_, dyn Write + Send + 'static> {
+fn lock(uplink: &Uplink) -> MutexGuard<'_, dyn ServerEnd + 'static> {
     uplink.lock().unwrap_or_else(|e| e.into_inner())
 }
 
@@ -599,11 +632,17 @@ impl Conn {
         }
     }
 
+    /// Writes `frames` to the server. A failed write may leave a frame
+    /// half written, and a server that takes nothing for `SEND_WAIT` is
+    /// gone without saying so; either way the connection is cut off, so
+    /// the hub does not hold the server end while TCP gives up.
     fn send(&self, frames: &[Vec<u8>]) {
         for f in frames {
             self.give_way();
-            if let Err(e) = lock(&self.uplink).write_all(f) {
-                eprintln!("clipboard: sending to the server failed: {e}");
+            let mut server = lock(&self.uplink);
+            if let Err(e) = server.write_within(f, SEND_WAIT) {
+                server.cut();
+                eprintln!("clipboard: sending to the server failed: {e}; connection closed");
                 return;
             }
         }
@@ -1135,6 +1174,8 @@ mod tests {
     use super::*;
     use crate::frame::{FrameBuf, abs_move, encode};
     use crate::synergy_clip::{MARK_DATA, chunk_frames, encode_cclp, encode_dclp};
+    use std::io::Read;
+    use std::net::TcpListener;
 
     fn frames_of(bytes: &[u8]) -> Vec<Vec<u8>> {
         let mut fb = FrameBuf::new();
@@ -1383,6 +1424,8 @@ mod tests {
             Ok(())
         }
     }
+
+    impl ServerEnd for Wire {}
 
     struct Rig {
         hub: Hub,
@@ -2054,6 +2097,8 @@ mod tests {
         }
     }
 
+    impl ServerEnd for SlowWire {}
+
     #[test]
     fn the_relay_gets_the_server_end_between_the_hubs_chunks() {
         let rig = Rig::new(true);
@@ -2075,5 +2120,70 @@ mod tests {
         drop(held);
         assert!(written <= 4, "waited for {written} of 7 frames");
         rig.until(|| wire_frames(&wire).len() == 7);
+    }
+
+    #[test]
+    fn a_timed_write_leaves_the_sockets_own_limit() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut end = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (mut peer, _) = listener.accept().unwrap();
+        end.write_within(b"abc", SEND_WAIT).unwrap();
+        assert_eq!(end.write_timeout().unwrap(), None);
+        end.set_write_timeout(Some(Duration::from_secs(9))).unwrap();
+        end.write_within(b"def", SEND_WAIT).unwrap();
+        assert_eq!(end.write_timeout().unwrap(), Some(Duration::from_secs(9)));
+        let mut got = [0u8; 6];
+        peer.read_exact(&mut got).unwrap();
+        assert_eq!(&got, b"abcdef");
+    }
+
+    /// Shuts a connection down when dropped.
+    struct ShutOnDrop(TcpStream);
+
+    impl Drop for ShutOnDrop {
+        fn drop(&mut self) {
+            let _ = self.0.shutdown(Shutdown::Both);
+        }
+    }
+
+    #[test]
+    fn a_server_that_takes_nothing_is_cut_off_and_the_next_one_served() {
+        let rig = Rig::new(true);
+        let sink = rig.ready();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let server_end = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (mut server, _) = listener.accept().unwrap();
+        // The server stops reading: fill what the kernel buffers.
+        let filler = server_end.try_clone().unwrap();
+        filler.set_nonblocking(true).unwrap();
+        let mut filled = 0;
+        loop {
+            match (&filler).write(&[0u8; 64 << 10]) {
+                Ok(n) => filled += n,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                Err(e) => panic!("{e}"),
+            }
+        }
+        filler.set_nonblocking(false).unwrap();
+        let _unstick = ShutOnDrop(filler);
+        let link = rig.hub.link(Arc::new(Mutex::new(server_end)));
+        link.send_down(cinn(1));
+        link.send_down(encode(b"COUT"));
+        copy(&rig, &sink, sc::MIME_TEXT, b"stuck");
+
+        // The client connects again; the new connection's clipboard works.
+        let next = rig.hub.link(Arc::new(Mutex::new(Wire::default())));
+        for f in sc::clipboard_frames(0, 0, &text_clip(b"next")) {
+            next.send_down(f);
+        }
+        match rig.calls.recv_timeout(SEND_WAIT + WAIT) {
+            Ok(Call::Set(_)) => {}
+            other => panic!("expected an offer, got {other:?}"),
+        }
+        // The server gets what was buffered, then the end.
+        server.set_read_timeout(Some(WAIT)).unwrap();
+        let mut got = Vec::new();
+        server.read_to_end(&mut got).expect("the connection ends");
+        assert!(got.len() >= filled, "{} of {filled} bytes", got.len());
     }
 }
