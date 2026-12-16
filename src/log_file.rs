@@ -13,6 +13,7 @@
 
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 /// Size at which the log file is moved to `.1` and started anew.
 pub const LIMIT: u64 = 1024 * 1024;
@@ -53,21 +54,6 @@ pub fn open(path: &Path) -> io::Result<std::fs::File> {
         .create(true)
         .append(true)
         .open(path)
-}
-
-/// When `path` has grown past `limit`, moves it to `path.1` (replacing an
-/// older one) and returns a new, empty file at `path`.
-pub fn rotate_if_over(path: &Path, limit: u64) -> io::Result<Option<std::fs::File>> {
-    let size = match std::fs::metadata(path) {
-        Ok(m) => m.len(),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => 0,
-        Err(e) => return Err(e),
-    };
-    if size <= limit {
-        return Ok(None);
-    }
-    std::fs::rename(path, rotated(path))?;
-    open(path).map(Some)
 }
 
 /// A wall-clock time in the local time zone, to the millisecond.
@@ -225,14 +211,27 @@ impl Stamper {
     }
 }
 
+/// How long the writer leaves the file alone after it could not open,
+/// move or empty it, so a failure that lasts costs a call a second rather
+/// than one a line.
+const RETRY: Duration = Duration::from_secs(1);
+
 /// The log file as the relay writes it: each line stamped with the time,
-/// and moved to `.1` once past the limit.
+/// and moved to `.1` once past the limit. When it cannot be moved it is
+/// emptied instead, and when it cannot be opened again after a move the
+/// writer tries again later; either way a line in the file says so.
 pub struct Writer {
-    file: std::fs::File,
+    /// None while the file could not be opened after a move.
+    file: Option<std::fs::File>,
     path: PathBuf,
     size: u64,
     limit: u64,
     stamper: Stamper,
+    /// No new try to open, move or empty the file before then.
+    retry_at: Option<Instant>,
+    /// Why the file could not be opened, and how much was lost meanwhile.
+    closed: Option<(io::Error, u64)>,
+    open: fn(&Path) -> io::Result<std::fs::File>,
 }
 
 impl Writer {
@@ -242,41 +241,121 @@ impl Writer {
         let file = open(path)?;
         let size = file.metadata()?.len();
         Ok(Writer {
-            file,
+            file: Some(file),
             path: path.to_path_buf(),
             size,
             limit,
             stamper: Stamper::default(),
+            retry_at: None,
+            closed: None,
+            open,
         })
     }
 
     /// Appends `piece`, stamped with the time now.
     pub fn write(&mut self, piece: &[u8]) {
         let stamp = LocalTime::now().map(|t| t.stamp()).unwrap_or_default();
-        self.write_stamped(piece, stamp.as_bytes());
+        self.write_stamped(piece, stamp.as_bytes(), Instant::now());
     }
 
-    /// The file is moved only between lines, so no line is split over
-    /// the two files.
-    fn write_stamped(&mut self, piece: &[u8], stamp: &[u8]) {
-        if self.size > self.limit && self.stamper.line_start {
-            match rotate_if_over(&self.path, self.limit) {
-                Ok(Some(file)) => {
-                    self.file = file;
-                    self.size = 0;
-                }
-                Ok(None) => {}
-                Err(_) => self.size = 0,
+    /// The file is moved, emptied or opened only between lines, so no
+    /// line is split over two files.
+    fn write_stamped(&mut self, piece: &[u8], stamp: &[u8], now: Instant) {
+        if self.stamper.line_start && self.retry_at.is_none_or(|t| now >= t) {
+            if self.file.is_none() {
+                self.reopen(stamp, now);
+            } else if self.size > self.limit {
+                self.rotate(stamp, now);
             }
         }
         let out = self.stamper.apply(piece, stamp);
-        if self.file.write_all(&out).is_ok() {
-            self.size += out.len() as u64;
+        match (&mut self.file, &mut self.closed) {
+            (Some(f), _) => {
+                if f.write_all(&out).is_ok() {
+                    self.size += out.len() as u64;
+                }
+            }
+            (None, Some((_, lost))) => *lost += out.len() as u64,
+            (None, None) => {}
+        }
+    }
+
+    /// Moves the file to `.1`, or empties it when it cannot be moved.
+    fn rotate(&mut self, stamp: &[u8], now: Instant) {
+        match std::fs::metadata(&self.path) {
+            // Removed, replaced or cut short by someone else: what this
+            // writes to is no longer the file at `path`.
+            Ok(m) if m.len() <= self.limit => return self.reopen(stamp, now),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return self.reopen(stamp, now),
+            Ok(_) | Err(_) => {}
+        }
+        let to = rotated(&self.path);
+        match std::fs::rename(&self.path, &to) {
+            Ok(()) => {
+                self.file = None;
+                self.reopen(stamp, now);
+            }
+            Err(e) => {
+                // Windows may refuse to cut short a file opened only for
+                // appending; one opened anew to be truncated is allowed to.
+                let emptied = self.file.as_ref().is_some_and(|f| f.set_len(0).is_ok())
+                    || std::fs::OpenOptions::new()
+                        .write(true)
+                        .truncate(true)
+                        .open(&self.path)
+                        .is_ok();
+                if emptied {
+                    self.size = 0;
+                    self.retry_at = None;
+                    let note = format!(
+                        "log: cannot move this file to {}: {e}; emptied it instead\n",
+                        to.display()
+                    );
+                    self.note(stamp, &note);
+                } else {
+                    self.retry_at = Some(now + RETRY);
+                }
+            }
+        }
+    }
+
+    /// Opens the file at `path` anew, or tries again after `RETRY`.
+    fn reopen(&mut self, stamp: &[u8], now: Instant) {
+        match (self.open)(&self.path) {
+            Ok(f) => {
+                self.size = f.metadata().map_or(0, |m| m.len());
+                self.file = Some(f);
+                self.retry_at = None;
+                if let Some((e, lost)) = self.closed.take() {
+                    let note = format!(
+                        "log: could not open this file for a while: {e}; {lost} bytes were not kept\n"
+                    );
+                    self.note(stamp, &note);
+                }
+            }
+            Err(e) => {
+                self.file = None;
+                let lost = self.closed.take().map_or(0, |(_, n)| n);
+                self.closed = Some((e, lost));
+                self.retry_at = Some(now + RETRY);
+            }
+        }
+    }
+
+    /// A line of its own about the file, at the start of a line.
+    fn note(&mut self, stamp: &[u8], text: &str) {
+        let Some(f) = &mut self.file else { return };
+        let mut line = stamp.to_vec();
+        line.extend_from_slice(text.as_bytes());
+        if f.write_all(&line).is_ok() {
+            self.size += line.len() as u64;
         }
     }
 
     pub fn flush(&mut self) {
-        let _ = self.file.flush();
+        if let Some(f) = &mut self.file {
+            let _ = f.flush();
+        }
     }
 }
 
@@ -585,10 +664,11 @@ mod tests {
         let dir = temp_dir("writer");
         let path = dir.0.join("x.log");
         let mut w = Writer::open(&path, 10).unwrap();
-        w.write_stamped(b"0123456789", b"[s] ");
-        w.write_stamped(b"a\n", b"[t] ");
+        let now = Instant::now();
+        w.write_stamped(b"0123456789", b"[s] ", now);
+        w.write_stamped(b"a\n", b"[t] ", now);
         assert_eq!(std::fs::read(&path).unwrap(), b"[s] 0123456789a\n");
-        w.write_stamped(b"b\n", b"[u] ");
+        w.write_stamped(b"b\n", b"[u] ", now);
         assert_eq!(std::fs::read(rotated(&path)).unwrap(), b"[s] 0123456789a\n");
         assert_eq!(std::fs::read(&path).unwrap(), b"[u] b\n");
         w.write(b"c\n");
@@ -598,26 +678,88 @@ mod tests {
     }
 
     #[test]
+    fn a_log_that_cannot_be_moved_is_started_anew() {
+        let dir = temp_dir("stuck");
+        let path = dir.0.join("x.log");
+        std::fs::create_dir_all(rotated(&path).join("in-the-way")).unwrap();
+        let mut w = Writer::open(&path, 10_000).unwrap();
+        for i in 0..5_000 {
+            w.write(format!("line {i}\n").as_bytes());
+        }
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.len() < 12_000, "grew to {} bytes", text.len());
+        let first = unstamp(text.lines().next().unwrap());
+        assert!(
+            first.starts_with("log: cannot move this file to ") && first.contains("x.log.1"),
+            "{first}"
+        );
+        assert!(text.ends_with("line 4999\n"));
+    }
+
+    #[test]
     fn a_log_past_the_limit_moves_to_dot_1() {
-        use std::io::Write;
         let dir = temp_dir("rotate");
         let path = dir.0.join("sub").join("x.log");
-        let mut open_file = open(&path).unwrap();
-        open_file.write_all(b"0123456789").unwrap();
-        assert!(rotate_if_over(&path, 10).unwrap().is_none());
-        open_file.write_all(b"a").unwrap();
+        let mut w = Writer::open(&path, 10).unwrap();
         std::fs::write(rotated(&path), b"older").unwrap();
-        let mut new = rotate_if_over(&path, 10).unwrap().expect("rotated");
-        assert_eq!(std::fs::read(rotated(&path)).unwrap(), b"0123456789a");
-        assert_eq!(std::fs::read(&path).unwrap(), b"");
-        new.write_all(b"b").unwrap();
-        assert_eq!(std::fs::read(&path).unwrap(), b"b");
-        drop((open_file, new));
-        assert!(
-            rotate_if_over(&dir.0.join("missing.log"), 10)
-                .unwrap()
-                .is_none()
+        let now = Instant::now();
+        w.write_stamped(b"0123456789\n", b"", now);
+        w.write_stamped(b"a\n", b"", now);
+        assert_eq!(std::fs::read(rotated(&path)).unwrap(), b"0123456789\n");
+        assert_eq!(std::fs::read(&path).unwrap(), b"a\n");
+
+        // Removed by someone else: the next move finds it gone and starts
+        // a new file rather than writing on into the removed one.
+        w.write_stamped(b"0123456789\n", b"", now);
+        std::fs::remove_file(&path).unwrap();
+        w.write_stamped(b"b\n", b"", now);
+        assert_eq!(std::fs::read(&path).unwrap(), b"b\n");
+        assert_eq!(std::fs::read(rotated(&path)).unwrap(), b"0123456789\n");
+    }
+
+    thread_local! {
+        /// (calls, fail) for `open_or_fail`.
+        static OPENS: std::cell::Cell<(u32, bool)> = const { std::cell::Cell::new((0, false)) };
+    }
+
+    fn open_or_fail(path: &Path) -> io::Result<std::fs::File> {
+        let (calls, fail) = OPENS.get();
+        OPENS.set((calls + 1, fail));
+        if fail {
+            Err(io::Error::other("too many open files"))
+        } else {
+            open(path)
+        }
+    }
+
+    #[test]
+    fn a_log_that_cannot_be_opened_after_a_move_is_opened_later() {
+        let dir = temp_dir("reopen");
+        let path = dir.0.join("x.log");
+        let mut w = Writer::open(&path, 10).unwrap();
+        w.open = open_or_fail;
+        OPENS.set((0, true));
+        let t0 = Instant::now();
+        w.write_stamped(b"0123456789a\n", b"[a] ", t0);
+        w.write_stamped(b"b\n", b"[b] ", t0);
+        assert_eq!(std::fs::read(rotated(&path)).unwrap(), b"[a] 0123456789a\n");
+        assert!(!path.exists());
+        assert_eq!(OPENS.get().0, 1);
+
+        // Not tried again on every line while it keeps failing.
+        w.write_stamped(b"c\n", b"[c] ", t0 + RETRY / 2);
+        assert_eq!(OPENS.get().0, 1);
+        assert!(!path.exists());
+
+        OPENS.set((1, false));
+        w.write_stamped(b"d\n", b"[d] ", t0 + RETRY);
+        assert_eq!(OPENS.get().0, 2);
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "[d] log: could not open this file for a while: too many open files; \
+             12 bytes were not kept\n[d] d\n"
         );
+        assert_eq!(std::fs::read(rotated(&path)).unwrap(), b"[a] 0123456789a\n");
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
