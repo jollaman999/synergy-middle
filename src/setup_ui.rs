@@ -269,7 +269,7 @@ impl SetupApp {
                     .spacing([14.0, 6.0])
                     .show(ui, |ui| {
                         for row in &self.rows {
-                            ui.label(egui::RichText::new(t(row.what)).strong());
+                            ui.label(t(row.what));
                             ui.add(egui::Label::new(self.target(row)).wrap());
                             ui.end_row();
                         }
