@@ -185,15 +185,47 @@ pub trait ServerEnd: Write + Send {
     fn cut(&mut self) {}
 }
 
+/// Writes all of `data` to `stream`, failing when it is not all taken
+/// within `wait` in all: the limit is one deadline for the whole write, not
+/// one per piece the system takes. The socket's own time limit is kept for
+/// the writes after it.
+pub fn write_by(stream: &TcpStream, data: &[u8], wait: Duration) -> io::Result<()> {
+    let before = stream.write_timeout()?;
+    let deadline = Instant::now() + wait;
+    let mut rest = data;
+    let mut result = Ok(());
+    while !rest.is_empty() {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            result = Err(io::ErrorKind::TimedOut.into());
+            break;
+        }
+        if let Err(e) = stream.set_write_timeout(Some(left)) {
+            result = Err(e);
+            break;
+        }
+        match (&*stream).write(rest) {
+            Ok(0) => {
+                result = Err(io::ErrorKind::WriteZero.into());
+                break;
+            }
+            Ok(n) => rest = &rest[n..],
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => {
+                result = Err(e);
+                break;
+            }
+        }
+    }
+    let restored = stream.set_write_timeout(before);
+    result.and(restored)
+}
+
 /// The time limit holds for this write only: the relay's own writes, made
 /// under the same lock, keep the socket's setting.
 impl ServerEnd for TcpStream {
     fn write_within(&mut self, data: &[u8], wait: Duration) -> io::Result<()> {
-        let before = self.write_timeout()?;
-        self.set_write_timeout(Some(wait))?;
-        let written = self.write_all(data);
-        let restored = self.set_write_timeout(before);
-        written.and(restored)
+        write_by(self, data, wait)
     }
 
     fn cut(&mut self) {
