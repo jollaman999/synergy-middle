@@ -630,31 +630,57 @@ mod tests {
         d[d.len() / 2]
     }
 
+    /// Time this thread has spent ready to run but waiting for a CPU, as
+    /// the kernel counts it; zero where it cannot be read.
+    fn run_delay() -> Duration {
+        #[cfg(target_os = "linux")]
+        if let Ok(s) = std::fs::read_to_string("/proc/thread-self/schedstat")
+            && let Some(ns) = s.split_whitespace().nth(1).and_then(|n| n.parse().ok())
+        {
+            return Duration::from_nanos(ns);
+        }
+        Duration::ZERO
+    }
+
     #[test]
     fn deadline_passes_without_data() {
         // The wait ends at the deadline, not rounded up to the next
-        // millisecond as a socket read timeout is. A busy machine wakes any
-        // thread late, so the wait is held against a plain sleep just as long
-        // taken in turn with it: their medians stay within 300 us, where a
-        // millisecond rounding would be 500 us late on average.
+        // millisecond as a socket read timeout is. The wait is held against
+        // a plain sleep just as long taken in turn with it: their medians
+        // stay within 300 us, where a millisecond rounding would be 500 us
+        // late on average. A busy machine wakes the thread on time but gives
+        // it a CPU late, by more than 300 us and by a different amount each
+        // time (2.6 ms against 6 us in one run at load 50); that time is
+        // counted by the kernel and taken off both, leaving how late the
+        // timer itself fired, which is what a rounding would change. Where
+        // it cannot be read, the plain medians are compared.
         #[cfg(target_os = "linux")]
         linux::precise_timers();
         let (mut a, b) = pair();
         let mut buf = [0u8; 8];
         let wait = Duration::from_micros(1500);
         let (mut waited, mut slept) = (Vec::new(), Vec::new());
+        let (mut waited_raw, mut slept_raw) = (Vec::new(), Vec::new());
         for _ in 0..15 {
             let due = Instant::now() + wait;
+            let queued = run_delay();
             assert_eq!(read_until(&b, &mut buf, Some(due)).unwrap(), None);
-            waited.push(Instant::now().duration_since(due));
+            let late = Instant::now().duration_since(due);
+            waited.push(late.saturating_sub(run_delay().saturating_sub(queued)));
+            waited_raw.push(late);
             let due = Instant::now() + wait;
-            std::thread::sleep(wait);
-            slept.push(Instant::now().duration_since(due));
+            let queued = run_delay();
+            std::thread::sleep(due.saturating_duration_since(Instant::now()));
+            let late = Instant::now().duration_since(due);
+            slept.push(late.saturating_sub(run_delay().saturating_sub(queued)));
+            slept_raw.push(late);
         }
         let (waited, slept) = (median(&mut waited), median(&mut slept));
+        let (waited_raw, slept_raw) = (median(&mut waited_raw), median(&mut slept_raw));
         assert!(
             waited < slept + Duration::from_micros(300),
-            "woke {waited:?} late, a sleep {slept:?}"
+            "woke {waited:?} late, a sleep {slept:?}, \
+             without the time waiting for a CPU taken off {waited_raw:?} and {slept_raw:?}"
         );
         a.write_all(b"xyz").unwrap();
         let due = Instant::now() + Duration::from_secs(5);

@@ -430,7 +430,14 @@ fn smoothing_spreads_bunched_moves_over_the_ticks() {
     // at once, as without smoothing, instead of two ticks later.
     //
     // Turned off on the same connection, the relay is back to one move per
-    // write, 4 apart. The final move arrives exactly in all cases:
+    // write, the newest of it: every move is the last of a write, 3 past a
+    // multiple of 4, and positions only go forward. A busy machine wakes the
+    // relay or the test client late now and then, and two writes go out as
+    // one move 8 or more apart (the median step was 8 to 16 at load 28 to
+    // 42), so the steps are not held to 4; a smoothed move between the ends
+    // of two writes would still show. The first move may be smoothed: the
+    // relay looks at the switch before it waits, so it reads the first write
+    // with smoothing still on. The final move arrives exactly in all cases:
     // `stamped_moves` waits for it.
     let interval = Duration::from_millis(2);
     let smoothing = Arc::new(AtomicBool::new(true));
@@ -534,14 +541,16 @@ fn smoothing_spreads_bunched_moves_over_the_ticks() {
     let feeder = bunched(server, 1000, 50, 4, last.clone());
     let got = stamped_moves(&mut client, &last);
     let _server = feeder.join().unwrap();
-    let mut steps: Vec<i16> = got[..got.len() - 1]
-        .windows(2)
-        .map(|w| {
-            i16::from_be_bytes([w[1].0[8], w[1].0[9]]) - i16::from_be_bytes([w[0].0[8], w[0].0[9]])
-        })
+    let off: Vec<i16> = got[..got.len() - 1]
+        .iter()
+        .map(|(f, _)| i16::from_be_bytes([f[8], f[9]]))
         .collect();
-    steps.sort();
-    assert_eq!(steps[steps.len() / 2], 4, "without smoothing: {steps:?}");
+    assert!(off.len() >= 2, "without smoothing: {off:?}");
+    let after_first = &off[1..];
+    assert!(
+        after_first.iter().all(|x| x % 4 == 3) && after_first.windows(2).all(|w| w[1] > w[0]),
+        "without smoothing: {off:?}"
+    );
 }
 
 /// Holding moves needs the client's receive queue, which only Linux exposes.
