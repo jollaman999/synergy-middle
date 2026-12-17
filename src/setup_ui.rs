@@ -27,6 +27,7 @@ use crate::info_ui;
 use crate::instance::{self, Hold};
 use crate::settings_ui;
 use crate::setup::{self, Action, Elevated, Layout, Outcome, Row};
+use crate::window_fit::Fit;
 
 /// The command line option that opens the window.
 pub const FLAG: &str = "--setup";
@@ -44,8 +45,6 @@ pub const LOCK: &str = instance::SETUP;
 pub const WINDOW_SIZE: [f32; 2] = [640.0, 320.0];
 const MIN_HEIGHT: f32 = 200.0;
 const MAX_HEIGHT: f32 = 760.0;
-/// Room left between the window and the edges of the screen.
-const SCREEN_MARGIN: f32 = 80.0;
 
 /// Set by the relay on the window it opens, to its own process id.
 pub const RELAY_PID_ENV: &str = "SYNERGY_MIDDLE_RELAY_PID";
@@ -150,11 +149,8 @@ pub struct SetupApp {
     /// Height the content left free in its view in the last frame; below 0
     /// it scrolls.
     spare: f32,
-    /// The height of the content and of what surrounds its view the window
-    /// was last sized for.
-    fitted_for: (f32, f32),
-    /// The height the window asked for and has not got yet.
-    asked_height: Option<f32>,
+    /// The height the window takes.
+    fit: Fit,
 }
 
 impl SetupApp {
@@ -181,8 +177,7 @@ impl SetupApp {
             exit: Arc::new(AtomicU8::new(0)),
             home: home_folder(),
             spare: 0.0,
-            fitted_for: (0.0, 0.0),
-            asked_height: None,
+            fit: Fit::new(MIN_HEIGHT, MAX_HEIGHT),
         };
         app.refresh();
         app
@@ -354,41 +349,6 @@ impl SetupApp {
         }
     }
 
-    /// Gives the window the height its content needs when the height of
-    /// the content, shown in a `view` that high, or of the panels around it
-    /// changed, so it neither leaves room below nor scrolls. A height the
-    /// user gives the window holds until then.
-    fn fit(&mut self, ctx: &egui::Context, view: f32, content: f32) {
-        let screen = ctx.content_rect();
-        let differs = |a: f32, b: f32| (a - b).abs() >= 1.0;
-        if self
-            .asked_height
-            .is_some_and(|a| !differs(a, screen.height()))
-        {
-            self.asked_height = None;
-        }
-        let around = screen.height() - view;
-        let (was_content, was_around) = self.fitted_for;
-        if (content - was_content).abs() < 0.5 && (around - was_around).abs() < 0.5 {
-            return;
-        }
-        self.fitted_for = (content, around);
-        let max = ctx
-            .input(|i| i.viewport().monitor_size)
-            .map_or(MAX_HEIGHT, |m| MAX_HEIGHT.min(m.y - SCREEN_MARGIN))
-            .max(MIN_HEIGHT);
-        let height = (around + content).ceil().clamp(MIN_HEIGHT, max);
-        // A height asked for in an earlier frame may not have come yet.
-        let now = self.asked_height.unwrap_or(screen.height());
-        if differs(height, now) {
-            self.asked_height = Some(height);
-            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(
-                screen.width(),
-                height,
-            )));
-        }
-    }
-
     /// What the relay does once the window closes, after the action went
     /// well.
     fn note(&self) -> Option<Key> {
@@ -544,7 +504,7 @@ pub fn layout(app: &mut SetupApp, ui: &mut egui::Ui) {
             .auto_shrink([false, false])
             .show(ui, |ui| app.draw(ui));
         app.spare = view - out.content_size.y;
-        app.fit(ui.ctx(), view, out.content_size.y);
+        app.fit.fit(ui.ctx(), view, out.content_size.y);
     });
 }
 
@@ -740,7 +700,7 @@ mod tests {
     fn fitted_height(make: impl Fn() -> SetupApp) -> f32 {
         let mut app = make();
         texts(&mut app);
-        let height = app.asked_height.unwrap_or(WINDOW_SIZE[1]);
+        let height = app.fit.asked().unwrap_or(WINDOW_SIZE[1]);
         let mut app = make();
         texts_in(&mut app, height);
         assert!(
@@ -748,7 +708,7 @@ mod tests {
             "{} px left below the content of a window {height} high",
             app.spare
         );
-        assert_eq!(app.asked_height, None, "{height} px fits");
+        assert_eq!(app.fit.asked(), None, "{height} px fits");
         height
     }
 

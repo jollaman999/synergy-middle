@@ -24,6 +24,7 @@ use crate::settings_ui;
 use crate::status_file::{self, Found, Snapshot};
 use crate::tray::{APP_NAME, State, icon};
 use crate::update::{self, Phase, Request};
+use crate::window_fit::Fit;
 
 /// The command line option that opens the window.
 pub const FLAG: &str = "--info";
@@ -44,8 +45,6 @@ pub const READ_EVERY: Duration = Duration::from_millis(500);
 pub const WINDOW_SIZE: [f32; 2] = [520.0, 580.0];
 const MIN_HEIGHT: f32 = 240.0;
 const MAX_HEIGHT: f32 = 760.0;
-/// Room left between the window and the edges of the screen.
-const SCREEN_MARGIN: f32 = 80.0;
 
 pub const REPOSITORY: &str = "https://github.com/jollaman999/synergy-middle";
 
@@ -76,11 +75,8 @@ pub struct InfoApp {
     /// Height the content left free in its view in the last frame; below 0
     /// it scrolls.
     spare: f32,
-    /// The height of the content and of what surrounds its view the window
-    /// was last sized for.
-    fitted_for: (f32, f32),
-    /// The height the window asked for and has not got yet.
-    asked_height: Option<f32>,
+    /// The height the window takes.
+    fit: Fit,
 }
 
 impl InfoApp {
@@ -101,8 +97,7 @@ impl InfoApp {
             fonts_for: None,
             styled: false,
             spare: 0.0,
-            fitted_for: (0.0, 0.0),
-            asked_height: None,
+            fit: Fit::new(MIN_HEIGHT, MAX_HEIGHT),
         };
         app.poll(Instant::now());
         app
@@ -157,41 +152,6 @@ impl InfoApp {
             Key::InfoWindowTitle.text(self.lang).to_string(),
         ));
         ctx.request_repaint();
-    }
-
-    /// Gives the window the height its content needs when the height of
-    /// the content, shown in a `view` that high, or of the panels around it
-    /// changed, so it neither leaves room below nor scrolls. A height the
-    /// user gives the window holds until then.
-    fn fit(&mut self, ctx: &egui::Context, view: f32, content: f32) {
-        let screen = ctx.content_rect();
-        let differs = |a: f32, b: f32| (a - b).abs() >= 1.0;
-        if self
-            .asked_height
-            .is_some_and(|a| !differs(a, screen.height()))
-        {
-            self.asked_height = None;
-        }
-        let around = screen.height() - view;
-        let (was_content, was_around) = self.fitted_for;
-        if (content - was_content).abs() < 0.5 && (around - was_around).abs() < 0.5 {
-            return;
-        }
-        self.fitted_for = (content, around);
-        let max = ctx
-            .input(|i| i.viewport().monitor_size)
-            .map_or(MAX_HEIGHT, |m| MAX_HEIGHT.min(m.y - SCREEN_MARGIN))
-            .max(MIN_HEIGHT);
-        let height = (around + content).ceil().clamp(MIN_HEIGHT, max);
-        // A height asked for in an earlier frame may not have come yet.
-        let now = self.asked_height.unwrap_or(screen.height());
-        if differs(height, now) {
-            self.asked_height = Some(height);
-            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(
-                screen.width(),
-                height,
-            )));
-        }
     }
 
     /// Asks the relay for `req`.
@@ -511,7 +471,7 @@ pub fn layout(app: &mut InfoApp, ui: &mut egui::Ui) {
             .auto_shrink([false, false])
             .show(ui, |ui| app.draw(ui, now));
         app.spare = view - out.content_size.y;
-        app.fit(ui.ctx(), view, out.content_size.y);
+        app.fit.fit(ui.ctx(), view, out.content_size.y);
         if let Some(req) = out.inner {
             app.request(req);
         }
@@ -765,7 +725,7 @@ mod tests {
                 "2026-12-16 09:30:05",
                 t(Key::InfoUptime),
             ]);
-            let height = app.asked_height.unwrap_or(WINDOW_SIZE[1]);
+            let height = app.fit.asked().unwrap_or(WINDOW_SIZE[1]);
             let mut app = InfoApp::showing(Found::Running(snapshot(lang)), Lang::En);
             let shown = texts_in(&mut app, height);
             assert_all_in_view(&shown, &want);
@@ -780,7 +740,7 @@ mod tests {
                 "{lang:?}: {} px left below the content of a window {height} high",
                 app.spare
             );
-            assert_eq!(app.asked_height, None, "{lang:?}: {height} px fits");
+            assert_eq!(app.fit.asked(), None, "{lang:?}: {height} px fits");
             let up = ["1:02:05", "1:02:06", "1:02:07"];
             assert!(
                 up.iter().any(|u| drawn(&shown, u)),
@@ -799,7 +759,7 @@ mod tests {
     fn the_window_takes_the_height_of_its_content() {
         let mut app = InfoApp::showing(Found::NotRunning, Lang::En);
         let shown = texts(&mut app);
-        let height = app.asked_height.expect("a shorter window");
+        let height = app.fit.asked().expect("a shorter window");
         assert!(height < WINDOW_SIZE[1] - 100.0, "{height}");
         assert!(height >= MIN_HEIGHT);
         let close = shown
@@ -820,7 +780,8 @@ mod tests {
         let mut big = InfoApp::showing(Found::Running(s.clone()), Lang::En);
         texts_in(&mut big, 1500.0);
         assert_eq!(
-            big.asked_height, app.asked_height,
+            big.fit.asked(),
+            app.fit.asked(),
             "the content alone sets the height"
         );
 
@@ -834,7 +795,7 @@ mod tests {
         let mut tall = InfoApp::showing(Found::Running(s), Lang::En);
         texts(&mut tall);
         assert_eq!(
-            tall.asked_height,
+            tall.fit.asked(),
             Some(MAX_HEIGHT),
             "no taller than MAX_HEIGHT"
         );

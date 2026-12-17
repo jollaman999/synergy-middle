@@ -28,3 +28,4 @@ pub mod trace;
 pub mod tray;
 pub mod update;
 pub mod wait;
+pub mod window_fit;
