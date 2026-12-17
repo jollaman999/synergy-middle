@@ -687,7 +687,9 @@ mod tests {
     }
 
     /// The colour `want` is drawn in on the light theme and the fills of
-    /// the rectangles, after the window settled.
+    /// the rectangles, after the window settled, in a window as high as it
+    /// may grow: long paths (a long `TMPDIR` on macOS) wrap and push the
+    /// last lines below a lower one, where they are not drawn.
     fn drawn_colors(app: &mut SetupApp, want: &str) -> (Option<egui::Color32>, Vec<egui::Color32>) {
         fn walk(
             s: &egui::Shape,
@@ -706,7 +708,8 @@ mod tests {
         }
         let ctx = egui::Context::default();
         ctx.set_theme(egui::Theme::Light);
-        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, WINDOW_SIZE.into());
+        let screen =
+            egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(WINDOW_SIZE[0], MAX_HEIGHT));
         let (mut out, mut fills) = (None, Vec::new());
         for _ in 0..3 {
             let input = egui::RawInput {
