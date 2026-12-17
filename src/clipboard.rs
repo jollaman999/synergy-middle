@@ -2137,165 +2137,132 @@ mod tests {
         assert_eq!(&got, b"abcdef");
     }
 
-    /// Shuts a connection down when dropped.
-    struct ShutOnDrop(TcpStream);
+    /// A server that stops taking clipboard data. The clipboard runs on
+    /// Linux only, and there the kernel keeps a filled connection full;
+    /// on macOS it took another write after being filled.
+    #[cfg(target_os = "linux")]
+    mod stuck_server {
+        use super::*;
 
-    impl Drop for ShutOnDrop {
-        fn drop(&mut self) {
-            let _ = self.0.shutdown(Shutdown::Both);
-        }
-    }
+        /// Shuts a connection down when dropped.
+        struct ShutOnDrop(TcpStream);
 
-    /// Gives `s` send and receive buffers of a fixed size, which also keeps
-    /// the system from resizing them while a test runs: on macOS a filled
-    /// connection otherwise took another write a moment later.
-    #[cfg(unix)]
-    fn fixed_buffers(s: &TcpStream) {
-        use std::os::fd::AsRawFd;
-        unsafe extern "C" {
-            fn setsockopt(
-                fd: i32,
-                level: i32,
-                name: i32,
-                value: *const std::ffi::c_void,
-                len: u32,
-            ) -> i32;
-        }
-        // SOL_SOCKET, SO_SNDBUF and SO_RCVBUF.
-        #[cfg(target_os = "linux")]
-        let (level, names) = (1, [7, 8]);
-        #[cfg(not(target_os = "linux"))]
-        let (level, names) = (0xffff, [0x1001, 0x1002]);
-        let bytes: i32 = 64 << 10;
-        for name in names {
-            // SAFETY: an int option set on an open socket.
-            let r = unsafe {
-                setsockopt(
-                    s.as_raw_fd(),
-                    level,
-                    name,
-                    (&bytes as *const i32).cast(),
-                    size_of::<i32>() as u32,
-                )
-            };
-            assert_eq!(r, 0, "setsockopt {name}: {}", io::Error::last_os_error());
-        }
-    }
-
-    #[cfg(not(unix))]
-    fn fixed_buffers(_: &TcpStream) {}
-
-    /// Writes to `end` until the kernel has taken nothing for a while,
-    /// in smaller pieces when a large one is refused: a system may refuse
-    /// a write larger than the room left while a small one still fits.
-    fn fill(end: &TcpStream) -> usize {
-        let data = [0u8; 64 << 10];
-        let mut piece = data.len();
-        let mut filled = 0;
-        let mut last_taken = Instant::now();
-        end.set_nonblocking(true).unwrap();
-        while last_taken.elapsed() < Duration::from_millis(300) {
-            match (&*end).write(&data[..piece]) {
-                Ok(n) => {
-                    filled += n;
-                    last_taken = Instant::now();
-                    piece = (piece * 2).min(data.len());
-                }
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                    if piece > 1 {
-                        piece /= 2;
-                    } else {
-                        thread::sleep(Duration::from_millis(10));
-                    }
-                }
-                Err(e) => panic!("{e}"),
+        impl Drop for ShutOnDrop {
+            fn drop(&mut self) {
+                let _ = self.0.shutdown(Shutdown::Both);
             }
         }
-        end.set_nonblocking(false).unwrap();
-        filled
-    }
 
-    #[derive(Debug, PartialEq)]
-    enum Seen {
-        Wrote(usize),
-        /// The error, and how long the write waited.
-        Failed(io::ErrorKind, Duration),
-        Cut,
-    }
+        /// Writes to `end` until the kernel has taken nothing for a while,
+        /// in smaller pieces when a large one is refused: a system may refuse
+        /// a write larger than the room left while a small one still fits.
+        fn fill(end: &TcpStream) -> usize {
+            let data = [0u8; 64 << 10];
+            let mut piece = data.len();
+            let mut filled = 0;
+            let mut last_taken = Instant::now();
+            end.set_nonblocking(true).unwrap();
+            while last_taken.elapsed() < Duration::from_millis(300) {
+                match (&*end).write(&data[..piece]) {
+                    Ok(n) => {
+                        filled += n;
+                        last_taken = Instant::now();
+                        piece = (piece * 2).min(data.len());
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        if piece > 1 {
+                            piece /= 2;
+                        } else {
+                            thread::sleep(Duration::from_millis(10));
+                        }
+                    }
+                    Err(e) => panic!("{e}"),
+                }
+            }
+            end.set_nonblocking(false).unwrap();
+            filled
+        }
 
-    /// A server end that tells how the hub's writes to it went.
-    struct Watched {
-        stream: TcpStream,
-        seen: Sender<Seen>,
-    }
+        #[derive(Debug, PartialEq)]
+        enum Seen {
+            Wrote(usize),
+            /// The error, and how long the write waited.
+            Failed(io::ErrorKind, Duration),
+            Cut,
+        }
 
-    impl Write for Watched {
-        fn write(&mut self, b: &[u8]) -> io::Result<usize> {
-            self.stream.write(b)
+        /// A server end that tells how the hub's writes to it went.
+        struct Watched {
+            stream: TcpStream,
+            seen: Sender<Seen>,
         }
-        fn flush(&mut self) -> io::Result<()> {
-            self.stream.flush()
-        }
-    }
 
-    impl ServerEnd for Watched {
-        fn write_within(&mut self, data: &[u8], wait: Duration) -> io::Result<()> {
-            let t0 = Instant::now();
-            let result = self.stream.write_within(data, wait);
-            let _ = self.seen.send(match &result {
-                Ok(()) => Seen::Wrote(data.len()),
-                Err(e) => Seen::Failed(e.kind(), t0.elapsed()),
-            });
-            result
+        impl Write for Watched {
+            fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+                self.stream.write(b)
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                self.stream.flush()
+            }
         }
-        fn cut(&mut self) {
-            self.stream.cut();
-            let _ = self.seen.send(Seen::Cut);
-        }
-    }
 
-    #[test]
-    fn a_server_that_takes_nothing_is_cut_off_and_the_next_one_served() {
-        let rig = Rig::new(true);
-        let sink = rig.ready();
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let server_end = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-        let (mut server, _) = listener.accept().unwrap();
-        fixed_buffers(&server_end);
-        fixed_buffers(&server);
-        // The server stops reading: fill what the kernel buffers.
-        let filler = server_end.try_clone().unwrap();
-        let filled = fill(&filler);
-        let _unstick = ShutOnDrop(filler);
-        let (seen_tx, seen) = mpsc::channel();
-        let link = rig.hub.link(Arc::new(Mutex::new(Watched {
-            stream: server_end,
-            seen: seen_tx,
-        })));
-        link.send_down(cinn(1));
-        link.send_down(encode(b"COUT"));
-        copy(&rig, &sink, sc::MIME_TEXT, b"stuck");
-        // The client connects again; the new connection's clipboard works.
-        let next = rig.hub.link(Arc::new(Mutex::new(Wire::default())));
-        for f in sc::clipboard_frames(0, 0, &text_clip(b"next")) {
-            next.send_down(f);
+        impl ServerEnd for Watched {
+            fn write_within(&mut self, data: &[u8], wait: Duration) -> io::Result<()> {
+                let t0 = Instant::now();
+                let result = self.stream.write_within(data, wait);
+                let _ = self.seen.send(match &result {
+                    Ok(()) => Seen::Wrote(data.len()),
+                    Err(e) => Seen::Failed(e.kind(), t0.elapsed()),
+                });
+                result
+            }
+            fn cut(&mut self) {
+                self.stream.cut();
+                let _ = self.seen.send(Seen::Cut);
+            }
         }
-        match seen.recv_timeout(SEND_WAIT + WAIT) {
-            Ok(Seen::Failed(_, waited)) => assert!(
-                waited >= SEND_WAIT / 2,
-                "failed after {waited:?}, before its time limit"
-            ),
-            other => panic!("the hub's first write: {other:?}, after {filled} bytes filled"),
+
+        #[test]
+        fn a_server_that_takes_nothing_is_cut_off_and_the_next_one_served() {
+            let rig = Rig::new(true);
+            let sink = rig.ready();
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let server_end = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+            let (mut server, _) = listener.accept().unwrap();
+            // The server stops reading: fill what the kernel buffers.
+            let filler = server_end.try_clone().unwrap();
+            let filled = fill(&filler);
+            let _unstick = ShutOnDrop(filler);
+            let (seen_tx, seen) = mpsc::channel();
+            let link = rig.hub.link(Arc::new(Mutex::new(Watched {
+                stream: server_end,
+                seen: seen_tx,
+            })));
+            link.send_down(cinn(1));
+            link.send_down(encode(b"COUT"));
+            copy(&rig, &sink, sc::MIME_TEXT, b"stuck");
+            // The client connects again; the new connection's clipboard works.
+            let next = rig.hub.link(Arc::new(Mutex::new(Wire::default())));
+            for f in sc::clipboard_frames(0, 0, &text_clip(b"next")) {
+                next.send_down(f);
+            }
+            match seen.recv_timeout(SEND_WAIT + WAIT) {
+                Ok(Seen::Failed(_, waited)) => assert!(
+                    waited >= SEND_WAIT / 2,
+                    "failed after {waited:?}, before its time limit"
+                ),
+                other => panic!("the hub's first write: {other:?}, after {filled} bytes filled"),
+            }
+            assert_eq!(seen.recv_timeout(WAIT), Ok(Seen::Cut));
+            match rig.calls.recv_timeout(WAIT) {
+                Ok(Call::Set(_)) => {}
+                other => panic!("expected an offer, got {other:?}"),
+            }
+            // The server gets what was buffered, then the end.
+            server.set_read_timeout(Some(WAIT)).unwrap();
+            let mut got = Vec::new();
+            server.read_to_end(&mut got).expect("the connection ends");
+            assert!(got.len() >= filled, "{} of {filled} bytes", got.len());
         }
-        assert_eq!(seen.recv_timeout(WAIT), Ok(Seen::Cut));
-        match rig.calls.recv_timeout(WAIT) {
-            Ok(Call::Set(_)) => {}
-            other => panic!("expected an offer, got {other:?}"),
-        }
-        // The server gets what was buffered, then the end.
-        server.set_read_timeout(Some(WAIT)).unwrap();
-        let mut got = Vec::new();
-        server.read_to_end(&mut got).expect("the connection ends");
-        assert!(got.len() >= filled, "{} of {filled} bytes", got.len());
     }
 }
