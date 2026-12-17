@@ -209,7 +209,8 @@ impl TrayStatus {
         let signal = self
             .adaptive_signal
             .as_ref()
-            .map(|s| fill(self.text(Key::LineSignal), &[("signal", s)]));
+            .map(|s| crate::info_ui::signal_text(self.lang, s))
+            .map(|s| fill(self.text(Key::LineSignal), &[("signal", &s)]));
         [
             signal,
             self.clipboard_line(),
@@ -640,6 +641,32 @@ mod tests {
                 "Error: polling_rate: 300 is not allowed"
             ]
         );
+    }
+
+    #[test]
+    fn the_signal_line_is_in_the_trays_language() {
+        let s = TrayStatus {
+            lang: Lang::Ko,
+            adaptive_signal: Some(
+                "synergy-core[5407] -> gnome-shell[2694] via libei, 1 socket".into(),
+            ),
+            ..status()
+        };
+        let line = s.details().remove(0);
+        assert_eq!(
+            line,
+            fill(
+                Key::LineSignal.text(Lang::Ko),
+                &[(
+                    "signal",
+                    &crate::info_ui::signal_text(
+                        Lang::Ko,
+                        "synergy-core[5407] -> gnome-shell[2694] via libei, 1 socket"
+                    )
+                )]
+            )
+        );
+        assert!(!line.contains("via libei, 1 socket"), "{line}");
     }
 
     #[test]
