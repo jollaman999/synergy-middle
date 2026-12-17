@@ -1605,7 +1605,11 @@ mod tests {
             Some(found.portal.as_str()),
             owner.unique_name().map(|n| n.as_str())
         );
-        assert_eq!(threads_named(SIGNALS), 2);
+        // Its two signal threads start on their own; they may not be
+        // running yet when `connect` returns.
+        until("the signal threads of a found connection", || {
+            threads_named(SIGNALS) == 2
+        });
         let _ = found.conn.close();
         until("threads of a closed connection", || {
             threads_named(SIGNALS) == 0
