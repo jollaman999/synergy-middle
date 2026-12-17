@@ -972,7 +972,8 @@ pub(crate) fn danger_color(v: &egui::Visuals) -> egui::Color32 {
 /// Spacing and text sizes of the window, for both themes. The info window
 /// uses them too. On the light theme text fields, lists, buttons and
 /// check boxes get an edge, as their fill alone hardly stands out from the
-/// panel, and weak text is darker so the summaries read.
+/// panel, and weak text is darker so the summaries read. On the dark theme
+/// weak text is lighter for the same reason.
 pub(crate) fn style(ctx: &egui::Context) {
     ctx.all_styles_mut(|s| {
         s.spacing.item_spacing = egui::vec2(8.0, 5.0);
@@ -985,6 +986,8 @@ pub(crate) fn style(ctx: &egui::Context) {
             s.visuals.widgets.inactive.bg_stroke =
                 egui::Stroke::new(1.0, egui::Color32::from_gray(190));
             s.visuals.weak_text_color = Some(egui::Color32::from_gray(110));
+        } else {
+            s.visuals.weak_text_color = Some(egui::Color32::from_gray(135));
         }
     });
 }
@@ -1918,8 +1921,11 @@ mod tests {
     }
 
     /// The colour of each text and the fill of each rectangle the window
-    /// draws on the light theme, after it settled.
-    fn colors(app: &mut SettingsApp) -> (Vec<(String, egui::Color32)>, Vec<egui::Color32>) {
+    /// draws on `theme`, after it settled.
+    fn colors(
+        app: &mut SettingsApp,
+        theme: egui::Theme,
+    ) -> (Vec<(String, egui::Color32)>, Vec<egui::Color32>) {
         fn walk(
             s: &egui::Shape,
             texts: &mut Vec<(String, egui::Color32)>,
@@ -1936,7 +1942,7 @@ mod tests {
             }
         }
         let window = Window::new();
-        window.ctx.set_theme(egui::Theme::Light);
+        window.ctx.set_theme(theme);
         window.settle(app);
         let input = egui::RawInput {
             screen_rect: Some(window.screen),
@@ -1965,13 +1971,13 @@ mod tests {
         let path = dir.join("config.yaml");
         save_form(&path, &form(Mode::Fixed, 1000, 250, 2000)).unwrap();
         let mut app = new_app(&path);
-        let (texts, fills) = colors(&mut app);
+        let (texts, fills) = colors(&mut app, egui::Theme::Light);
         let save = texts.iter().find(|(t, _)| t == "Save").unwrap().1;
         assert_ne!(save, egui::Color32::WHITE, "a disabled Save stays dim");
         assert!(!fills.contains(&PRIMARY_FILL));
 
         app.form_mut().polling_rate = 500;
-        let (texts, fills) = colors(&mut app);
+        let (texts, fills) = colors(&mut app, egui::Theme::Light);
         let save = texts.iter().find(|(t, _)| t == "Save").unwrap().1;
         assert_eq!(save, egui::Color32::WHITE);
         assert!(fills.contains(&PRIMARY_FILL), "{fills:?}");
@@ -1981,7 +1987,7 @@ mod tests {
     fn quitting_the_relay_is_written_in_red() {
         let dir = temp_dir("quit-red");
         let mut app = new_app(&dir.join("config.yaml")).with_quit_button();
-        let (texts, _) = colors(&mut app);
+        let (texts, _) = colors(&mut app, egui::Theme::Light);
         let color = |want: &str| {
             let found = texts.iter().find(|(t, _)| t == want);
             found.unwrap_or_else(|| panic!("{want:?} not drawn")).1
@@ -2331,6 +2337,29 @@ mod tests {
             egui::Visuals::dark().widgets.inactive.bg_stroke,
             "the dark theme keeps its own"
         );
+    }
+
+    #[test]
+    fn dark_theme_weak_text_reads() {
+        let ctx = egui::Context::default();
+        style(&ctx);
+        let v = &ctx.style_of(egui::Theme::Dark).visuals;
+        for (bg, on) in [
+            (v.panel_fill, "the panel"),
+            (v.text_edit_bg_color(), "a text field"),
+        ] {
+            let weak = contrast(v.weak_text_color(), bg);
+            assert!(weak >= 4.5, "weak text {weak:.2}:1 on {on}");
+        }
+
+        let dir = temp_dir("dark-weak");
+        let mut app = new_app(&dir.join("config.yaml"));
+        let (texts, _) = colors(&mut app, egui::Theme::Dark);
+        let summary = Key::UpstreamSummary.text(Lang::En);
+        let drawn = texts.iter().find(|(t, _)| t == summary).unwrap().1;
+        assert_eq!(drawn, v.weak_text_color(), "the summaries are weak text");
+        let weak = contrast(drawn, v.panel_fill);
+        assert!(weak >= 4.5, "summary {weak:.2}:1 on the panel");
     }
 
     #[test]
