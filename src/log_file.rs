@@ -360,20 +360,121 @@ impl Writer {
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
+pub use held::Held;
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod held {
+    use std::io::Write;
+    use std::sync::{Condvar, Mutex};
+
+    /// Most output held for where stderr went before while that takes
+    /// none (a terminal stopped with Ctrl-S, a pipe nobody reads). What
+    /// comes on top is left out there, and counted; the log file still
+    /// gets all of it.
+    pub(super) const HELD_MAX: usize = 64 * 1024;
+
+    /// Output on its way to where stderr went before.
+    #[derive(Default)]
+    pub struct Held {
+        queue: Mutex<Queue>,
+        changed: Condvar,
+    }
+
+    #[derive(Default)]
+    struct Queue {
+        out: Vec<u8>,
+        /// Bytes left out since the last note about it.
+        left_out: u64,
+        /// The last byte queued did not end a line.
+        mid_line: bool,
+        closed: bool,
+    }
+
+    impl Queue {
+        /// Says, on a line of its own, how much was left out.
+        fn note(&mut self) {
+            if self.mid_line {
+                self.out.push(b'\n');
+            }
+            let note = format!(
+                "log: left out {} bytes here while nothing read them; the log file has them\n",
+                self.left_out
+            );
+            self.out.extend_from_slice(note.as_bytes());
+            self.left_out = 0;
+            self.mid_line = false;
+        }
+    }
+
+    impl Held {
+        fn lock(&self) -> std::sync::MutexGuard<'_, Queue> {
+            self.queue.lock().unwrap_or_else(|e| e.into_inner())
+        }
+
+        /// Queues `chunk`, or counts it when too much is waiting already.
+        pub fn push(&self, chunk: &[u8]) {
+            if chunk.is_empty() {
+                return;
+            }
+            let mut q = self.lock();
+            // Once something was left out, the rest is too until the
+            // writing thread took what was queued, so the gaps and the
+            // notes about them stay few.
+            if q.out.len() + chunk.len() > HELD_MAX || (q.left_out > 0 && !q.out.is_empty()) {
+                q.left_out += chunk.len() as u64;
+                return;
+            }
+            if q.left_out > 0 {
+                q.note();
+            }
+            q.out.extend_from_slice(chunk);
+            q.mid_line = !chunk.ends_with(b"\n");
+            self.changed.notify_one();
+        }
+
+        /// Nothing more comes; what is queued is still written.
+        pub fn close(&self) {
+            self.lock().closed = true;
+            self.changed.notify_one();
+        }
+
+        /// Writes what is queued to `before` until closed and emptied.
+        pub fn pass_on(&self, mut before: impl Write) {
+            loop {
+                let out = {
+                    let mut q = self.lock();
+                    while q.out.is_empty() && !q.closed {
+                        q = self.changed.wait(q).unwrap_or_else(|e| e.into_inner());
+                    }
+                    if q.out.is_empty() && q.left_out > 0 {
+                        q.note();
+                    }
+                    if q.out.is_empty() {
+                        return;
+                    }
+                    std::mem::take(&mut q.out)
+                };
+                let _ = before.write_all(&out);
+            }
+        }
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use tee::Tee;
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod tee {
     use std::fs::File;
-    use std::io::{self, Read, Write};
+    use std::io::{self, Read};
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::{Arc, Condvar, Mutex, mpsc};
+    use std::sync::{Arc, mpsc};
     use std::thread::{self, JoinHandle};
     use std::time::{Duration, Instant};
 
-    use super::{LIMIT, Writer};
+    use super::{Held, LIMIT, Writer};
 
     #[repr(C)]
     struct PollFd {
@@ -440,12 +541,6 @@ mod tee {
     /// whether it is to stop.
     const STOP_CHECK_MS: i32 = 250;
 
-    /// Most output held for where stderr went before while that takes
-    /// none (a terminal stopped with Ctrl-S, a pipe nobody reads). What
-    /// comes on top is left out there, and counted; the log file still
-    /// gets all of it.
-    const HELD_MAX: usize = 64 * 1024;
-
     /// How long dropping the Tee waits for the output still on its way.
     const DRAIN_WAIT: Duration = Duration::from_secs(1);
 
@@ -476,93 +571,6 @@ mod tee {
             self.held.push(chunk);
             if let Some(log) = &mut self.log {
                 log.write(chunk);
-            }
-        }
-    }
-
-    /// Output on its way to where stderr went before.
-    #[derive(Default)]
-    struct Held {
-        queue: Mutex<Queue>,
-        changed: Condvar,
-    }
-
-    #[derive(Default)]
-    struct Queue {
-        out: Vec<u8>,
-        /// Bytes left out since the last note about it.
-        left_out: u64,
-        /// The last byte queued did not end a line.
-        mid_line: bool,
-        closed: bool,
-    }
-
-    impl Queue {
-        /// Says, on a line of its own, how much was left out.
-        fn note(&mut self) {
-            if self.mid_line {
-                self.out.push(b'\n');
-            }
-            let note = format!(
-                "log: left out {} bytes here while nothing read them; the log file has them\n",
-                self.left_out
-            );
-            self.out.extend_from_slice(note.as_bytes());
-            self.left_out = 0;
-            self.mid_line = false;
-        }
-    }
-
-    impl Held {
-        fn lock(&self) -> std::sync::MutexGuard<'_, Queue> {
-            self.queue.lock().unwrap_or_else(|e| e.into_inner())
-        }
-
-        /// Queues `chunk`, or counts it when too much is waiting already.
-        fn push(&self, chunk: &[u8]) {
-            if chunk.is_empty() {
-                return;
-            }
-            let mut q = self.lock();
-            // Once something was left out, the rest is too until the
-            // writing thread took what was queued, so the gaps and the
-            // notes about them stay few.
-            if q.out.len() + chunk.len() > HELD_MAX || (q.left_out > 0 && !q.out.is_empty()) {
-                q.left_out += chunk.len() as u64;
-                return;
-            }
-            if q.left_out > 0 {
-                q.note();
-            }
-            q.out.extend_from_slice(chunk);
-            q.mid_line = !chunk.ends_with(b"\n");
-            self.changed.notify_one();
-        }
-
-        /// Nothing more comes; what is queued is still written.
-        fn close(&self) {
-            self.lock().closed = true;
-            self.changed.notify_one();
-        }
-
-        /// Writes what is queued to `before` until closed and emptied.
-        fn pass_on(&self, before: &File) {
-            loop {
-                let out = {
-                    let mut q = self.lock();
-                    while q.out.is_empty() && !q.closed {
-                        q = self.changed.wait(q).unwrap_or_else(|e| e.into_inner());
-                    }
-                    if q.out.is_empty() && q.left_out > 0 {
-                        q.note();
-                    }
-                    if q.out.is_empty() {
-                        return;
-                    }
-                    std::mem::take(&mut q.out)
-                };
-                let mut before = before;
-                let _ = before.write_all(&out);
             }
         }
     }
@@ -644,7 +652,7 @@ mod tee {
                 .push(thread::Builder::new().name("log-out".into()).spawn({
                     let (before, held, end) = (Arc::clone(&before), Arc::clone(&held), end.clone());
                     move || {
-                        held.pass_on(&before);
+                        held.pass_on(&*before);
                         let _ = end.send(());
                     }
                 })?);
