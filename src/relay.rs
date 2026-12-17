@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::clipboard::{ClipLink, Down, DownRoute, Hub, UpFilter};
+use crate::clipboard::{ClipLink, Down, DownRoute, Hub, ServerEnd, UpFilter};
 use crate::coalesce::Coalescer;
 use crate::frame::{FrameBuf, is_abs_move, trim};
 use crate::roundtrip::{self, Conn, RoundTrips};
@@ -22,6 +22,10 @@ use crate::trace::{self, Event, SendKind, TRACE};
 use crate::wait::{self, ClientQueue};
 
 const STATS_EVERY: Duration = Duration::from_secs(60);
+/// Longest the server may take none of what the client sends before the
+/// connection is taken for gone and cut off, as the clipboard hub allows
+/// for its own frames.
+pub const SEND_WAIT: Duration = Duration::from_secs(5);
 
 pub struct Stats {
     pub received: u64,
@@ -148,7 +152,7 @@ fn copy(from: &mut TcpStream, to: &mut TcpStream) -> io::Result<()> {
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
             Err(e) => return Err(e),
         };
-        to.write_all(&buf[..n])?;
+        send_up(to, &buf[..n])?;
     }
 }
 
@@ -167,7 +171,7 @@ fn copy_filtered(from: &mut TcpStream, to: &mut TcpStream, mut filter: UpFilter)
         };
         filter.feed(&buf[..n], false, &mut out);
         if !out.is_empty() {
-            to.write_all(&out)?;
+            send_up(to, &out)?;
             trim(&mut out);
         }
     }
@@ -198,7 +202,7 @@ fn upward_frames(
         let mid_frame = filter.feed(&buf[..n], link.active(), &mut out);
         if !out.is_empty() {
             let server = held.get_or_insert_with(|| link.lock_uplink(to));
-            if server.write_all(&out).is_err() {
+            if send_up(&mut **server, &out).is_err() {
                 break;
             }
             trim(&mut out);
@@ -207,6 +211,25 @@ fn upward_frames(
             held = None;
         }
     }
+}
+
+/// Writes `data` to the server, failing when it takes none of it for
+/// `SEND_WAIT`, and says so then: such a server is gone without saying so.
+/// The caller cuts the connection off on any error.
+fn send_up<W: ServerEnd + ?Sized>(server: &mut W, data: &[u8]) -> io::Result<()> {
+    let result = server.write_within(data, SEND_WAIT);
+    if let Err(e) = &result
+        && matches!(
+            e.kind(),
+            io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+        )
+    {
+        eprintln!(
+            "relay: the server took nothing for {}s; connection closed",
+            SEND_WAIT.as_secs()
+        );
+    }
+    result
 }
 
 fn downward(

@@ -594,6 +594,140 @@ fn moves_do_not_pile_up_while_the_client_is_not_reading() {
     assert_eq!(got.last().unwrap().0, abs_move(999, 0));
 }
 
+/// A server that stops reading what the client sends. Linux only, where the
+/// time to the cut below was measured: on macOS a filled loopback connection
+/// took more writes after it was filled (see the clipboard's `stuck_server`
+/// test), so how long the relay's writes still go through is not known there.
+#[cfg(target_os = "linux")]
+mod stuck_server {
+    use super::*;
+    use std::io;
+    use synergy_middle::clipboard::Hub;
+    use synergy_middle::roundtrip::RoundTrips;
+
+    /// The three ways the relay writes to the server: a plain copy, a copy
+    /// that takes out the answers to its probes, and frame by frame with a
+    /// clipboard hub (turned off; its desktop is never opened).
+    #[derive(Clone, Copy)]
+    enum Upward {
+        Copy,
+        RoundTrips,
+        Hub,
+    }
+
+    /// Like `setup`, writing upward the way `up` says.
+    fn setup_up(up: Upward) -> (TcpStream, TcpStream) {
+        let server_l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let relay_l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let upstream = server_l.local_addr().unwrap();
+        let relay_addr = relay_l.local_addr().unwrap();
+        thread::spawn(move || {
+            let (c, _) = relay_l.accept().unwrap();
+            let s = relay::connect(upstream).unwrap();
+            let trips = matches!(up, Upward::RoundTrips).then(RoundTrips::new);
+            let hub = matches!(up, Upward::Hub).then(|| {
+                let opener = Box::new(|_| Err(io::Error::other("no desktop")));
+                Hub::start(opener, false, Box::new(|| {})).unwrap()
+            });
+            let _ = relay::serve_with(
+                c,
+                s,
+                Arc::new(AtomicU64::new(4000)),
+                Arc::new(AtomicU32::new(0)),
+                Arc::new(AtomicU64::new(0)),
+                Arc::new(AtomicBool::new(false)),
+                hub.as_ref(),
+                trips.as_ref(),
+            );
+        });
+        let client = TcpStream::connect(relay_addr).unwrap();
+        let (server, _) = server_l.accept().unwrap();
+        (client, server)
+    }
+
+    /// Writes to `end` until the kernel has taken nothing for a while, in
+    /// smaller pieces when a large one is refused: a system may refuse a
+    /// write larger than the room left while a small one still fits.
+    fn fill(end: &TcpStream) -> usize {
+        let data = [0u8; 64 << 10];
+        let mut piece = data.len();
+        let mut filled = 0;
+        let mut last_taken = Instant::now();
+        end.set_nonblocking(true).unwrap();
+        while last_taken.elapsed() < Duration::from_millis(300) {
+            match (&*end).write(&data[..piece]) {
+                Ok(n) => {
+                    filled += n;
+                    last_taken = Instant::now();
+                    piece = (piece * 2).min(data.len());
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    if piece > 1 {
+                        piece /= 2;
+                    } else {
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                }
+                Err(e) => panic!("{e}"),
+            }
+        }
+        end.set_nonblocking(false).unwrap();
+        filled
+    }
+
+    #[test]
+    fn a_server_that_takes_nothing_is_cut_off() {
+        cut_off(Upward::Copy);
+    }
+
+    #[test]
+    fn a_server_that_takes_nothing_is_cut_off_with_round_trips() {
+        cut_off(Upward::RoundTrips);
+    }
+
+    #[test]
+    fn a_server_that_takes_nothing_is_cut_off_with_a_clipboard() {
+        cut_off(Upward::Hub);
+    }
+
+    fn cut_off(up: Upward) {
+        // The relay's write to the server stops once the server's queue is
+        // full; it last went through after `start`, so the relay may not cut
+        // the connection before `start + SEND_WAIT`. The time limit holds for
+        // each write call, and a call that took part of its bytes before it
+        // waited returns them at the limit instead of failing; Linux grows
+        // the relay's send buffer meanwhile, so the next call takes a little
+        // more. Here the cut came after three limits, 15.3 to 15.8 s from
+        // `start`; twice that is allowed, against a relay that never cuts.
+        let (client, mut server) = setup_up(up);
+        let start = Instant::now();
+        let filled = fill(&client);
+        let mut client = client;
+        client.set_read_timeout(Some(relay::SEND_WAIT * 6)).unwrap();
+        let mut buf = [0u8; 64];
+        match client.read(&mut buf) {
+            Ok(0) => {}
+            Err(e) if e.kind() == io::ErrorKind::ConnectionReset => {}
+            other => panic!(
+                "client end not closed after {:?}: {other:?}, {filled} bytes sent",
+                start.elapsed()
+            ),
+        }
+        let waited = start.elapsed();
+        assert!(
+            waited >= relay::SEND_WAIT,
+            "cut off after {waited:?}, before its time limit"
+        );
+        // The server gets what was buffered, then the end.
+        server
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut got = Vec::new();
+        server.read_to_end(&mut got).expect("the connection ends");
+        assert!(!got.is_empty(), "{filled} bytes sent, none arrived");
+    }
+}
+
 /// The beat at 1000 Hz as this machine keeps it, for a new platform or a
 /// loaded machine: moves every 0.25 ms for 3 s through a 1 ms interval,
 /// arrival gaps away from feeder pauses, how far they are from 1 ms. Run
