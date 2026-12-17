@@ -15,6 +15,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use eframe::egui;
 
+use crate::adapt::ShownSignal;
 use crate::clipboard::ClipState;
 use crate::config::{self, Mode};
 use crate::i18n::{self, Key, Lang, fill};
@@ -334,7 +335,12 @@ fn relay_rows(ui: &mut egui::Ui, w: f32, s: &Snapshot, lang: Lang, now_unix: u64
     };
     row(ui, w, t(Key::InfoClients), &clients);
     if let Some(signal) = &s.signal {
-        row(ui, w, t(Key::InfoSignal), &[signal.as_str().into()]);
+        row(
+            ui,
+            w,
+            t(Key::InfoSignal),
+            &[signal_text(lang, signal).into()],
+        );
     }
     if let Some(clip) = &s.clipboard {
         row(
@@ -364,6 +370,38 @@ pub fn rate_line(s: &Snapshot) -> String {
             s.polling_rate_hz, s.min_polling_rate, s.max_polling_rate
         ),
         Mode::Fixed => format!("{} Hz · fixed", s.polling_rate_hz),
+    }
+}
+
+/// What adaptive mode measures, from the relay's `signal`, in `lang`; the
+/// reason no display server socket was found stays in English. A text the
+/// window cannot read is shown as it is.
+pub fn signal_text(lang: Lang, signal: &str) -> String {
+    match ShownSignal::parse(signal) {
+        Some(ShownSignal::Socket {
+            client,
+            display,
+            channel,
+            sockets,
+        }) => {
+            let sockets = match sockets {
+                1 => Key::InfoOneSocket.text(lang).to_string(),
+                n => fill(Key::InfoSockets.text(lang), &[("n", &n)]),
+            };
+            fill(
+                Key::InfoSignalSocket.text(lang),
+                &[
+                    ("client", &client),
+                    ("display", &display),
+                    ("channel", &channel.as_str()),
+                    ("sockets", &sockets),
+                ],
+            )
+        }
+        Some(ShownSignal::RoundTrip { why }) => {
+            fill(Key::InfoSignalRoundTrip.text(lang), &[("why", &why)])
+        }
+        None => signal.to_string(),
     }
 }
 
@@ -698,6 +736,7 @@ mod tests {
             let s = snapshot(lang);
             let mut want = labels(lang);
             let clip = clipboard_text(lang, s.clipboard.as_ref().unwrap());
+            let signal = signal_text(lang, s.signal.as_deref().unwrap());
             let found = fill(t(Key::InfoUpdateAvailable), &[("version", &"10.20.30")]);
             let install = fill(t(Key::InfoInstallUpdate), &[("version", &"10.20.30")]);
             want.extend([
@@ -716,7 +755,7 @@ mod tests {
                 t(Key::InfoClients),
                 "synergyc[12345] 127.0.0.1:51234",
                 t(Key::InfoSignal),
-                s.signal.as_deref().unwrap(),
+                &signal,
                 t(Key::SectionClipboard),
                 &clip,
                 t(Key::InfoThreadPriority),
@@ -1073,6 +1112,39 @@ mod tests {
             clipboard_text(Lang::Fr, &ClipState::Reconnecting("x".into())),
             "Reconnexion : x"
         );
+    }
+
+    #[test]
+    fn the_signal_is_shown_in_the_windows_language() {
+        let socket = "synergy-core[5407] -> gnome-shell[2694] via libei, 1 socket";
+        assert_eq!(signal_text(Lang::En, socket), socket);
+        assert_eq!(
+            signal_text(Lang::Ko, socket),
+            "synergy-core[5407] -> gnome-shell[2694], libei 경유, 소켓 1개"
+        );
+        assert_eq!(
+            signal_text(Lang::De, "Xwayland[3] -> Xorg[4] via X11, 2 sockets"),
+            "Xwayland[3] -> Xorg[4] über X11, 2 Sockets"
+        );
+        let trip = crate::adapt::round_trip_signal("not supported on this system");
+        assert_eq!(signal_text(Lang::En, &trip), trip);
+        assert_eq!(
+            signal_text(Lang::Ko, &trip),
+            "Synergy 클라이언트 왕복 시간 (디스플레이 서버 소켓 없음: not supported on this system)"
+        );
+        assert_eq!(signal_text(Lang::Ja, "wayland backlog"), "wayland backlog");
+
+        let s = Snapshot {
+            signal: Some(socket.into()),
+            ..snapshot(Lang::Ko)
+        };
+        let mut app = InfoApp::showing(Found::Running(s), Lang::En);
+        let shown = texts(&mut app);
+        let lang = app.lang();
+        assert!(drawn(&shown, &signal_text(lang, socket)), "{lang:?}");
+        if lang == Lang::Ko {
+            assert!(!drawn(&shown, socket), "the English text is shown");
+        }
     }
 
     #[test]

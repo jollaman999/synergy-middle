@@ -36,7 +36,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::config::interval_us;
-use crate::detect::{self, Signal};
+use crate::detect::{self, Channel, Process, Signal};
 use crate::diag::SockDiag;
 use crate::roundtrip::RoundTrips;
 use crate::trace::{Event, TRACE};
@@ -416,9 +416,68 @@ impl Rediscover {
 /// The signal adaptive mode measures, as text, for the tray.
 pub type SharedSignal = Arc<Mutex<Option<String>>>;
 
+const ROUND_TRIP_START: &str = "round trip to the Synergy client (no display server socket: ";
+const ROUND_TRIP_END: &str = ")";
+
 /// The signal used when no display server socket is found.
 pub fn round_trip_signal(why: &str) -> String {
-    format!("round trip to the Synergy client (no display server socket: {why})")
+    format!("{ROUND_TRIP_START}{why}{ROUND_TRIP_END}")
+}
+
+/// The signal as its text in `SharedSignal` gives it, read back so that a
+/// window can draw it in its own language. The text stays in English for
+/// the log and `status.json`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ShownSignal {
+    /// The display server's socket, as `Signal` writes it.
+    Socket {
+        client: Process,
+        display: Process,
+        channel: Channel,
+        sockets: u16,
+    },
+    /// Round trips to the client, as `round_trip_signal` writes them; `why`
+    /// (in English) no display server socket was found.
+    RoundTrip { why: String },
+}
+
+impl ShownSignal {
+    /// Reads `text`; `None` when neither `Signal` nor `round_trip_signal`
+    /// wrote it.
+    pub fn parse(text: &str) -> Option<Self> {
+        if let Some(why) = text
+            .strip_prefix(ROUND_TRIP_START)
+            .and_then(|t| t.strip_suffix(ROUND_TRIP_END))
+        {
+            return Some(ShownSignal::RoundTrip { why: why.into() });
+        }
+        let process = |s: &str| {
+            let (name, pid) = s.strip_suffix(']')?.rsplit_once('[')?;
+            Some(Process {
+                pid: pid.parse().ok()?,
+                name: name.into(),
+            })
+        };
+        let (rest, count) = text.rsplit_once(", ")?;
+        let sockets: u16 = count.split_once(' ')?.0.parse().ok()?;
+        let (rest, channel) = rest.rsplit_once(" via ")?;
+        let channel = [Channel::Libei, Channel::X11]
+            .into_iter()
+            .find(|c| c.as_str() == channel)?;
+        let (client, display) = rest.rsplit_once(" -> ")?;
+        let signal = Signal {
+            client: process(client)?,
+            display: process(display)?,
+            channel,
+            inodes: vec![0; usize::from(sockets)],
+        };
+        (signal.to_string() == text).then_some(ShownSignal::Socket {
+            client: signal.client,
+            display: signal.display,
+            channel,
+            sockets,
+        })
+    }
 }
 
 /// What a backlog sample counts.
@@ -819,6 +878,66 @@ mod tests {
     /// Busy samples that make a verdict busy enough to lower the rate on
     /// its own.
     const STRONG: u32 = VERDICT_SAMPLES;
+
+    #[test]
+    fn the_shown_signal_reads_back_what_was_written() {
+        let p = |name: &str, pid| Process {
+            pid,
+            name: name.into(),
+        };
+        for (channel, inodes) in [(Channel::Libei, vec![7]), (Channel::X11, vec![7, 8, 9])] {
+            let signal = Signal {
+                client: p("synergy-core", 5407),
+                display: p("gnome-shell", 2694),
+                channel,
+                inodes,
+            };
+            assert_eq!(
+                ShownSignal::parse(&signal.to_string()),
+                Some(ShownSignal::Socket {
+                    client: p("synergy-core", 5407),
+                    display: p("gnome-shell", 2694),
+                    channel,
+                    sockets: signal.inodes.len() as u16,
+                }),
+                "{signal}"
+            );
+        }
+        let spaced = Signal {
+            client: p("my client -> x", 1),
+            display: p("Xorg", 2),
+            channel: Channel::X11,
+            inodes: vec![3, 4],
+        };
+        assert_eq!(
+            ShownSignal::parse(&spaced.to_string()),
+            Some(ShownSignal::Socket {
+                client: p("my client -> x", 1),
+                display: p("Xorg", 2),
+                channel: Channel::X11,
+                sockets: 2,
+            })
+        );
+        let why = "cannot find the client process connected to 127.0.0.1:24800 (x)";
+        assert_eq!(
+            ShownSignal::parse(&round_trip_signal(why)),
+            Some(ShownSignal::RoundTrip { why: why.into() })
+        );
+        for other in [
+            "",
+            "wayland backlog",
+            "a[1] -> b[2] via libei, 2 socket",
+            "a[1] -> b[2] via libei, 1 sockets",
+            "a[1] -> b[2] via Wayland, 1 socket",
+            "a[x] -> b[2] via libei, 1 socket",
+            "a[1] -> b via libei, 1 socket",
+            "a[1] b[2] via libei, 1 socket",
+            "a[1] -> b[2] via libei, 70000 sockets",
+            "round trip to the Synergy client (no display server socket: x",
+        ] {
+            assert_eq!(ShownSignal::parse(other), None, "{other:?}");
+        }
+    }
 
     #[test]
     fn starts_at_the_polling_rate_within_bounds() {

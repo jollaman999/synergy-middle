@@ -1211,6 +1211,50 @@ texts! {
         "Signal",
         "Señal",
     ],
+    /// `{client}`, `{display}`: process names with their ids; `{channel}`:
+    /// libei or X11; `{sockets}`: `InfoOneSocket` or `InfoSockets`.
+    InfoSignalSocket => [
+        "{client} -> {display} via {channel}, {sockets}",
+        "{client} -> {display}, {channel} 경유, {sockets}",
+        "{client} -> {display}、{channel} 経由、{sockets}",
+        "{client} -> {display}，经由 {channel}，{sockets}",
+        "{client} -> {display}，經由 {channel}，{sockets}",
+        "{client} -> {display} über {channel}, {sockets}",
+        "{client} -> {display} via {channel}, {sockets}",
+        "{client} -> {display} vía {channel}, {sockets}",
+    ],
+    InfoOneSocket => [
+        "1 socket",
+        "소켓 1개",
+        "ソケット 1 個",
+        "1 个套接字",
+        "1 個通訊端",
+        "1 Socket",
+        "1 socket",
+        "1 socket",
+    ],
+    /// `{n}`: more than one, or none.
+    InfoSockets => [
+        "{n} sockets",
+        "소켓 {n}개",
+        "ソケット {n} 個",
+        "{n} 个套接字",
+        "{n} 個通訊端",
+        "{n} Sockets",
+        "{n} sockets",
+        "{n} sockets",
+    ],
+    /// `{why}` stays in English.
+    InfoSignalRoundTrip => [
+        "round trip to the Synergy client (no display server socket: {why})",
+        "Synergy 클라이언트 왕복 시간 (디스플레이 서버 소켓 없음: {why})",
+        "Synergy クライアントとの往復時間（ディスプレイサーバーのソケットなし: {why}）",
+        "到 Synergy 客户端的往返时间（无显示服务器套接字：{why}）",
+        "到 Synergy 用戶端的往返時間（無顯示伺服器通訊端：{why}）",
+        "Umlaufzeit zum Synergy-Client (kein Socket des Displayservers: {why})",
+        "temps aller-retour vers le client Synergy (aucun socket du serveur d'affichage : {why})",
+        "tiempo de ida y vuelta al cliente Synergy (sin socket del servidor gráfico: {why})",
+    ],
     InfoClipOff => [
         "Off",
         "꺼짐",
