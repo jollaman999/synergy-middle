@@ -647,6 +647,14 @@ mod tests {
         Layout::of(Os::Linux, move |k| (k == "HOME").then(|| home.clone())).unwrap()
     }
 
+    /// A window for `layout` that writes `home` as `~`, as the window does
+    /// with `HOME`, so a long `TMPDIR` does not make its paths wrap.
+    fn window(layout: &Layout, home: &Path, lang: Lang, relay: Option<u32>) -> SetupApp {
+        let mut app = SetupApp::new(layout.clone(), lang, relay);
+        app.home = Some(home.to_path_buf());
+        app
+    }
+
     /// The texts the window draws after it settled, without a screen.
     fn texts(app: &mut SetupApp) -> Vec<String> {
         texts_in(app, WINDOW_SIZE[1])
@@ -749,10 +757,10 @@ mod tests {
         let home = temp_home("fit");
         let layout = layout_in(&home);
         for lang in Lang::ALL {
-            let install = fitted_height(|| SetupApp::new(layout.clone(), lang, None));
+            let install = fitted_height(|| window(&layout, &home, lang, None));
             assert!(install < 460.0 - 100.0, "{lang:?}: {install}");
             let lines = |n: usize| {
-                let mut app = SetupApp::new(layout.clone(), lang, None);
+                let mut app = window(&layout, &home, lang, None);
                 app.finish(Finished::Ran(Outcome {
                     done: (0..n)
                         .map(|i| Done::Created(PathBuf::from(format!("/x/{i}"))))
@@ -765,7 +773,7 @@ mod tests {
             assert!(done > install + 80.0, "{lang:?}: {done} after {install}");
             assert_eq!(fitted_height(|| lines(60)), MAX_HEIGHT, "{lang:?}");
         }
-        let mut long = SetupApp::new(layout, Lang::En, None);
+        let mut long = window(&layout, &home, Lang::En, None);
         long.finish(Finished::Ran(Outcome {
             done: (0..60)
                 .map(|i| Done::Created(PathBuf::from(format!("/x/{i}"))))
@@ -809,8 +817,7 @@ mod tests {
     fn the_window_shows_paths_from_home() {
         let home = temp_home("tilde");
         let layout = layout_in(&home);
-        let mut app = SetupApp::new(layout.clone(), Lang::En, None);
-        app.home = Some(home.clone());
+        let mut app = window(&layout, &home, Lang::En, None);
         let shown = texts(&mut app);
         assert!(has(&shown, "~/.local/bin/synergy-middle"), "{shown:?}");
         assert!(has(
@@ -839,12 +846,12 @@ mod tests {
         let layout = layout_in(&home);
         std::fs::create_dir_all(layout.program.parent().unwrap()).unwrap();
         std::fs::write(&layout.program, "x").unwrap();
-        let mut app = SetupApp::new(layout.clone(), Lang::En, None);
+        let mut app = window(&layout, &home, Lang::En, None);
         let (text, fills) = drawn_colors(&mut app, "Uninstall");
         assert_eq!(text, Some(egui::Color32::WHITE));
         assert!(fills.contains(&settings_ui::DANGER_FILL), "{fills:?}");
         std::fs::remove_file(&layout.program).unwrap();
-        let mut app = SetupApp::new(layout, Lang::En, None);
+        let mut app = window(&layout, &home, Lang::En, None);
         let (text, fills) = drawn_colors(&mut app, "Install");
         assert_eq!(text, Some(egui::Color32::WHITE));
         assert!(fills.contains(&settings_ui::PRIMARY_FILL), "{fills:?}");
@@ -856,7 +863,7 @@ mod tests {
     fn a_finished_action_is_told_in_green() {
         let home = temp_home("green");
         let layout = layout_in(&home);
-        let mut app = SetupApp::new(layout, Lang::En, None);
+        let mut app = window(&layout, &home, Lang::En, None);
         app.finish(Finished::Ran(Outcome {
             done: Vec::new(),
             error: None,
@@ -875,8 +882,7 @@ mod tests {
     fn install_window_lists_where_everything_goes() {
         let home = temp_home("install");
         let layout = layout_in(&home);
-        let mut app = SetupApp::new(layout.clone(), Lang::En, None);
-        app.home = None;
+        let mut app = window(&layout, &home, Lang::En, None);
         assert_eq!(app.action(), Action::Install);
         assert!(app.blocked().is_empty(), "{:?}", app.blocked());
         let shown = texts(&mut app);
@@ -892,13 +898,10 @@ mod tests {
         ] {
             assert!(has(&shown, want), "{want:?} not in {shown:?}");
         }
-        assert!(has(&shown, &layout.program.display().to_string()));
+        assert!(has(&shown, "~/.local/bin/synergy-middle"), "{shown:?}");
         assert!(has(
             &shown,
-            &format!(
-                "{} (created only if it does not exist)",
-                layout.config.display()
-            )
+            "~/.config/synergy-middle/config.yaml (created only if it does not exist)"
         ));
         assert!(!has(&shown, "Also delete the config file"));
         assert!(!has(&shown, "Run as administrator"));
@@ -913,8 +916,7 @@ mod tests {
         std::fs::write(&layout.program, "x").unwrap();
         std::fs::create_dir_all(layout.config.parent().unwrap()).unwrap();
         std::fs::write(&layout.config, "upstream: a:1\n").unwrap();
-        let mut app = SetupApp::new(layout.clone(), Lang::En, Some(1));
-        app.home = None;
+        let mut app = window(&layout, &home, Lang::En, Some(1));
         assert_eq!(app.action(), Action::Uninstall { purge: false });
         let shown = texts(&mut app);
         for want in [
@@ -924,11 +926,11 @@ mod tests {
         ] {
             assert!(has(&shown, want), "{want:?} not in {shown:?}");
         }
-        let config = layout.config.display().to_string();
-        assert!(has(&shown, &format!("{config} (kept)")));
+        let config = "~/.config/synergy-middle/config.yaml";
+        assert!(has(&shown, &format!("{config} (kept)")), "{shown:?}");
         app.set_purge(true);
         assert_eq!(app.action(), Action::Uninstall { purge: true });
-        assert!(has(&texts(&mut app), &config));
+        assert!(has(&texts(&mut app), config));
         std::fs::remove_dir_all(&home).unwrap();
     }
 
@@ -947,7 +949,7 @@ mod tests {
             error: Some("cannot write /x: denied".into()),
         });
 
-        let mut app = SetupApp::new(layout.clone(), Lang::En, Some(1));
+        let mut app = window(&layout, &home, Lang::En, Some(1));
         assert_eq!(app.exit_status(), 0, "nothing done yet");
         app.finish(failed.clone());
         assert_eq!(app.exit_status(), 0);
@@ -964,13 +966,13 @@ mod tests {
         ));
         assert!(has(&shown, "Close") && !has(&shown, "Install"));
 
-        let mut alone = SetupApp::new(layout.clone(), Lang::En, None);
+        let mut alone = window(&layout, &home, Lang::En, None);
         alone.finish(ok());
         assert_eq!(alone.exit_status(), 0, "no relay to tell");
 
         std::fs::create_dir_all(layout.program.parent().unwrap()).unwrap();
         std::fs::write(&layout.program, "x").unwrap();
-        let mut un = SetupApp::new(layout.clone(), Lang::En, Some(1));
+        let mut un = window(&layout, &home, Lang::En, Some(1));
         un.finish(Finished::Elevated(Ok(Elevated {
             code: Some(0),
             output: "removed /y\n".into(),
@@ -1009,8 +1011,7 @@ mod tests {
             std::fs::remove_dir_all(&home).unwrap();
             return;
         }
-        let mut app = SetupApp::new(layout.clone(), Lang::En, None);
-        app.home = None;
+        let mut app = window(&layout, &home, Lang::En, None);
         assert_eq!(app.blocked(), [bin.clone()]);
         let shown = texts(&mut app);
         assert!(has(&shown, "Run as administrator"), "{shown:?}");
@@ -1019,10 +1020,7 @@ mod tests {
         assert!(fills.contains(&settings_ui::PRIMARY_FILL), "{fills:?}");
         assert!(has(
             &shown,
-            &format!(
-                "Cannot write in {}. Run it as administrator to go on.",
-                bin.display()
-            )
+            "Cannot write in ~/.local/bin. Run it as administrator to go on."
         ));
         set_mode(&bin, 0o755);
         std::fs::remove_dir_all(&home).unwrap();
@@ -1042,7 +1040,7 @@ mod tests {
         let home = temp_home("langs");
         let layout = layout_in(&home);
         for lang in Lang::ALL {
-            let mut app = SetupApp::new(layout.clone(), lang, None);
+            let mut app = window(&layout, &home, lang, None);
             let shown = texts(&mut app);
             let want = app.lang();
             assert!(
