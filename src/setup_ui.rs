@@ -521,6 +521,7 @@ impl eframe::App for SetupApp {
 pub fn native_options() -> eframe::NativeOptions {
     eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
+            .with_app_id(settings_ui::APP_ID)
             .with_title(TITLE)
             .with_inner_size(WINDOW_SIZE)
             .with_icon(settings_ui::window_icon()),

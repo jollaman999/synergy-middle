@@ -1151,9 +1151,15 @@ pub fn window_icon() -> egui::IconData {
     }
 }
 
+/// The name the windows give the desktop (the Wayland app id, the X11
+/// window class): the menu entry's file name, so that GNOME and others put
+/// them under that entry and show its icon, not one generic icon each.
+pub const APP_ID: &str = "synergy-middle-settings";
+
 pub fn native_options() -> eframe::NativeOptions {
     eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
+            .with_app_id(APP_ID)
             .with_title(TITLE)
             .with_inner_size(WINDOW_SIZE)
             .with_icon(window_icon()),

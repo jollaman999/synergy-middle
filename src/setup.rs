@@ -2413,6 +2413,14 @@ mod tests {
             "{menu}"
         );
         assert!(menu.contains("\nName=synergy-middle settings\n"));
+        // The windows name themselves after the menu entry, so the desktop
+        // shows them under it, with its icon.
+        let class = format!("\nStartupWMClass={}\n", crate::settings_ui::APP_ID);
+        assert!(menu.contains(&class), "{menu}");
+        assert_eq!(
+            format!("{}.desktop", crate::settings_ui::APP_ID),
+            "synergy-middle-settings.desktop"
+        );
         let auto = desktop_entry(AUTOSTART_ENTRY, Path::new("/h/a b/synergy-middle"));
         assert!(
             auto.contains("\nExec=\"/h/a b/synergy-middle\"\n"),
