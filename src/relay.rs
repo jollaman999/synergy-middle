@@ -6,7 +6,7 @@
 //! `clipboard` describes, and that the answers to the probes `roundtrip`
 //! puts behind the moves are taken out.
 
-use std::io::{self, Read, Write};
+use std::io::{self, Read};
 use std::net::{Shutdown, SocketAddr, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -216,6 +216,25 @@ fn upward_frames(
 /// Writes `data` to the server, failing when it takes none of it for
 /// `SEND_WAIT`, and says so then: such a server is gone without saying so.
 /// The caller cuts the connection off on any error.
+/// Writes to the client with the same limit: a client that takes nothing
+/// for `SEND_WAIT` (stopped, or reading nothing) ends the connection
+/// instead of holding the relay's thread for good.
+fn send_down(client: &TcpStream, data: &[u8]) -> io::Result<()> {
+    let result = crate::clipboard::write_by(client, data, SEND_WAIT);
+    if let Err(e) = &result
+        && matches!(
+            e.kind(),
+            io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+        )
+    {
+        eprintln!(
+            "relay: the client took nothing for {}s; connection closed",
+            SEND_WAIT.as_secs()
+        );
+    }
+    result
+}
+
 fn send_up<W: ServerEnd + ?Sized>(server: &mut W, data: &[u8]) -> io::Result<()> {
     let result = server.write_within(data, SEND_WAIT);
     if let Err(e) = &result
@@ -235,7 +254,7 @@ fn send_up<W: ServerEnd + ?Sized>(server: &mut W, data: &[u8]) -> io::Result<()>
 fn downward(
     conn: u64,
     server: &TcpStream,
-    mut client: &TcpStream,
+    client: &TcpStream,
     (interval_us, rate_hz): (&AtomicU64, &AtomicU32),
     moves_in: &AtomicU64,
     smoothing: &AtomicBool,
@@ -357,7 +376,7 @@ fn downward(
             }
         }
         if !out.is_empty() {
-            client.write_all(&out)?;
+            send_down(client, &out)?;
             trim(&mut out);
         }
 
@@ -377,7 +396,7 @@ fn downward(
     }
 
     if let Some(m) = moves.flush(Instant::now()) {
-        let _ = client.write_all(&m);
+        let _ = send_down(client, &m);
     }
     Ok(Stats {
         received: moves.received,

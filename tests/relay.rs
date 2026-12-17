@@ -702,17 +702,14 @@ mod stuck_server {
     fn cut_off(up: Upward) {
         // The relay's write to the server stops once the server's queue is
         // full; it last went through after `start`, so the relay may not cut
-        // the connection before `start + SEND_WAIT`. The time limit holds for
-        // each write call, and a call that took part of its bytes before it
-        // waited returns them at the limit instead of failing; Linux grows
-        // the relay's send buffer meanwhile, so the next call takes a little
-        // more. Here the cut came after three limits, 15.3 to 15.8 s from
-        // `start`; twice that is allowed, against a relay that never cuts.
+        // the connection before `start + SEND_WAIT`. The limit is one
+        // deadline for the whole write; three limits are allowed, against a
+        // relay that never cuts.
         let (client, mut server) = setup_up(up);
         let start = Instant::now();
         let filled = fill(&client);
         let mut client = client;
-        client.set_read_timeout(Some(relay::SEND_WAIT * 6)).unwrap();
+        client.set_read_timeout(Some(relay::SEND_WAIT * 3)).unwrap();
         let mut buf = [0u8; 64];
         match client.read(&mut buf) {
             Ok(0) => {}
@@ -734,6 +731,54 @@ mod stuck_server {
         let mut got = Vec::new();
         server.read_to_end(&mut got).expect("the connection ends");
         assert!(!got.is_empty(), "{filled} bytes sent, none arrived");
+    }
+
+    #[test]
+    fn a_client_that_takes_nothing_is_cut_off() {
+        // The client reads nothing. The server sends large messages, which
+        // the relay passes on as they come, until the relay's write to the
+        // client is stuck; it may not cut before its time limit, and must
+        // cut well before a relay that never cuts would.
+        let (_client, server) = setup_up(Upward::Copy);
+        let ended = {
+            let mut reader = server.try_clone().unwrap();
+            thread::spawn(move || {
+                let mut buf = [0u8; 4096];
+                loop {
+                    match reader.read(&mut buf) {
+                        Ok(0) | Err(_) => return Instant::now(),
+                        Ok(_) => {}
+                    }
+                }
+            })
+        };
+        let big = encode(&[b"XBIG".as_slice(), &[7u8; 60_000]].concat());
+        let mut last_taken = Instant::now();
+        server
+            .set_write_timeout(Some(Duration::from_millis(100)))
+            .unwrap();
+        while !ended.is_finished() && last_taken.elapsed() < relay::SEND_WAIT * 4 {
+            match (&server).write_all(&big) {
+                Ok(()) => last_taken = Instant::now(),
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+                Err(e) if e.kind() == io::ErrorKind::TimedOut => {}
+                Err(_) => break,
+            }
+        }
+        let stuck_from = last_taken;
+        assert!(
+            ended.is_finished() || {
+                thread::sleep(Duration::from_millis(500));
+                ended.is_finished()
+            },
+            "the relay never ended the connection"
+        );
+        let at = ended.join().unwrap();
+        let waited = at.saturating_duration_since(stuck_from);
+        assert!(
+            waited <= relay::SEND_WAIT * 3,
+            "ended {waited:?} after the server's last message went through"
+        );
     }
 }
 
