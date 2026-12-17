@@ -2146,6 +2146,45 @@ mod tests {
         }
     }
 
+    /// Gives `s` send and receive buffers of a fixed size, which also keeps
+    /// the system from resizing them while a test runs: on macOS a filled
+    /// connection otherwise took another write a moment later.
+    #[cfg(unix)]
+    fn fixed_buffers(s: &TcpStream) {
+        use std::os::fd::AsRawFd;
+        unsafe extern "C" {
+            fn setsockopt(
+                fd: i32,
+                level: i32,
+                name: i32,
+                value: *const std::ffi::c_void,
+                len: u32,
+            ) -> i32;
+        }
+        // SOL_SOCKET, SO_SNDBUF and SO_RCVBUF.
+        #[cfg(target_os = "linux")]
+        let (level, names) = (1, [7, 8]);
+        #[cfg(not(target_os = "linux"))]
+        let (level, names) = (0xffff, [0x1001, 0x1002]);
+        let bytes: i32 = 64 << 10;
+        for name in names {
+            // SAFETY: an int option set on an open socket.
+            let r = unsafe {
+                setsockopt(
+                    s.as_raw_fd(),
+                    level,
+                    name,
+                    (&bytes as *const i32).cast(),
+                    size_of::<i32>() as u32,
+                )
+            };
+            assert_eq!(r, 0, "setsockopt {name}: {}", io::Error::last_os_error());
+        }
+    }
+
+    #[cfg(not(unix))]
+    fn fixed_buffers(_: &TcpStream) {}
+
     /// Writes to `end` until the kernel has taken nothing for a while,
     /// in smaller pieces when a large one is refused: a system may refuse
     /// a write larger than the room left while a small one still fits.
@@ -2222,6 +2261,8 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let server_end = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         let (mut server, _) = listener.accept().unwrap();
+        fixed_buffers(&server_end);
+        fixed_buffers(&server);
         // The server stops reading: fill what the kernel buffers.
         let filler = server_end.try_clone().unwrap();
         let filled = fill(&filler);
