@@ -149,16 +149,17 @@ impl Form {
     }
 
     /// `polling_rate` as the file gets it. In adaptive mode it is only the
-    /// rate to start at and the window does not show it, so it is kept
-    /// within the range shown: a range moved past it would otherwise be
-    /// refused for a value nobody sees.
+    /// rate to start at and the window does not show it, so one outside the
+    /// range shown becomes the default rate, brought within the range: a
+    /// range moved past it would otherwise be refused for a value nobody
+    /// sees, and a fixed rate left behind would start every run at one end.
     fn start_rate(&self) -> u32 {
+        let (min, max) = (self.min_polling_rate, self.max_polling_rate);
         match self.mode {
-            Mode::Adaptive => self
-                .polling_rate
-                .max(self.min_polling_rate)
-                .min(self.max_polling_rate),
-            Mode::Fixed => self.polling_rate,
+            Mode::Adaptive if !(min..=max).contains(&self.polling_rate) => {
+                config::DEFAULT_POLLING_RATE.max(min).min(max)
+            }
+            _ => self.polling_rate,
         }
     }
 
@@ -1284,8 +1285,13 @@ mod tests {
     fn adaptive_keeps_its_hidden_start_rate_within_the_range() {
         let start = |rate, min, max| form(Mode::Adaptive, rate, min, max).to_raw().polling_rate;
         assert_eq!(start(1000, 250, 8000), Some(1000));
-        assert_eq!(start(1000, 2000, 8000), Some(2000));
-        assert_eq!(start(1000, 125, 500), Some(500));
+        assert_eq!(start(2000, 250, 8000), Some(2000));
+        assert_eq!(start(250, 250, 8000), Some(250));
+        // Out of the range it starts at the default, brought within it.
+        assert_eq!(start(125, 250, 8000), Some(1000));
+        assert_eq!(start(125, 1500, 8000), Some(1500));
+        assert_eq!(start(125, 250, 500), Some(500));
+        assert_eq!(start(8000, 250, 2000), Some(1000));
         assert_eq!(
             form(Mode::Fixed, 125, 250, 8000).to_raw().polling_rate,
             Some(125)
@@ -1368,7 +1374,7 @@ mod tests {
         // The hidden start rate of adaptive mode is kept inside the range,
         // so the form never meets the file's check that refuses it outside.
         let s = form(Mode::Adaptive, 4000, 250, 2000).to_settings().unwrap();
-        assert_eq!(s.polling_rate, 2000);
+        assert_eq!(s.polling_rate, 1000);
         let e = form(Mode::Adaptive, 500, 1000, 250)
             .to_settings()
             .unwrap_err();
