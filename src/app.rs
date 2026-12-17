@@ -604,15 +604,32 @@ pub mod console {
     }
 }
 
-/// The rate thread's orders for `s`.
-fn rate_command(s: &Settings) -> adapt::Command {
+/// The rate thread's orders for `s`. In adaptive mode the rate starts at
+/// `start`, which `Controller::new` brings into the range.
+fn rate_command(s: &Settings, start: u32) -> adapt::Command {
     match s.mode {
         Mode::Adaptive => adapt::Command::Adaptive(Controller::new(
             s.min_polling_rate,
             s.max_polling_rate,
-            s.polling_rate,
+            start,
         )),
         Mode::Fixed => adapt::Command::Fixed(s.polling_rate),
+    }
+}
+
+/// Where adaptive mode starts after going from `old` to `new` while the
+/// rate is `running`: a new range alone goes on from the running rate, so
+/// that raising the highest rate does not drop it to the starting one.
+/// Coming from fixed mode, or with a new `polling_rate`, it starts at
+/// `polling_rate`.
+fn adaptive_start(old: &Settings, new: &Settings, running: u32) -> u32 {
+    if old.mode == Mode::Adaptive
+        && new.mode == Mode::Adaptive
+        && old.polling_rate == new.polling_rate
+    {
+        running
+    } else {
+        new.polling_rate
     }
 }
 
@@ -929,7 +946,16 @@ impl Relay {
             }
         }
         if rate_changed(&old, &new) {
-            self.rates.send(rate_command(&new));
+            let start = adaptive_start(&old, &new, self.rates.hz());
+            if new.mode == Mode::Adaptive && start != new.polling_rate {
+                let lo = new.min_polling_rate.min(new.max_polling_rate);
+                let hi = new.max_polling_rate.max(new.min_polling_rate);
+                eprintln!(
+                    "polling rate goes on from {}Hz in {lo}..{hi}Hz",
+                    start.clamp(lo, hi)
+                );
+            }
+            self.rates.send(rate_command(&new, start));
         }
         if new.upstream != old.upstream {
             self.shared.unreachable.store(false, Ordering::Relaxed);
@@ -1473,7 +1499,7 @@ fn serve(opts: Options) -> (ExitCode, Next) {
         Arc::clone(&interval_us),
         Arc::clone(&moves_in),
         cfg.listen,
-        rate_command(&cfg),
+        rate_command(&cfg, cfg.polling_rate),
     );
     let cfg_update = cfg.update;
     let (events, rx) = mpsc::channel();
@@ -1815,6 +1841,26 @@ mod tests {
         let f = settings(Mode::Fixed, 1000, 250, 2000);
         assert!(!rate_changed(&f, &settings(Mode::Fixed, 1000, 125, 500)));
         assert!(rate_changed(&f, &settings(Mode::Fixed, 500, 250, 2000)));
+    }
+
+    #[test]
+    fn a_new_range_goes_on_from_the_running_rate() {
+        let a = settings(Mode::Adaptive, 250, 250, 1000);
+        // Raising the highest rate keeps the rate it had climbed to.
+        let wider = settings(Mode::Adaptive, 250, 250, 8000);
+        assert_eq!(adaptive_start(&a, &wider, 1000), 1000);
+        // Lowering it brings the running rate down to the new top.
+        let narrow = settings(Mode::Adaptive, 250, 250, 500);
+        assert_eq!(adaptive_start(&a, &narrow, 1000), 1000);
+        let adapt::Command::Adaptive(c) = rate_command(&narrow, 1000) else {
+            panic!("adaptive");
+        };
+        assert_eq!(c.current_hz(), 500);
+        // A new starting rate, or coming from fixed mode, starts there.
+        let restart = settings(Mode::Adaptive, 2000, 250, 8000);
+        assert_eq!(adaptive_start(&a, &restart, 1000), 2000);
+        let f = settings(Mode::Fixed, 4000, 250, 1000);
+        assert_eq!(adaptive_start(&f, &wider, 4000), 250);
     }
 
     #[test]
