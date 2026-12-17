@@ -369,7 +369,7 @@ fn install_and_uninstall_in_a_home_of_their_own() {
             ),
             format!(
                 "installed {}",
-                home.join(".local/share/applications/synergy-middle-settings.desktop")
+                home.join(".local/share/applications/synergy-middle.desktop")
                     .display()
             ),
             format!("installed {}", autostart.display()),

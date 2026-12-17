@@ -38,7 +38,7 @@ const EXAMPLE_CONFIG: &str = include_str!("../contrib/config.example.yaml");
 const SVG_ICON: &[u8] = include_bytes!("../contrib/synergy-middle.svg");
 const ICO_ICON: &[u8] = include_bytes!("../contrib/synergy-middle.ico");
 const AUTOSTART_ENTRY: &str = include_str!("../contrib/synergy-middle.desktop");
-const MENU_ENTRY: &str = include_str!("../contrib/synergy-middle-settings.desktop");
+const MENU_ENTRY: &str = include_str!("../contrib/synergy-middle-menu.desktop");
 const LAUNCH_AGENT: &str =
     include_str!("../contrib/macos/io.github.jollaman999.synergy-middle.plist");
 const SERVICE: &str = "synergy-middle.service";
@@ -129,9 +129,7 @@ impl Layout {
                     program: os.join(&home, &[".local", "bin", NAME]),
                     app: None,
                     login: Some(os.join(&conf, &["autostart", "synergy-middle.desktop"])),
-                    menu: Some(
-                        os.join(&data, &["applications", "synergy-middle-settings.desktop"]),
-                    ),
+                    menu: Some(os.join(&data, &["applications", "synergy-middle.desktop"])),
                     icon: Some(os.join(
                         &data,
                         &["icons", "hicolor", "scalable", "apps", "synergy-middle.svg"],
@@ -161,7 +159,7 @@ impl Layout {
                             "Windows",
                             "Start Menu",
                             "Programs",
-                            "synergy-middle settings.lnk",
+                            "synergy-middle.lnk",
                         ],
                     )),
                     icon: Some(os.join(&dir, &["synergy-middle.ico"])),
@@ -703,6 +701,40 @@ fn remove_any(path: &Path) -> io::Result<bool> {
 }
 
 /// Removes `path` and says so.
+/// The menu entry as it was named before 0.4.3, when it opened the settings
+/// window: install and uninstall remove it.
+fn old_menu(layout: &Layout) -> Option<PathBuf> {
+    let name = match layout.os {
+        Os::Linux => "synergy-middle-settings.desktop",
+        Os::Windows => "synergy-middle settings.lnk",
+        Os::Macos => return None,
+    };
+    layout.menu.as_ref().map(|m| m.with_file_name(name))
+}
+
+/// Makes the desktop see an icon just written under an icon theme folder
+/// that has a cache (`icon-theme.cache`, often left there by other
+/// programs): a cache without the icon hides it, and the dock shows a
+/// generic one. The cache is rebuilt, or, without the tool, marked out of
+/// date by touching the theme folder.
+fn refresh_icon_cache(icon: &Path) {
+    // .../hicolor/scalable/apps/synergy-middle.svg
+    let Some(theme) = icon.ancestors().nth(3) else {
+        return;
+    };
+    if !theme.join("icon-theme.cache").exists() {
+        return;
+    }
+    let rebuilt = std::process::Command::new("gtk-update-icon-cache")
+        .args(["--force", "--ignore-theme-index", "--quiet"])
+        .arg(theme)
+        .status()
+        .is_ok_and(|s| s.success());
+    if !rebuilt && let Ok(dir) = std::fs::File::open(theme) {
+        let _ = dir.set_modified(std::time::SystemTime::now());
+    }
+}
+
 fn remove(path: &Path, done: &mut Vec<Done>) -> Result<(), String> {
     match remove_any(path) {
         Ok(true) => {
@@ -871,10 +903,19 @@ fn install_steps(
                     done.push(Done::Installed(p.clone()));
                 }
             }
+            if let Some(old) = old_menu(layout) {
+                remove(&old, done)?;
+            }
+            if let Some(icon) = &layout.icon {
+                refresh_icon_cache(icon);
+            }
             retire_service(layout, sys, done)?;
         }
         Os::Windows => {
             remove_moved_aside(layout, done);
+            if let Some(old) = old_menu(layout) {
+                remove(&old, done)?;
+            }
             if let Some(icon) = &layout.icon {
                 files.write(icon, ICO_ICON, false)?;
                 done.push(Done::Installed(icon.clone()));
@@ -1023,6 +1064,9 @@ fn uninstall_steps(
     }
     for p in [&layout.login, &layout.menu].into_iter().flatten() {
         remove(p, done)?;
+    }
+    if let Some(old) = old_menu(layout) {
+        remove(&old, done)?;
     }
     if let Some(icon) = &layout.icon {
         remove(icon, done)?;
@@ -2001,9 +2045,9 @@ mod sys {
     /// paths go in through the environment, so no quoting is needed.
     pub fn shortcut(s: &Shortcut) -> Result<(), String> {
         let script = "$l = (New-Object -ComObject WScript.Shell).CreateShortcut($env:SM_LINK); \
-             $l.TargetPath = $env:SM_PROGRAM; $l.Arguments = '--settings'; \
+             $l.TargetPath = $env:SM_PROGRAM; \
              $l.WorkingDirectory = $env:SM_DIR; $l.IconLocation = $env:SM_ICON + ',0'; \
-             $l.Description = 'Set the Synergy server and polling rate for synergy-middle'; \
+             $l.Description = 'Use Synergy with your high-end, high polling rate mouse'; \
              $l.Save()";
         let dir = s.program.parent().unwrap_or(Path::new(""));
         let powershell = super::windows_program(r"WindowsPowerShell\v1.0\powershell.exe");
@@ -2208,7 +2252,7 @@ mod tests {
         );
         assert_eq!(
             s(&l.menu),
-            "/home/u/.local/share/applications/synergy-middle-settings.desktop"
+            "/home/u/.local/share/applications/synergy-middle.desktop"
         );
         assert_eq!(
             s(&l.icon),
@@ -2239,10 +2283,7 @@ mod tests {
         .unwrap();
         assert_eq!(x.program, l.program, "~/.local/bin, as install.sh");
         assert_eq!(s(&x.login), "/c/autostart/synergy-middle.desktop");
-        assert_eq!(
-            s(&x.menu),
-            "/d/applications/synergy-middle-settings.desktop"
-        );
+        assert_eq!(s(&x.menu), "/d/applications/synergy-middle.desktop");
         assert_eq!(x.config, PathBuf::from("/c/synergy-middle/config.yaml"));
         assert_eq!(x.state, [PathBuf::from("/s/synergy-middle")]);
 
@@ -2277,7 +2318,7 @@ mod tests {
         );
         assert_eq!(
             s(&l.menu),
-            r"C:\Users\u\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\synergy-middle settings.lnk"
+            r"C:\Users\u\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\synergy-middle.lnk"
         );
         assert_eq!(
             shown(&l.config),
@@ -2409,17 +2450,17 @@ mod tests {
     fn desktop_entries_run_the_installed_program() {
         let menu = desktop_entry(MENU_ENTRY, Path::new("/home/u/.local/bin/synergy-middle"));
         assert!(
-            menu.contains("\nExec=\"/home/u/.local/bin/synergy-middle\" --settings\n"),
+            menu.contains("\nExec=\"/home/u/.local/bin/synergy-middle\"\n"),
             "{menu}"
         );
-        assert!(menu.contains("\nName=synergy-middle settings\n"));
+        assert!(menu.contains("\nName=synergy-middle\n"));
         // The windows name themselves after the menu entry, so the desktop
         // shows them under it, with its icon.
         let class = format!("\nStartupWMClass={}\n", crate::settings_ui::APP_ID);
         assert!(menu.contains(&class), "{menu}");
         assert_eq!(
             format!("{}.desktop", crate::settings_ui::APP_ID),
-            "synergy-middle-settings.desktop"
+            "synergy-middle.desktop"
         );
         let auto = desktop_entry(AUTOSTART_ENTRY, Path::new("/h/a b/synergy-middle"));
         assert!(
@@ -2507,7 +2548,7 @@ mod tests {
         assert_eq!(std::fs::read(l.icon.as_ref().unwrap()).unwrap(), SVG_ICON);
         let exec = format!("Exec=\"{}\"", l.program.display());
         let menu = std::fs::read_to_string(l.menu.as_ref().unwrap()).unwrap();
-        assert!(menu.contains(&format!("{exec} --settings\n")), "{menu}");
+        assert!(menu.contains(&format!("{exec}\n")), "{menu}");
         let auto = std::fs::read_to_string(l.login.as_ref().unwrap()).unwrap();
         assert!(auto.contains(&format!("{exec}\n")), "{auto}");
         let left: Vec<_> = std::fs::read_dir(l.program.parent().unwrap())

@@ -30,8 +30,8 @@ dock org.gnome.Yelp.desktop Help org.gnome.Yelp
 if [ -d /contrib ]; then
   mkdir -p "$HOME"/.local/share/icons/hicolor/scalable/apps
   cp /contrib/synergy-middle.svg "$HOME"/.local/share/icons/hicolor/scalable/apps/
-  sed "s|^Exec=synergy-middle|Exec=$HOME/bin/synergy-middle|" /contrib/synergy-middle-settings.desktop \
-    > "$HOME"/.local/share/applications/synergy-middle-settings.desktop
+  sed "s|^Exec=synergy-middle|Exec=$HOME/bin/synergy-middle|" /contrib/synergy-middle-menu.desktop \
+    > "$HOME"/.local/share/applications/synergy-middle.desktop
 fi
 dbus-daemon --config-file=/v/sysbus.conf --fork --nopidfile
 export DBUS_SYSTEM_BUS_ADDRESS=unix:path=/tmp/sysbus

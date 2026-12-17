@@ -4,7 +4,7 @@
 #   powershell -ExecutionPolicy Bypass -File install.ps1 -Uninstall
 #   powershell -ExecutionPolicy Bypass -File install.ps1 -Purge
 # The program goes to %LOCALAPPDATA%\Programs\synergy-middle, starts at login
-# (HKCU Run key) and gets a "synergy-middle settings" Start menu shortcut.
+# (HKCU Run key) and gets a "synergy-middle" Start menu shortcut.
 # -Uninstall stops it and removes all of that with its log and state in
 # %LOCALAPPDATA%\synergy-middle, and asks whether to delete
 # %APPDATA%\synergy-middle\config.yaml too (kept when nobody can answer).
@@ -107,14 +107,16 @@ $ConfDir = Join-Path $env:APPDATA 'synergy-middle'
 $Conf = Join-Path $ConfDir 'config.yaml'
 $RunKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
 $RunName = 'synergy-middle'
-$Shortcut = Join-Path ([Environment]::GetFolderPath('Programs')) 'synergy-middle settings.lnk'
+$Shortcut = Join-Path ([Environment]::GetFolderPath('Programs')) 'synergy-middle.lnk'
+# The shortcut's name before 0.4.3, which opened the settings window.
+$OldShortcut = Join-Path ([Environment]::GetFolderPath('Programs')) 'synergy-middle settings.lnk'
 $StateDir = Join-Path $env:LOCALAPPDATA 'synergy-middle'
 
 if ($Uninstall -or $Purge) {
     $Left = @()
     Remove-ItemProperty -Path $RunKey -Name $RunName -ErrorAction SilentlyContinue
     Stop-Installed @(Get-Installed | ForEach-Object { $_.Id }) | Out-Null
-    foreach ($path in @($Shortcut, $Exe, $Ico)) {
+    foreach ($path in @($Shortcut, $OldShortcut, $Exe, $Ico)) {
         if (Test-Path -LiteralPath $path) {
             Remove-Path $path | Out-Null
         }
@@ -187,15 +189,15 @@ Write-Host "starts at login ($RunKey\$RunName)"
 $shell = New-Object -ComObject WScript.Shell
 $lnk = $shell.CreateShortcut($Shortcut)
 $lnk.TargetPath = $Exe
-$lnk.Arguments = '--settings'
 $lnk.WorkingDirectory = $InstallDir
 $lnk.IconLocation = "$Ico,0"
-$lnk.Description = 'Set the Synergy server and polling rate for synergy-middle'
+$lnk.Description = 'Use Synergy with your high-end, high polling rate mouse'
 $lnk.Save()
+Remove-Item -LiteralPath $OldShortcut -ErrorAction SilentlyContinue
 Write-Host "installed $Shortcut"
 
 Write-Host ''
 Write-Host 'Next:'
-Write-Host '  1. open "synergy-middle settings" from the Start menu and set the Synergy server'
-Write-Host "  2. start it now: Start-Process '$Exe'"
+Write-Host '  1. start it now: open "synergy-middle" from the Start menu'
+Write-Host '  2. open it again (or its tray icon) for the settings; set the Synergy server'
 Write-Host '  3. set the server address in your Synergy client to 127.0.0.1'

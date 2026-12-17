@@ -153,8 +153,9 @@ cd synergy-middle-v*-$(uname -m)-linux
 `install.sh` 는 바이너리를 `~/.local/bin` 에 복사하고,
 `~/.config/synergy-middle/config.yaml` 이 없으면 예시로 만들고,
 `~/.config/autostart/synergy-middle.desktop` 으로 로그인할 때 자동으로 띄우고,
-앱 메뉴에 "synergy-middle settings" 항목을 넣습니다. 아이콘은
-`~/.local/share/icons/hicolor/scalable/apps/synergy-middle.svg` 에 둡니다. 그다음:
+앱 메뉴에 "synergy-middle" 항목을 넣습니다. 아이콘은
+`~/.local/share/icons/hicolor/scalable/apps/synergy-middle.svg` 에 둡니다. 이 항목은
+synergy-middle 을 띄우고, 이미 떠 있으면 설정 창을 엽니다. 그다음:
 
 1. 로그아웃하지 않고 한 번 띄웁니다: `~/.local/bin/synergy-middle &`
 2. 트레이 아이콘(또는 앱 메뉴)에서 설정을 열고 `upstream` 을 Synergy 서버
@@ -189,8 +190,8 @@ CPU 에 맞는 압축 파일을 내려받습니다(PowerShell 에서 `$env:PROCE
 풀고 PowerShell 에서 `install.ps1` 을 실행합니다(`powershell -ExecutionPolicy Bypass -File install.ps1`).
 프로그램을 `%LOCALAPPDATA%\Programs\synergy-middle` 에 복사하고,
 `%APPDATA%\synergy-middle\config.yaml` 을 예시에서 `clipboard: false` 로 바꿔 만들고, 로그인할 때 자동으로
-띄우고, 시작 메뉴에 "synergy-middle settings" 를 `synergy-middle.ico` 아이콘으로
-넣습니다. `install.ps1 -Uninstall` 은 실행 중인 것을 멈추고 로그·상태
+띄우고, 시작 메뉴에 "synergy-middle" 을 `synergy-middle.ico` 아이콘으로
+넣습니다. 이 항목은 프로그램을 띄우고, 이미 떠 있으면 설정 창을 엽니다. `install.ps1 -Uninstall` 은 실행 중인 것을 멈추고 로그·상태
 (`%LOCALAPPDATA%\synergy-middle`)와 함께 지우며, 설정 파일도 지울지 묻습니다.
 `install.ps1 -Purge` 는 묻지 않고 설정 파일까지 지웁니다. 여기서도 자동 조절 모드가 기본입니다. 읽을 컴포지터 대기열이 없으므로
 클라이언트의 답 시간을 잽니다(동작 방식 참고). 예전 install.ps1 이 만든 설정은

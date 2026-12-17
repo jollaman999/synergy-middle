@@ -48,7 +48,9 @@ bin_dir="$HOME/.local/bin"
 installed_bin="$bin_dir/synergy-middle"
 conf="$conf_home/synergy-middle/config.yaml"
 autostart="$conf_home/autostart/synergy-middle.desktop"
-menu="$data_home/applications/synergy-middle-settings.desktop"
+menu="$data_home/applications/synergy-middle.desktop"
+# The menu entry's name before 0.4.3, which opened the settings window.
+old_menu="$data_home/applications/synergy-middle-settings.desktop"
 icon="$data_home/icons/hicolor/scalable/apps/synergy-middle.svg"
 unit="$conf_home/systemd/user/synergy-middle.service"
 state_dir="${XDG_STATE_HOME:-$HOME/.local/state}/synergy-middle"
@@ -210,7 +212,15 @@ fi
 mkdir -p "$(dirname "$icon")"
 install -m 644 "$(source_file synergy-middle.svg)" "$icon"
 echo "installed $icon"
-install_desktop "$(source_file synergy-middle-settings.desktop)" "$menu"
+# An icon cache left in the theme folder by other programs hides an icon it
+# does not list: rebuild it, or mark it out of date.
+theme="$data_home/icons/hicolor"
+if [ -f "$theme/icon-theme.cache" ]; then
+    gtk-update-icon-cache --force --ignore-theme-index --quiet "$theme" 2>/dev/null \
+        || touch "$theme"
+fi
+install_desktop "$(source_file synergy-middle-menu.desktop)" "$menu"
+rm -f "$old_menu"
 
 if [ "$action" = systemd ]; then
     remove "$autostart"
@@ -255,8 +265,8 @@ elif [ "$was_running" = 1 ]; then
 else
     echo "synergy-middle starts with your desktop session from now on."
     echo "Next:"
-    echo "  1. open \"synergy-middle settings\" from the application menu"
-    echo "     (or run: $installed_bin --settings) and set the Synergy server"
-    echo "  2. start it now: setsid $installed_bin >/dev/null 2>&1 &"
+    echo "  1. start it now: open \"synergy-middle\" from the application menu"
+    echo "     (or run: setsid $installed_bin >/dev/null 2>&1 &)"
+    echo "  2. open it again (or its tray icon) for the settings; set the Synergy server"
     echo "  3. set the server address in your Synergy client to 127.0.0.1"
 fi

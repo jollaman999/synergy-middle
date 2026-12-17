@@ -174,9 +174,10 @@ cd synergy-middle-v*-$(uname -m)-linux
 `install.sh` copies the binary to `~/.local/bin`, creates
 `~/.config/synergy-middle/config.yaml` from the example if it does not exist
 yet, starts synergy-middle at login through
-`~/.config/autostart/synergy-middle.desktop`, and adds a "synergy-middle
-settings" entry to the application menu with its icon in
-`~/.local/share/icons/hicolor/scalable/apps/synergy-middle.svg`. Then:
+`~/.config/autostart/synergy-middle.desktop`, and adds a "synergy-middle"
+entry to the application menu with its icon in
+`~/.local/share/icons/hicolor/scalable/apps/synergy-middle.svg`. The entry
+starts synergy-middle, or opens its settings when it already runs. Then:
 
 1. Start it once without logging out: `~/.local/bin/synergy-middle &`
 2. Open the settings from the tray icon (or the application menu), set
@@ -218,8 +219,9 @@ Unpack it and run `install.ps1` in PowerShell
 program to `%LOCALAPPDATA%\Programs\synergy-middle`, creates
 `%APPDATA%\synergy-middle\config.yaml` from the example with `clipboard:
 false`, starts it at login and
-adds a "synergy-middle settings" Start menu entry with the icon from
-`synergy-middle.ico`. `install.ps1 -Uninstall` stops it and removes it with
+adds a "synergy-middle" Start menu entry with the icon from
+`synergy-middle.ico`, which starts it or, when it already runs, opens its
+settings. `install.ps1 -Uninstall` stops it and removes it with
 its log and state (`%LOCALAPPDATA%\synergy-middle`), and asks whether to
 delete the config file too; `install.ps1 -Purge` deletes that without
 asking. Adaptive mode is the default here too: with no compositor queue

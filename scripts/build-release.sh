@@ -109,7 +109,7 @@ build() {
     linux-*)
         cp "$out/synergy-middle" install.sh contrib/config.example.yaml \
             contrib/synergy-middle.service contrib/synergy-middle.desktop \
-            contrib/synergy-middle-settings.desktop contrib/synergy-middle.svg \
+            contrib/synergy-middle-menu.desktop contrib/synergy-middle.svg \
             scripts/trace-summary.py README.md README.ko.md LICENSE "$stage/$name/" ||
             return 1
         tar -C "$stage" --owner=0 --group=0 --numeric-owner \

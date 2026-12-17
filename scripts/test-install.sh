@@ -13,7 +13,7 @@ stub="$tmp/stub"
 mkdir -p "$pkg" "$stub"
 cp "$repo/install.sh" "$repo/contrib/config.example.yaml" \
     "$repo/contrib/synergy-middle.service" "$repo/contrib/synergy-middle.desktop" \
-    "$repo/contrib/synergy-middle-settings.desktop" "$repo/contrib/synergy-middle.svg" "$pkg/"
+    "$repo/contrib/synergy-middle-menu.desktop" "$repo/contrib/synergy-middle.svg" "$pkg/"
 # A copy of perl stands in for the program, so a running "synergy-middle"
 # can be started from the installed path and stopped by --uninstall. (sleep
 # will not do: coreutils may be one program that goes by its own name.)
@@ -42,7 +42,7 @@ log="$tmp/systemctl.log"
 bin="$home/.local/bin/synergy-middle"
 conf="$home/.config/synergy-middle/config.yaml"
 autostart="$home/.config/autostart/synergy-middle.desktop"
-menu="$home/.local/share/applications/synergy-middle-settings.desktop"
+menu="$home/.local/share/applications/synergy-middle.desktop"
 icon="$home/.local/share/icons/hicolor/scalable/apps/synergy-middle.svg"
 unit="$home/.config/systemd/user/synergy-middle.service"
 state="$home/.local/state/synergy-middle"

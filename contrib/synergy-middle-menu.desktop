@@ -1,9 +1,9 @@
 [Desktop Entry]
 Type=Application
-Name=synergy-middle settings
-Comment=Set the Synergy server and polling rate for synergy-middle
-Exec=synergy-middle --settings
+Name=synergy-middle
+Comment=Use Synergy with your high-end, high polling rate mouse
+Exec=synergy-middle
 Icon=synergy-middle
 Terminal=false
-StartupWMClass=synergy-middle-settings
-Categories=Settings;HardwareSettings;
+StartupWMClass=synergy-middle
+Categories=Utility;

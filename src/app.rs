@@ -1520,6 +1520,27 @@ pub fn run(opts: Options) -> ExitCode {
     }
 }
 
+/// Opens the settings window of the relay already running, with its config
+/// file when known.
+fn open_settings_for_running(config: Option<&Path>) {
+    let exe = match std::env::current_exe() {
+        Ok(e) => e,
+        Err(e) => {
+            eprintln!("settings: cannot find this program: {e}");
+            return;
+        }
+    };
+    let mut cmd = Command::new(exe);
+    cmd.arg("--settings");
+    if let Some(path) = config {
+        cmd.arg("--config").arg(path);
+    }
+    match cmd.spawn() {
+        Ok(_) => eprintln!("opened the settings window of the running relay"),
+        Err(e) => eprintln!("settings: cannot open the window: {e}"),
+    }
+}
+
 /// Takes the relay lock, waiting up to `update::AFTER_UPDATE_WAIT` for the
 /// relay this one replaces when `after_update`.
 fn hold_relay(after_update: bool) -> Hold {
@@ -1568,6 +1589,11 @@ fn serve(opts: Options) -> (ExitCode, Next) {
                 "synergy-middle is already running (another one holds {}); exiting",
                 instance::shown(instance::RELAY)
             );
+            // Started again from the menu entry or the dock: show the
+            // settings window, which comes to the front if it is open.
+            if opts.tray && !opts.after_update {
+                open_settings_for_running(watch.as_ref().map(|w| w.path.as_path()));
+            }
             return (ExitCode::SUCCESS, Next::Exit);
         }
         Hold::Unknown(e) => {
