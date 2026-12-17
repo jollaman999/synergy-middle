@@ -2,10 +2,15 @@
 //! macOS the copy of stderr that fills it.
 //!
 //! The relay writes its log with `eprintln!` from many threads. On Windows
-//! stderr is pointed at a pipe that a thread copies into the file (see
+//! stderr is pointed at a pipe that a thread copies into the file and, when
+//! the relay was started with a pipe as stderr, on to that pipe (see
 //! `app::console`). On Linux and macOS stderr stays where it was (the
 //! terminal, or the journal or nowhere when started at login) and a thread
 //! copies everything written to it into the file as well.
+//!
+//! Where stderr went before is written from a queue (`Held`) by a thread
+//! of its own, so when nothing reads it the writers of stderr go on and
+//! what does not fit is left out there, but kept in the file.
 //!
 //! Every line in the file starts with the local time it was written at,
 //! as in the Synergy log: `[2026-12-15T21:40:02.123] `. What goes to the
@@ -352,6 +357,11 @@ impl Writer {
         }
     }
 
+    /// The file it writes to.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
     pub fn flush(&mut self) {
         if let Some(f) = &mut self.file {
             let _ = f.flush();
@@ -359,10 +369,10 @@ impl Writer {
     }
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub use held::Held;
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 mod held {
     use std::io::Write;
     use std::sync::{Condvar, Mutex};
@@ -646,7 +656,7 @@ mod tee {
                 stop: Arc::clone(&stop),
                 threads: Vec::new(),
                 ended,
-                path: log.as_ref().map(|w| w.path.clone()),
+                path: log.as_ref().map(|w| w.path().to_path_buf()),
             };
             tee.threads
                 .push(thread::Builder::new().name("log-out".into()).spawn({
@@ -1111,5 +1121,123 @@ mod tests {
         );
         target.write_all(b"still here\n").unwrap();
         assert_eq!(std::fs::read_to_string(&journal).unwrap(), "still here\n");
+    }
+
+    /// What `Stuck` was given, and whether it takes it yet.
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    #[derive(Default)]
+    struct StuckState {
+        open: bool,
+        waiting: bool,
+        got: Vec<u8>,
+    }
+
+    /// A writer that takes nothing until opened, as a pipe nobody reads.
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    #[derive(Clone, Default)]
+    struct Stuck(std::sync::Arc<(std::sync::Mutex<StuckState>, std::sync::Condvar)>);
+
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    impl Write for Stuck {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            let (m, changed) = &*self.0;
+            let mut s = m.lock().unwrap();
+            s.waiting = true;
+            changed.notify_all();
+            while !s.open {
+                s = changed.wait(s).unwrap();
+            }
+            s.waiting = false;
+            s.got.extend_from_slice(buf);
+            changed.notify_all();
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    impl Stuck {
+        fn wait_until(&self, what: &str, done: impl Fn(&StuckState) -> bool) {
+            let (m, changed) = &*self.0;
+            let s = m.lock().unwrap();
+            let (_s, t) = changed
+                .wait_timeout_while(s, Duration::from_secs(10), |s| !done(s))
+                .unwrap();
+            assert!(!t.timed_out(), "{what}");
+        }
+
+        fn open(&self) {
+            let (m, changed) = &*self.0;
+            m.lock().unwrap().open = true;
+            changed.notify_all();
+        }
+
+        fn got(&self) -> String {
+            String::from_utf8(self.0.0.lock().unwrap().got.clone()).unwrap()
+        }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    #[test]
+    fn a_writer_that_takes_nothing_holds_up_no_one_who_queues() {
+        use std::sync::{Arc, mpsc};
+
+        let held = Arc::new(Held::default());
+        let out = Stuck::default();
+        let (end, ended) = mpsc::channel();
+        std::thread::spawn({
+            let (held, out) = (Arc::clone(&held), out.clone());
+            move || {
+                held.pass_on(out);
+                let _ = end.send(());
+            }
+        });
+        held.push(b"first\n");
+        out.wait_until("first line not taken", |s| s.waiting);
+
+        let lines: Vec<String> = (0..20_000).map(|i| format!("line {i}\n")).collect();
+        let (end, queued) = mpsc::channel();
+        std::thread::spawn({
+            let (held, lines) = (Arc::clone(&held), lines.clone());
+            move || {
+                for line in &lines {
+                    held.push(line.as_bytes());
+                }
+                let _ = end.send(());
+            }
+        });
+        assert!(
+            queued.recv_timeout(Duration::from_secs(10)).is_ok(),
+            "held up by a writer that takes nothing"
+        );
+
+        let (mut fit, mut size) = (0, 0);
+        while size + lines[fit].len() <= held::HELD_MAX {
+            size += lines[fit].len();
+            fit += 1;
+        }
+        let left_out: usize = lines[fit..].iter().map(String::len).sum();
+        let kept = format!("first\n{}", lines[..fit].concat());
+
+        // Taken again: what was queued comes out, and the next line after
+        // a note on what was left out.
+        out.open();
+        out.wait_until("queue not written", |s| s.got.len() == kept.len());
+        held.push(b"later\n");
+        held.close();
+        assert!(
+            ended.recv_timeout(Duration::from_secs(10)).is_ok(),
+            "did not end once closed"
+        );
+        assert_eq!(
+            out.got(),
+            format!(
+                "{kept}log: left out {left_out} bytes here while nothing read them; \
+                 the log file has them\nlater\n"
+            )
+        );
     }
 }

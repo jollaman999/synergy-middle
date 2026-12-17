@@ -461,25 +461,56 @@ fn wake_accept(_socket: &TcpListener, addr: SocketAddr) {
     let _ = TcpStream::connect_timeout(&to, Duration::from_secs(1));
 }
 
+/// What the relay on Windows does with the stderr it was started with,
+/// before it listens.
+#[cfg_attr(not(windows), allow(dead_code))]
+#[derive(Debug, PartialEq)]
+enum EarlyLog {
+    /// None (started from Explorer or at login): the log file only, from
+    /// the start, errors in the settings included.
+    File,
+    /// A pipe of the parent, which may never be read: passed on there from
+    /// a queue that leaves out what does not fit, and kept in the log file.
+    PassOn,
+    /// A console, a file or a device: left as it is for now.
+    Leave,
+}
+
+/// `EarlyLog` for a stderr that is `missing`, a `terminal` or a `pipe`. A
+/// terminal that is a pipe (MSYS or Cygwin) is left as a console is.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn early_log(missing: bool, terminal: bool, pipe: bool) -> EarlyLog {
+    if missing {
+        EarlyLog::File
+    } else if pipe && !terminal {
+        EarlyLog::PassOn
+    } else {
+        EarlyLog::Leave
+    }
+}
+
 /// The console and the log file on Windows, where the program is built for
 /// the windows subsystem and starts without a console.
 #[cfg(windows)]
 pub mod console {
-    use std::fs::OpenOptions;
+    use std::fs::{File, OpenOptions};
     use std::io::{IsTerminal, PipeReader, PipeWriter, Read};
-    use std::os::windows::io::{AsRawHandle, IntoRawHandle};
+    use std::mem::ManuallyDrop;
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, IntoRawHandle};
     use std::path::PathBuf;
-    use std::sync::mpsc;
+    use std::sync::{Arc, mpsc};
     use std::thread;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+    use windows_sys::Win32::Storage::FileSystem::{FILE_TYPE_PIPE, GetFileType};
     use windows_sys::Win32::System::Console::{
         ATTACH_PARENT_PROCESS, AttachConsole, FreeConsole, GetStdHandle, STD_ERROR_HANDLE,
         STD_HANDLE, STD_OUTPUT_HANDLE, SetStdHandle,
     };
 
-    use crate::log_file::{self, LIMIT};
+    use super::EarlyLog;
+    use crate::log_file::{self, Held, LIMIT};
 
     fn missing(which: STD_HANDLE) -> bool {
         // SAFETY: reads the process's standard handle.
@@ -516,52 +547,125 @@ pub mod console {
     /// stderr pointed at a pipe whose lines a thread writes to the log
     /// file with the time in front. Rust looks the handle up on every
     /// write, so threads already running follow it too.
+    ///
+    /// When stderr was a pipe, the lines also go on there, written by a
+    /// thread of its own from a queue: when nothing reads that pipe, the
+    /// writers of stderr go on and only that thread waits.
     pub struct Log {
-        pub(super) path: PathBuf,
+        /// The log file, or None when stderr is only passed on.
+        pub(super) path: Option<PathBuf>,
         pipe: Option<PipeWriter>,
-        done: mpsc::Receiver<()>,
+        /// The pipe stderr was, while the lines are passed on there. It
+        /// stays the process's own and is never closed here.
+        before: Option<Arc<ManuallyDrop<File>>>,
+        /// One message from each thread as it ends.
+        ended: mpsc::Receiver<()>,
+        threads: usize,
     }
 
     impl Log {
-        fn open() -> Option<Self> {
-            let path = log_file::path()?;
-            let log = log_file::Writer::open(&path, LIMIT).ok()?;
-            let (read, pipe) = std::io::pipe().ok()?;
-            let (tx, done) = mpsc::channel();
-            thread::Builder::new()
-                .name("log".into())
-                .spawn(move || {
-                    copy(read, log);
-                    let _ = tx.send(());
-                })
-                .ok()?;
+        /// Points stderr at a new pipe whose lines go to `log`, if any,
+        /// and on to `before`, if any.
+        fn start(
+            log: Option<log_file::Writer>,
+            before: Option<ManuallyDrop<File>>,
+        ) -> std::io::Result<Self> {
+            let path = log.as_ref().map(|w| w.path().to_path_buf());
+            let (read, pipe) = std::io::pipe()?;
+            let before = before.map(Arc::new);
+            let held = before.as_ref().map(|_| Arc::new(Held::default()));
+            let (end, ended) = mpsc::channel();
+            thread::Builder::new().name("log".into()).spawn({
+                let (held, end) = (held.clone(), end.clone());
+                move || {
+                    copy(read, log, held.as_deref());
+                    let _ = end.send(());
+                }
+            })?;
+            let mut threads = 1;
+            if let (Some(before), Some(held)) = (&before, held) {
+                let before = Arc::clone(before);
+                thread::Builder::new()
+                    .name("log-out".into())
+                    .spawn(move || {
+                        held.pass_on(&**before);
+                        let _ = end.send(());
+                    })?;
+                threads += 1;
+            }
             // SAFETY: `pipe` stays open while it is the standard handle.
             unsafe { SetStdHandle(STD_ERROR_HANDLE, pipe.as_raw_handle()) };
-            Some(Self {
+            Ok(Self {
                 path,
                 pipe: Some(pipe),
-                done,
+                before,
+                ended,
+                threads,
             })
         }
 
+        /// The log file alone.
+        fn file_only() -> Option<Self> {
+            let path = log_file::path()?;
+            let log = log_file::Writer::open(&path, LIMIT).ok()?;
+            Self::start(Some(log), None).ok()
+        }
+
+        /// The pipe stderr is now, passed on, and the log file. Without the
+        /// log file (the reason then goes to stderr) the pipe is still
+        /// passed on. None, with the reason on stderr, only when the copy
+        /// cannot be started; stderr is left alone then.
+        fn pass_on() -> Option<Self> {
+            // SAFETY: stderr is a pipe, so the handle is open; wrapped so
+            // that it is never closed.
+            let before =
+                ManuallyDrop::new(unsafe { File::from_raw_handle(GetStdHandle(STD_ERROR_HANDLE)) });
+            let (log, why) = match log_file::path() {
+                Some(p) => match log_file::Writer::open(&p, LIMIT) {
+                    Ok(w) => (Some(w), None),
+                    Err(e) => (
+                        None,
+                        Some(format!("log: cannot write {}: {e}", p.display())),
+                    ),
+                },
+                None => (None, None),
+            };
+            let log = Self::start(log, Some(before));
+            if let Some(why) = why {
+                eprintln!("{why}");
+            }
+            match log {
+                Ok(l) => Some(l),
+                Err(e) => {
+                    eprintln!("log: cannot copy stderr: {e}");
+                    None
+                }
+            }
+        }
+
         /// Without stderr (started from Explorer or at login) the log goes
-        /// to the file from the start, errors in the settings included.
+        /// to the file from the start, errors in the settings included. A
+        /// pipe as stderr is passed on from the start as well.
         pub fn early() -> Option<Self> {
-            if missing(STD_ERROR_HANDLE) {
-                Self::open()
-            } else {
-                None
+            let missing = missing(STD_ERROR_HANDLE);
+            // SAFETY: asks the type of the process's standard handle.
+            let pipe = !missing
+                && unsafe { GetFileType(GetStdHandle(STD_ERROR_HANDLE)) } == FILE_TYPE_PIPE;
+            match super::early_log(missing, std::io::stderr().is_terminal(), pipe) {
+                EarlyLog::File => Self::file_only(),
+                EarlyLog::PassOn => Self::pass_on(),
+                EarlyLog::Leave => None,
             }
         }
 
         /// Once the relay runs, stderr on a console moves to the file and
         /// the console is let go, so closing it does not end the relay. A
-        /// pipe or file the parent handed over stays.
+        /// file or device the parent handed over stays.
         pub fn started(log: Option<Self>) -> Option<Self> {
             if log.is_some() || !std::io::stderr().is_terminal() {
                 return log;
             }
-            let log = Self::open()?;
+            let log = Self::file_only()?;
             // SAFETY: a null stdout makes child processes start without
             // one instead of failing on a handle of the console let go.
             unsafe {
@@ -572,34 +676,59 @@ pub mod console {
         }
     }
 
-    /// Copies what comes through the pipe to the log file until every
-    /// write end is closed.
-    fn copy(mut read: PipeReader, mut log: log_file::Writer) {
+    /// Copies what comes through the pipe to the log file and to `held`
+    /// until every write end is closed.
+    fn copy(mut read: PipeReader, mut log: Option<log_file::Writer>, held: Option<&Held>) {
         let mut buf = [0u8; 8192];
         loop {
             match read.read(&mut buf) {
                 Ok(0) => break,
-                Ok(n) => log.write(&buf[..n]),
+                Ok(n) => {
+                    if let Some(held) = held {
+                        held.push(&buf[..n]);
+                    }
+                    if let Some(log) = &mut log {
+                        log.write(&buf[..n]);
+                    }
+                }
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
                 Err(_) => break,
             }
         }
-        log.flush();
+        if let Some(held) = held {
+            held.close();
+        }
+        if let Some(log) = &mut log {
+            log.flush();
+        }
     }
 
     impl Drop for Log {
-        /// Points stderr at the file itself, so what is written from here
-        /// on is kept (without the time), closes the pipe and waits for
-        /// the lines still in it.
+        /// Points stderr back at the pipe it was or, without one, at the
+        /// file itself, so what is written from here on is kept (without
+        /// the time). Then closes the pipe and waits up to `DRAIN_WAIT`
+        /// for the lines still in it; a thread held up writing to a pipe
+        /// nobody reads is left to it.
         fn drop(&mut self) {
-            let handle = match log_file::open(&self.path) {
-                Ok(f) => f.into_raw_handle(),
-                Err(_) => std::ptr::null_mut(),
+            let handle = match (&self.before, &self.path) {
+                (Some(before), _) => before.as_raw_handle(),
+                (None, Some(path)) => match log_file::open(path) {
+                    Ok(f) => f.into_raw_handle(),
+                    Err(_) => std::ptr::null_mut(),
+                },
+                (None, None) => std::ptr::null_mut(),
             };
-            // SAFETY: the file is left open for the rest of the process.
+            // SAFETY: the pipe stderr was stays open for the process, and
+            // the file is left open for the rest of it.
             unsafe { SetStdHandle(STD_ERROR_HANDLE, handle) };
             drop(self.pipe.take());
-            let _ = self.done.recv_timeout(DRAIN_WAIT);
+            let deadline = Instant::now() + DRAIN_WAIT;
+            for _ in 0..self.threads {
+                let left = deadline.saturating_duration_since(Instant::now());
+                if self.ended.recv_timeout(left).is_err() {
+                    return;
+                }
+            }
         }
     }
 }
@@ -1455,7 +1584,7 @@ fn serve(opts: Options) -> (ExitCode, Next) {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     let log_path = tee.as_ref().and_then(|t| t.path()).map(Path::to_path_buf);
     #[cfg(windows)]
-    let log_path = log.as_ref().map(|l| l.path.clone());
+    let log_path = log.as_ref().and_then(|l| l.path.clone());
     #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     let log_path: Option<PathBuf> = None;
     if let Some(p) = log_path {
@@ -1659,6 +1788,15 @@ mod tests {
             language: Choice::Auto,
             update: update::Policy::Notify,
         }
+    }
+
+    #[test]
+    fn on_windows_only_a_pipe_that_is_no_terminal_is_passed_on_through_the_queue() {
+        assert_eq!(early_log(true, false, false), EarlyLog::File);
+        assert_eq!(early_log(false, false, true), EarlyLog::PassOn);
+        assert_eq!(early_log(false, true, true), EarlyLog::Leave);
+        assert_eq!(early_log(false, true, false), EarlyLog::Leave);
+        assert_eq!(early_log(false, false, false), EarlyLog::Leave);
     }
 
     #[test]
