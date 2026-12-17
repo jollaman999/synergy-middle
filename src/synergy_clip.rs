@@ -190,6 +190,36 @@ impl Clipboard {
     /// Reads a marshalled clipboard the way Synergy does: unknown format ids
     /// are skipped, a later entry for the same format replaces an earlier
     /// one, and a truncated entry ends the read keeping what came before.
+    /// The formats in marshalled `data` that `unmarshall` leaves out: the
+    /// format number, the size and the first bytes in hex, for the log.
+    pub fn unknown_formats(data: &[u8]) -> Vec<(u32, usize, String)> {
+        let mut out = Vec::new();
+        let Some(count) = read_u32(data, 0) else {
+            return out;
+        };
+        let mut at = 4;
+        for _ in 0..count {
+            let (Some(id), Some(size)) = (read_u32(data, at), read_u32(data, at + 4)) else {
+                break;
+            };
+            at += 8;
+            let size = size as usize;
+            if size > data.len() - at {
+                break;
+            }
+            if Format::from_id(id).is_none() {
+                let head = data[at..at + size.min(8)]
+                    .iter()
+                    .map(|b| format!("{b:02x}"))
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                out.push((id, size, head));
+            }
+            at += size;
+        }
+        out
+    }
+
     pub fn unmarshall(data: &[u8]) -> Clipboard {
         let mut clip = Clipboard::default();
         let Some(count) = read_u32(data, 0) else {
@@ -452,6 +482,11 @@ impl Assembler {
                         expected: t.expected,
                         actual: t.data.len(),
                     });
+                }
+                for (format, size, head) in Clipboard::unknown_formats(&t.data) {
+                    eprintln!(
+                        "clipboard: from the server: format {format} ({size} bytes, starting {head}) is not one this relay knows; left out"
+                    );
                 }
                 Ok(Progress::Finished {
                     id,
@@ -1019,6 +1054,23 @@ mod tests {
                 clipboard: text_clip(b"first")
             })
         );
+    }
+
+    #[test]
+    fn unknown_formats_are_listed_for_the_log() {
+        let mut m = Vec::new();
+        m.extend_from_slice(&2u32.to_be_bytes());
+        m.extend_from_slice(&0u32.to_be_bytes());
+        m.extend_from_slice(&2u32.to_be_bytes());
+        m.extend_from_slice(b"hi");
+        m.extend_from_slice(&7u32.to_be_bytes());
+        m.extend_from_slice(&10u32.to_be_bytes());
+        m.extend_from_slice(b"\x89PNG\r\n\x1a\nab");
+        assert_eq!(
+            Clipboard::unknown_formats(&m),
+            [(7, 10, "89 50 4e 47 0d 0a 1a 0a".to_string())]
+        );
+        assert_eq!(Clipboard::unmarshall(&m).formats.len(), 1);
     }
 
     #[test]

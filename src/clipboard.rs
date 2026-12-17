@@ -948,7 +948,15 @@ impl Core {
                 Err(e) => eprintln!("clipboard: from the server: {e}"),
             }
         }
-        if items.is_empty() || self.desktop.is_none() {
+        if items.is_empty() {
+            eprintln!(
+                "clipboard: from the server: nothing this computer can take ({} bytes in formats {:?})",
+                clip.formats.values().map(Vec::len).sum::<usize>(),
+                clip.formats.keys().map(|f| f.id()).collect::<Vec<_>>()
+            );
+            return;
+        }
+        if self.desktop.is_none() {
             return;
         }
         self.reading = None;
