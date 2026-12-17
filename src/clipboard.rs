@@ -597,7 +597,7 @@ fn format_names(formats: impl Iterator<Item = Format>) -> String {
         .map(|f| match f {
             Format::Text => "text",
             Format::Html => "html",
-            Format::Bitmap => "image",
+            Format::Bitmap | Format::Png => "image",
         })
         .collect::<Vec<_>>()
         .join(", ")
@@ -935,10 +935,22 @@ impl Core {
         let mut offered = Vec::new();
         let mut held = Clipboard::default();
         for (&format, data) in &clip.formats {
+            // A server that sends a PNG may send the bitmap as well; the
+            // PNG goes out as it is, without converting the bitmap.
+            if format == Format::Bitmap && clip.formats.contains_key(&Format::Png) {
+                continue;
+            }
             match sc::to_mime_data(format, data) {
                 Ok(bytes) => {
-                    if let Ok(back) = sc::from_mime_data(format, &bytes, usize::MAX) {
-                        held.formats.insert(format, back);
+                    // What reading the desktop back will make of it: a PNG
+                    // comes back as a bitmap, so it is held as one.
+                    let read_as = if format == Format::Png {
+                        Format::Bitmap
+                    } else {
+                        format
+                    };
+                    if let Ok(back) = sc::from_mime_data(read_as, &bytes, usize::MAX) {
+                        held.formats.insert(read_as, back);
                     }
                     offered.push(format);
                     for mime in format.mimes() {
@@ -1545,6 +1557,29 @@ mod tests {
             link.send_down(f);
         }
         rig.no_call();
+        assert!(wire.0.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_png_from_the_server_is_offered_as_it_is() {
+        let rig = Rig::new(true);
+        let _sink = rig.ready();
+        let wire = Wire::default();
+        let link = rig.hub.link(Arc::new(Mutex::new(wire.clone())));
+        link.send_down(cinn(4));
+        let mut png = Vec::new();
+        image::RgbaImage::from_pixel(3, 2, image::Rgba([10, 20, 30, 255]))
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+        // Synergy 1.22 sends images as format 5, a PNG; a bitmap sent along
+        // is not converted again.
+        let mut clip = Clipboard::default();
+        clip.formats.insert(Format::Png, png.clone());
+        clip.formats.insert(Format::Bitmap, vec![9; 70]);
+        for f in sc::clipboard_frames(0, 0, &clip) {
+            link.send_down(f);
+        }
+        assert_eq!(rig.call(), Call::Set(vec![(sc::MIME_PNG.into(), png)]));
         assert!(wire.0.lock().unwrap().is_empty());
     }
 

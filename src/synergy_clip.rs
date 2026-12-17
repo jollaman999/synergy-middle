@@ -61,17 +61,24 @@ pub enum Format {
     Text = 0,
     Html = 1,
     Bitmap = 2,
+    /// A PNG file as it is: how Synergy 1.22 and later send images. Read
+    /// from the server only; images copied here still go out as `Bitmap`,
+    /// which those servers take too.
+    Png = 5,
 }
 
 impl Format {
+    /// The formats read from the desktop and sent to the server.
     pub const ALL: [Format; 3] = [Format::Text, Format::Html, Format::Bitmap];
+    /// Every format taken from the server.
+    pub const KNOWN: [Format; 4] = [Format::Text, Format::Html, Format::Bitmap, Format::Png];
 
     pub fn id(self) -> u32 {
         self as u32
     }
 
     pub fn from_id(id: u32) -> Option<Format> {
-        Format::ALL.into_iter().find(|f| f.id() == id)
+        Format::KNOWN.into_iter().find(|f| f.id() == id)
     }
 
     /// MIME types offered for this format, preferred first.
@@ -79,7 +86,7 @@ impl Format {
         match self {
             Format::Text => &[MIME_TEXT_UTF8, MIME_TEXT],
             Format::Html => &[MIME_HTML],
-            Format::Bitmap => &[MIME_PNG],
+            Format::Bitmap | Format::Png => &[MIME_PNG],
         }
     }
 }
@@ -522,10 +529,13 @@ pub fn format_for_mime(mime: &str) -> Option<Format> {
 
 /// MIME types to offer for `clip`, preferred first within each format.
 pub fn offered_mimes(clip: &Clipboard) -> Vec<&'static str> {
-    clip.formats
-        .keys()
-        .flat_map(|f| f.mimes().iter().copied())
-        .collect()
+    let mut out: Vec<&'static str> = Vec::new();
+    for mime in clip.formats.keys().flat_map(|f| f.mimes().iter().copied()) {
+        if !out.contains(&mime) {
+            out.push(mime);
+        }
+    }
+    out
 }
 
 /// For each format, the most preferred of the `available` MIME types to read.
@@ -546,7 +556,7 @@ pub fn pick_mimes<'a>(available: &[&'a str]) -> Vec<(Format, &'a str)> {
 /// Synergy data to the bytes served for the format's MIME type.
 pub fn to_mime_data(format: Format, data: &[u8]) -> Result<Vec<u8>, ClipError> {
     match format {
-        Format::Text | Format::Html => Ok(data.to_vec()),
+        Format::Text | Format::Html | Format::Png => Ok(data.to_vec()),
         Format::Bitmap => dib_to_png(data),
     }
 }
@@ -571,6 +581,7 @@ pub fn from_mime_data(
             Ok(normalize_text(utf8))
         }
         Format::Bitmap => png_to_dib(bytes, max_bytes),
+        Format::Png => Ok(bytes.to_vec()),
     }
 }
 
@@ -584,6 +595,7 @@ pub fn converted_size_floor(format: Format, bytes: &[u8]) -> usize {
         Format::Text => len / 2,
         Format::Html => len.saturating_sub(2) / 4,
         Format::Bitmap => 0,
+        Format::Png => bytes.len(),
     }
 }
 
