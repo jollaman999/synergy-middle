@@ -1191,6 +1191,7 @@ impl Relay {
         Snapshot {
             pid: std::process::id(),
             version: env!("CARGO_PKG_VERSION").into(),
+            commit: Some(crate::info_ui::COMMIT.into()),
             lang: status.lang,
             started: started.local.clone(),
             started_unix: started.unix,

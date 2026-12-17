@@ -48,6 +48,9 @@ pub struct Client {
 pub struct Snapshot {
     pub pid: u32,
     pub version: String,
+    /// The git commit the relay was built from; None from a relay too old
+    /// to write it.
+    pub commit: Option<String>,
     /// The language the tray shows.
     pub lang: Lang,
     /// Local time the relay started at, "2026-12-16 09:30:05"; empty when
@@ -263,6 +266,7 @@ impl Snapshot {
         let fields = [
             ("pid", self.pid.to_string()),
             ("version", quote(&self.version)),
+            ("commit", quote_opt(self.commit.as_deref())),
             ("language", quote(self.lang.code())),
             ("started", quote(&self.started)),
             ("started_unix", self.started_unix.to_string()),
@@ -350,6 +354,7 @@ impl Snapshot {
         Ok(Snapshot {
             pid: small("pid")?,
             version: text("version")?,
+            commit: maybe("commit"),
             lang: lang_of(&language).ok_or(format!("language {language:?} is not known"))?,
             started: text("started")?,
             started_unix: number("started_unix")?,
@@ -584,6 +589,7 @@ mod tests {
         Snapshot {
             pid: 4242,
             version: "0.3.0".into(),
+            commit: Some("1234abc".into()),
             lang: Lang::Ko,
             started: "2026-12-16 09:30:05".into(),
             started_unix: 1_797_000_000,

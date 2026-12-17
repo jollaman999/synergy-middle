@@ -52,6 +52,18 @@ pub const REPOSITORY: &str = "https://github.com/jollaman999/synergy-middle";
 /// The git commit the program was built from, "unknown" without git.
 pub const COMMIT: &str = env!("SYNERGY_MIDDLE_COMMIT");
 
+/// The version and commit the window shows: the running relay's, or this
+/// program's when no relay runs or the relay does not say.
+pub fn shown_build(found: &Found) -> (String, String) {
+    match found {
+        Found::Running(s) => (
+            s.version.clone(),
+            s.commit.clone().unwrap_or_else(|| COMMIT.to_string()),
+        ),
+        _ => (env!("CARGO_PKG_VERSION").to_string(), COMMIT.to_string()),
+    }
+}
+
 /// Width of the column of names, the same in both sections.
 const LABEL_WIDTH: f32 = 150.0;
 const COLUMN_GAP: f32 = 14.0;
@@ -173,16 +185,14 @@ impl InfoApp {
         settings_ui::group(ui, t(Key::SectionProgram), |ui| {
             rows(ui, "program", |ui, w| {
                 row(ui, w, t(Key::InfoName), &[APP_NAME.into()]);
-                row(
-                    ui,
-                    w,
-                    t(Key::InfoVersion),
-                    &[env!("CARGO_PKG_VERSION").into()],
-                );
+                // The running relay's version and commit: this window may
+                // have been opened by an older or newer one.
+                let (version, commit) = shown_build(&self.found);
+                row(ui, w, t(Key::InfoVersion), &[version.into()]);
                 if let Found::Running(s) = &self.found {
                     asked = update_row(ui, w, s, lang);
                 }
-                row(ui, w, t(Key::InfoCommit), &[COMMIT.into()]);
+                row(ui, w, t(Key::InfoCommit), &[commit.into()]);
                 row(
                     ui,
                     w,
@@ -668,6 +678,7 @@ mod tests {
         Snapshot {
             pid: 1,
             version: "0.3.0".into(),
+            commit: Some("1234abc".into()),
             lang,
             started: "2026-12-16 09:30:05".into(),
             started_unix: unix_now() - 3_725,
@@ -717,16 +728,17 @@ mod tests {
         }
     }
 
-    fn labels(lang: Lang) -> Vec<&'static str> {
+    /// The texts always drawn, with the version and commit `build` shown.
+    fn labels<'a>(lang: Lang, build: (&'a str, &'a str)) -> Vec<&'a str> {
         let t = |k: Key| k.text(lang);
         vec![
             t(Key::SectionProgram),
             t(Key::InfoName),
             APP_NAME,
             t(Key::InfoVersion),
-            env!("CARGO_PKG_VERSION"),
+            build.0,
             t(Key::InfoCommit),
-            COMMIT,
+            build.1,
             t(Key::InfoLicense),
             "Apache-2.0",
             t(Key::InfoSource),
@@ -744,7 +756,8 @@ mod tests {
             let lang = app.lang();
             let t = |k: Key| k.text(lang);
             let s = snapshot(lang);
-            let mut want = labels(lang);
+            // The running relay's version and commit, not this program's.
+            let mut want = labels(lang, ("0.3.0", "1234abc"));
             let clip = clipboard_text(lang, s.clipboard.as_ref().unwrap());
             let signal = signal_text(lang, s.signal.as_deref().unwrap());
             let found = fill(t(Key::InfoUpdateAvailable), &[("version", &"10.20.30")]);
@@ -976,13 +989,28 @@ mod tests {
     }
 
     #[test]
+    fn the_running_relays_build_is_shown() {
+        let s = snapshot(Lang::En);
+        assert_eq!(
+            shown_build(&Found::Running(s.clone())),
+            ("0.3.0".to_string(), "1234abc".to_string())
+        );
+        let old = Snapshot { commit: None, ..s };
+        assert_eq!(shown_build(&Found::Running(old)).1, COMMIT);
+        assert_eq!(
+            shown_build(&Found::NotRunning),
+            (env!("CARGO_PKG_VERSION").to_string(), COMMIT.to_string())
+        );
+    }
+
+    #[test]
     fn without_a_relay_it_says_so() {
         for lang in Lang::ALL {
             let mut app = InfoApp::showing(Found::NotRunning, lang);
             let shown = texts(&mut app);
             assert_drawn_in(&app, lang);
             let lang = app.lang();
-            let mut want = labels(lang);
+            let mut want = labels(lang, (env!("CARGO_PKG_VERSION"), COMMIT));
             want.push(Key::InfoNotRunning.text(lang));
             assert_all_in_view(&shown, &want);
             assert!(!drawn(&shown, Key::InfoState.text(lang)));
