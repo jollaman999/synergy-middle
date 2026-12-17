@@ -99,7 +99,9 @@ static LAST: Mutex<Option<Outcome>> = Mutex::new(None);
 
 /// Raises the calling thread's priority once; later calls on the same
 /// thread do nothing. The result is logged when it differs from the last
-/// one logged.
+/// one logged; that of a thread that ended before rtkit answered is not,
+/// and when a thread whose result is shown ends, that of a thread still
+/// running is shown again (Linux).
 pub fn raise_this_thread() {
     thread_local! {
         static DONE: Cell<bool> = const { Cell::new(false) };
@@ -271,25 +273,36 @@ impl Asks {
         self.limit.take(now).then_some(tid)
     }
 
-    /// Takes rtkit's answer `o` for `tid`, which took `took`. A busy rtkit,
-    /// or one that did not answer in time, is asked for the same thread
-    /// again `RETRY_AFTER` later if it still runs; the outcome says so.
-    pub fn answered(&mut self, tid: u64, o: Outcome, took: Duration, now: Instant) -> Outcome {
+    /// Takes rtkit's answer `o` for `tid`, which took `took`, and returns
+    /// the outcome to report: none when the thread ended meanwhile, as
+    /// rtkit then only failed to find it. A busy rtkit, or one that did not
+    /// answer in time, is asked for the same thread again `RETRY_AFTER`
+    /// later if it still runs; the outcome says so.
+    pub fn answered(
+        &mut self,
+        tid: u64,
+        o: Outcome,
+        took: Duration,
+        now: Instant,
+    ) -> Option<Outcome> {
+        if !self.waiting.contains(&tid) {
+            return None;
+        }
         let again = match &o {
             Outcome::Unchanged { reason } => reason.contains("busy") || took >= WAIT,
             _ => false,
         };
-        if !again || !self.waiting.contains(&tid) {
+        if !again {
             self.ended(tid);
-            return o;
+            return Some(o);
         }
         self.hold_until = Some(now + RETRY_AFTER);
-        match o {
+        Some(match o {
             Outcome::Unchanged { reason } => Outcome::Unchanged {
                 reason: format!("{reason}; asking again in {} s", RETRY_AFTER.as_secs()),
             },
             o => o,
-        }
+        })
     }
 }
 
@@ -382,14 +395,17 @@ mod linux {
     use std::ffi::{c_int, c_long, c_ulong};
     use std::io;
     use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-    use std::sync::{Condvar, Mutex, Once, OnceLock};
+    use std::sync::{Condvar, Mutex, MutexGuard, Once, OnceLock};
     use std::thread;
     use std::time::{Duration, Instant};
 
     use zbus::blocking::{Connection, Proxy, connection, proxy};
     use zbus::proxy::CacheProperties;
 
-    use super::{Asks, Limits, Outcome, WAIT, decide, report, rttime_limits, unchanged};
+    use super::{
+        Asks, Limits, Outcome, WAIT, decide, last_outcome, report, rttime_limits, unchanged,
+    };
+    use crate::client_priority::Shown;
 
     const RTKIT: &str = "org.freedesktop.RealtimeKit1";
     const RTKIT_PATH: &str = "/org/freedesktop/RealtimeKit1";
@@ -433,16 +449,29 @@ mod linux {
 
     static ASKS: Mutex<Option<Asks>> = Mutex::new(None);
     static WAKE: Condvar = Condvar::new();
+    /// What each thread was reported as last. Taken before `ASKS`, so that
+    /// a thread ending and rtkit's answer for it come one after the other.
+    static SHOWN: Mutex<Shown<Outcome>> = Mutex::new(Shown::new());
 
-    /// Takes the thread out of the queue when it ends before rtkit got to it.
+    /// Takes the thread out of the queue when it ends before rtkit got to
+    /// it, and when its outcome is the one shown, shows that of a thread
+    /// still running instead.
     struct Queued(Cell<Option<u64>>);
 
     impl Drop for Queued {
         fn drop(&mut self) {
             if let Some(tid) = self.0.get() {
+                let mut shown = shown();
                 with_asks(|a| a.ended(tid));
+                if let Some(o) = shown.gone(tid, last_outcome().as_ref()) {
+                    report(o);
+                }
             }
         }
+    }
+
+    fn shown() -> MutexGuard<'static, Shown<Outcome>> {
+        SHOWN.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     thread_local! {
@@ -497,8 +526,11 @@ mod linux {
             let started = Instant::now();
             let o = serve(&mut bus, tid);
             let took = started.elapsed();
-            let o = with_asks(|a| a.answered(tid, o, took, Instant::now()));
-            report(o);
+            let mut shown = shown();
+            if let Some(o) = with_asks(|a| a.answered(tid, o, took, Instant::now())) {
+                shown.logged(tid, o.clone());
+                report(o);
+            }
         }
     }
 
@@ -982,10 +1014,10 @@ mod tests {
         assert_eq!(a.next(t0), Some(7));
         let ok = Outcome::Realtime { priority: 10 };
         let ms = Duration::from_millis(3);
-        assert_eq!(a.answered(7, ok.clone(), ms, t0), ok);
+        assert_eq!(a.answered(7, ok.clone(), ms, t0), Some(ok));
         assert_eq!(a.waiting(), [8]);
         let denied = unchanged("realtime: denied; nice: denied".into());
-        assert_eq!(a.answered(8, denied.clone(), ms, t0), denied);
+        assert_eq!(a.answered(8, denied.clone(), ms, t0), Some(denied));
         assert_eq!(a.next(t0), None);
     }
 
@@ -1011,7 +1043,7 @@ mod tests {
             a.add(8);
             assert_eq!(a.next(t0), Some(7));
             let said = a.answered(7, o.clone(), took, t0);
-            let Outcome::Unchanged { reason } = said else {
+            let Some(Outcome::Unchanged { reason }) = said else {
                 panic!("{said:?}")
             };
             assert!(reason.ends_with("; asking again in 21 s"), "{reason}");
@@ -1029,8 +1061,49 @@ mod tests {
         a.add(8);
         assert_eq!(a.next(t0), Some(7));
         a.ended(7);
-        assert_eq!(a.answered(7, busy(), Duration::ZERO, t0), busy());
+        assert_eq!(a.answered(7, busy(), Duration::ZERO, t0), None);
         assert_eq!(a.next(t0), Some(8));
+    }
+
+    #[test]
+    fn the_answer_for_a_thread_that_ended_meanwhile_is_not_reported() {
+        let t0 = Instant::now();
+        let ms = Duration::from_millis(3);
+        let mut a = Asks::new();
+        let mut reported = None;
+        a.add(7);
+        a.add(8);
+        assert_eq!(a.next(t0), Some(7));
+        let ok = Outcome::Realtime { priority: 10 };
+        reported = a.answered(7, ok.clone(), ms, t0).or(reported);
+        assert_eq!(a.next(t0), Some(8));
+        a.ended(8);
+        let gone = unchanged("realtime: No such file or directory".into());
+        reported = a.answered(8, gone, ms, t0).or(reported);
+        assert_eq!(reported, Some(ok));
+        assert!(a.waiting().is_empty());
+    }
+
+    #[test]
+    fn a_thread_that_ends_after_its_answer_does_not_leave_it_shown() {
+        let t0 = Instant::now();
+        let ms = Duration::from_millis(3);
+        let mut a = Asks::new();
+        let mut threads = crate::client_priority::Shown::new();
+        let mut reported = None;
+        a.add(7);
+        a.add(8);
+        let ok = Outcome::Realtime { priority: 10 };
+        for (tid, o) in [(7, ok.clone()), (8, busy())] {
+            assert_eq!(a.next(t0), Some(tid));
+            let o = a.answered(tid, o, ms, t0).expect("both still run");
+            threads.logged(tid, o.clone());
+            reported = Some(o);
+        }
+        assert_ne!(reported.as_ref(), Some(&ok));
+        a.ended(8);
+        reported = threads.gone(8, reported.as_ref()).or(reported);
+        assert_eq!(reported, Some(ok));
     }
 
     #[test]

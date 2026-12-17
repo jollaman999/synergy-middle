@@ -53,13 +53,50 @@ fn log(line: String) {
     *last = Some(line);
 }
 
+/// The line last logged.
+fn logged() -> Option<String> {
+    LAST.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
 /// What the last attempt on a client did, as logged without the
-/// "client priority: " in front, for the info window.
+/// "client priority: " in front, for the info window. A client that
+/// went away does not leave its line here while another is connected
+/// (see `Shown`).
 pub fn last_line() -> Option<String> {
-    let last = LAST.lock().unwrap_or_else(|e| e.into_inner());
-    last.as_deref()
+    logged()
+        .as_deref()
         .and_then(|l| l.strip_prefix("client priority: "))
         .map(str::to_string)
+}
+
+/// What each watched client (or thread, in `rt`) logged last, newest
+/// last, so that one that goes away, such as a client that closed before
+/// it was looked up, does not leave its result as the one shown.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub struct Shown<T>(Vec<(u64, T)>);
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+impl<T: PartialEq + Clone> Shown<T> {
+    pub const fn new() -> Self {
+        Self(Vec::new())
+    }
+
+    /// Notes that `id` logged `what`.
+    pub fn logged(&mut self, id: u64, what: T) {
+        self.0.retain(|(i, _)| *i != id);
+        self.0.push((id, what));
+    }
+
+    /// Forgets `id`. When `shown` is what it logged, returns the newest
+    /// result of one still watched to log in its place.
+    pub fn gone(&mut self, id: u64, shown: Option<&T>) -> Option<T> {
+        let at = self.0.iter().position(|(i, _)| *i == id)?;
+        let (_, what) = self.0.remove(at);
+        if shown != Some(&what) {
+            return None;
+        }
+        self.0.last().map(|(_, w)| w.clone()).filter(|w| *w != what)
+    }
 }
 
 /// Told the client's process once it is found (Linux only).
@@ -403,7 +440,8 @@ mod linux {
     use zbus::proxy::CacheProperties;
 
     use super::{
-        Client, EVERY, Found, MAX_PER_WINDOW, RateLimit, Rtkit, WINDOW, log, parse_nice, tell,
+        Client, EVERY, Found, MAX_PER_WINDOW, RateLimit, Rtkit, Shown, WINDOW, log, logged,
+        parse_nice, tell,
     };
     use crate::detect;
 
@@ -452,37 +490,49 @@ mod linux {
         let mut clients: BTreeMap<u64, (Client, Option<Found>)> = BTreeMap::new();
         let mut limit = RateLimit::new(MAX_PER_WINDOW, WINDOW);
         let mut bus = Bus::default();
+        let mut shown = Shown::new();
         let mut next = Instant::now() + EVERY;
         loop {
             match rx.recv_timeout(next.saturating_duration_since(Instant::now())) {
                 Ok(Cmd::Add(id, ours, theirs, found)) => {
                     let mut c = (Client::new(ours, theirs), Some(found));
-                    step(&mut c, &mut limit, &mut bus);
+                    step(id, &mut c, &mut limit, &mut bus, &mut shown);
                     clients.insert(id, c);
                 }
                 Ok(Cmd::Remove(id)) => {
                     clients.remove(&id);
+                    if let Some(line) = shown.gone(id, logged().as_ref()) {
+                        log(line);
+                    }
                 }
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => return,
             }
             if Instant::now() >= next {
-                for c in clients.values_mut().filter(|c| !c.0.left()) {
-                    step(c, &mut limit, &mut bus);
+                for (id, c) in clients.iter_mut().filter(|(_, c)| !c.0.left()) {
+                    step(*id, c, &mut limit, &mut bus, &mut shown);
                 }
                 next = Instant::now() + EVERY;
             }
         }
     }
 
-    fn step((c, found): &mut (Client, Option<Found>), limit: &mut RateLimit, bus: &mut Bus) {
+    fn step(
+        id: u64,
+        (c, found): &mut (Client, Option<Found>),
+        limit: &mut RateLimit,
+        bus: &mut Bus,
+        shown: &mut Shown<String>,
+    ) {
         let find = |ours, theirs| {
             let peer = detect::peer(ours, theirs);
             tell(found, &peer);
             peer
         };
         if let Some(line) = c.step(Instant::now(), limit, bus, find, threads) {
-            log(format!("client priority: {line}"));
+            let line = format!("client priority: {line}");
+            shown.logged(id, line.clone());
+            log(line);
         }
     }
 
@@ -1010,6 +1060,51 @@ mod tests {
         let line = c.step(t0 + EVERY * 3, &mut l, &mut r, |_, _| panic!(), |_| None);
         assert_eq!(line, None);
         assert!(c.left());
+    }
+
+    #[test]
+    fn a_client_that_closed_at_once_does_not_leave_its_line_shown() {
+        let t0 = Instant::now();
+        let ours = addr("127.0.0.1:24800");
+        let mut l = RateLimit::new(MAX_PER_WINDOW, WINDOW);
+        let mut r = rtkit();
+        let mut stays = Client::new(ours, addr("127.0.0.1:40000"));
+        let mut closes = Client::new(ours, addr("127.0.0.1:40002"));
+        let mut lines = Shown::new();
+        let mut shown = None;
+        let raised = stays.step(
+            t0,
+            &mut l,
+            &mut r,
+            |_, _| Ok(Peer::Local(synergy())),
+            |_| Some(vec![(1234, 0)]),
+        );
+        let raised = raised.expect("the first pass says what it did");
+        assert_eq!(raised, "synergy-core[1234] 1 threads nice -15 (rtkit)");
+        lines.logged(0, raised.clone());
+        shown = Some(raised.clone()).or(shown);
+        let gone = closes.step(t0, &mut l, &mut r, |_, _| Ok(Peer::Remote), |_| panic!());
+        let gone = gone.expect("the first pass says what it did");
+        lines.logged(1, gone.clone());
+        shown = Some(gone).or(shown);
+        drop(closes);
+        shown = lines.gone(1, shown.as_ref()).or(shown);
+        assert_eq!(shown.as_ref(), Some(&raised));
+        assert_eq!(lines.gone(0, shown.as_ref()), None, "nobody left to show");
+    }
+
+    #[test]
+    fn a_client_that_goes_away_unseen_changes_nothing() {
+        let mut lines = Shown::new();
+        lines.logged(0, "a");
+        lines.logged(1, "b");
+        lines.logged(0, "c");
+        assert_eq!(lines.gone(1, Some(&"c")), None);
+        assert_eq!(lines.gone(7, Some(&"c")), None);
+        lines.logged(2, "c");
+        assert_eq!(lines.gone(2, Some(&"c")), None, "the same line is shown");
+        lines.logged(3, "d");
+        assert_eq!(lines.gone(3, Some(&"d")), Some("c"));
     }
 
     #[test]
