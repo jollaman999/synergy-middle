@@ -1423,6 +1423,18 @@ impl InfoWindow {
 }
 
 /// The window goes with the relay.
+impl InfoWindow {
+    /// Lets go of a window that closed, so no finished process is left
+    /// behind until the next time the window is opened.
+    fn reap(&mut self) {
+        if let Some(c) = self.child.as_mut()
+            && !matches!(c.try_wait(), Ok(None))
+        {
+            self.child = None;
+        }
+    }
+}
+
 impl Drop for InfoWindow {
     fn drop(&mut self) {
         if let Some(mut c) = self.child.take() {
@@ -1730,6 +1742,7 @@ fn serve(opts: Options) -> (ExitCode, Next) {
                 eprintln!("quit from the settings window");
                 break;
             }
+            info.reap();
             if let Some(exe) = relay.updater.poll(Instant::now()) {
                 eprintln!("update: in place, starting {}", exe.display());
                 next = Next::Start(exe);
