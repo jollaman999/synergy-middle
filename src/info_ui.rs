@@ -455,7 +455,31 @@ fn row(ui: &mut egui::Ui, width: f32, name: &str, lines: &[egui::RichText]) {
 
 /// Opens `url` in the desktop's browser. eframe is built without its own
 /// link opener, so egui's links do nothing by themselves.
+/// Linux: asks the desktop portal to open `url`. The portal starts the
+/// browser with the right to come to the front, which a browser started by
+/// this window does not get on GNOME (it opens behind).
+#[cfg(target_os = "linux")]
+fn open_through_portal(url: &str) -> zbus::Result<()> {
+    use std::collections::HashMap;
+    use zbus::zvariant::Value;
+    let conn = zbus::blocking::Connection::session()?;
+    let options: HashMap<&str, Value> = HashMap::new();
+    conn.call_method(
+        Some("org.freedesktop.portal.Desktop"),
+        "/org/freedesktop/portal/desktop",
+        Some("org.freedesktop.portal.OpenURI"),
+        "OpenURI",
+        &("", url, options),
+    )?;
+    Ok(())
+}
+
 fn open_url(url: &str) {
+    #[cfg(target_os = "linux")]
+    match open_through_portal(url) {
+        Ok(()) => return,
+        Err(e) => eprintln!("info: the portal cannot open {url} ({e}); trying xdg-open"),
+    }
     #[cfg(windows)]
     let mut cmd = {
         let mut c = Command::new(crate::setup::windows_program("rundll32.exe"));
