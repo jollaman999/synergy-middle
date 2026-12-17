@@ -517,6 +517,10 @@ pub fn layout(app: &mut InfoApp, ui: &mut egui::Ui) {
 }
 
 impl eframe::App for InfoApp {
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        instance::raise_when_asked(ctx, LOCK);
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.poll(Instant::now());
         ui.ctx().request_repaint_after(READ_EVERY);
@@ -550,12 +554,17 @@ pub(crate) fn fallback_language(config: Option<&Path>) -> Lang {
 /// while no relay runs.
 pub fn run(config: Option<&Path>) -> ExitCode {
     let _instance = match instance::hold_named(LOCK) {
-        Hold::Held(f) => Some(f),
+        Hold::Held(f) => {
+            instance::opened(LOCK);
+            Some(f)
+        }
         Hold::Taken => {
             eprintln!(
-                "the info window is already open (another one holds {}); exiting",
+                "the info window is already open (another one holds {}); \
+                 asking it to come to the front and exiting",
                 instance::shown(LOCK)
             );
+            instance::request_raise(LOCK);
             return ExitCode::SUCCESS;
         }
         Hold::Unknown(e) => {

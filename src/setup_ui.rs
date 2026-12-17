@@ -509,6 +509,10 @@ pub fn layout(app: &mut SetupApp, ui: &mut egui::Ui) {
 }
 
 impl eframe::App for SetupApp {
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        instance::raise_when_asked(ctx, LOCK);
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         layout(self, ui);
     }
@@ -529,12 +533,17 @@ pub fn native_options() -> eframe::NativeOptions {
 /// it. While another such window is open it exits at once with 0.
 pub fn run() -> ExitCode {
     let _instance = match instance::hold_named(LOCK) {
-        Hold::Held(f) => Some(f),
+        Hold::Held(f) => {
+            instance::opened(LOCK);
+            Some(f)
+        }
         Hold::Taken => {
             eprintln!(
-                "the setup window is already open (another one holds {}); exiting",
+                "the setup window is already open (another one holds {}); \
+                 asking it to come to the front and exiting",
                 instance::shown(LOCK)
             );
+            instance::request_raise(LOCK);
             return ExitCode::SUCCESS;
         }
         Hold::Unknown(e) => {

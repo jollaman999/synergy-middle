@@ -229,6 +229,10 @@ fn a_second_settings_window_exits_0() {
     assert_eq!(status.code(), Some(0), "{err}");
     assert!(err.contains("the settings window is already open"), "{err}");
     assert!(!err.contains("cannot open the settings window"), "{err}");
+    assert!(
+        state_dir(&home).join("settings.raise").exists(),
+        "the open window is asked to come to the front: {err}"
+    );
 
     // The relay's lock is another file: a settings window does not stop it.
     let mut relay = Proc::relay(&home);

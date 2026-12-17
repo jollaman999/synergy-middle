@@ -140,7 +140,9 @@ the stream.
 
 One synergy-middle runs at a time: started again while it runs (at login and
 by hand, say), the new one logs `synergy-middle is already running` and exits
-with 0. The settings window and the info window, too, open only once each.
+with 0. The settings window, the info window and the install window, too,
+open only once each; opening one again (from the tray menu, say) brings the
+open one to the front.
 Clicking the tray icon opens the settings window. On GNOME that takes a
 double-click, since a single click there opens the menu; elsewhere the menu is
 on the right button. On macOS a click on the menu bar icon opens the menu,

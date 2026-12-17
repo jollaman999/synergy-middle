@@ -1340,6 +1340,7 @@ impl SettingsWindow {
         if let Some(c) = self.child.as_mut()
             && matches!(c.try_wait(), Ok(None))
         {
+            instance::request_raise(instance::SETTINGS);
             return;
         }
         let Some(path) = &self.path else {
@@ -1403,6 +1404,7 @@ impl InfoWindow {
         if let Some(c) = self.child.as_mut()
             && matches!(c.try_wait(), Ok(None))
         {
+            instance::request_raise(instance::INFO);
             return;
         }
         let exe = match std::env::current_exe() {
@@ -1443,6 +1445,7 @@ impl SetupWindow {
         if let Some(c) = self.child.as_mut()
             && matches!(c.try_wait(), Ok(None))
         {
+            instance::request_raise(instance::SETUP);
             return;
         }
         let exe = match std::env::current_exe() {

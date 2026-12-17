@@ -1032,6 +1032,10 @@ pub fn layout(app: &mut SettingsApp, ui: &mut egui::Ui) {
 }
 
 impl eframe::App for SettingsApp {
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        instance::raise_when_asked(ctx, instance::SETTINGS);
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         if !self.theme_followed {
             self.theme_followed = true;
@@ -1170,12 +1174,17 @@ pub fn exit_status(quit_relay: bool) -> u8 {
 pub fn run(config_path: &Path, quit_button: bool) -> ExitCode {
     eprintln!("settings window: {}", config_path.display());
     let _instance = match instance::hold_named(instance::SETTINGS) {
-        Hold::Held(f) => Some(f),
+        Hold::Held(f) => {
+            instance::opened(instance::SETTINGS);
+            Some(f)
+        }
         Hold::Taken => {
             eprintln!(
-                "the settings window is already open (another one holds {}); exiting",
+                "the settings window is already open (another one holds {}); \
+                 asking it to come to the front and exiting",
                 instance::shown(instance::SETTINGS)
             );
+            instance::request_raise(instance::SETTINGS);
             return ExitCode::SUCCESS;
         }
         Hold::Unknown(e) => {
