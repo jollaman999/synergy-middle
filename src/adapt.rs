@@ -10,18 +10,17 @@
 //! late the client answers the probes `roundtrip` sends it instead.
 //!
 //! The rate is any whole number of Hz between the configured bounds. The
-//! backlog is sampled every `TICK`; once `VERDICT_SAMPLES` samples were taken
-//! while the cursor was moving, they are judged. A sample counts as busy only
-//! when the one before it saw a backlog too: a moving cursor keeps events in
-//! flight, and a sample may catch one on its way at any rate, while a display
-//! server that falls behind keeps a backlog for longer than a `TICK`. Steady motion is therefore
-//! judged often and a resting cursor not at all. A busy verdict lowers the
-//! rate by `MIN_DROP` to `MAX_DROP`, more when more samples saw a backlog; a
-//! clean one raises it by `RAISE`. Small steps keep a change from showing as
-//! a sudden change of pace. After a drop the rate waits for
-//! `CLEAN_AFTER_DROP` clean verdicts before it rises, and stays below the
-//! rate that was busy for `CEILING_VERDICTS` verdicts, so it does not swing
-//! back and forth around the limit.
+//! backlog is sampled every `TICK`. A sample counts as busy only when the
+//! one before it saw a backlog too: a moving cursor keeps events in flight,
+//! and a sample may catch one on its way at any rate, while a display server
+//! that falls behind keeps a backlog for longer than a `TICK`. The second
+//! sample in a row with a backlog is a busy verdict at once, which halves the
+//! rate (`DROP`), and the next drop needs two such samples again; `VERDICT_SAMPLES` samples of motion without one are a clean
+//! verdict, which raises it by half (`RAISE`). Steady motion is therefore
+//! judged often and a resting cursor not at all. After a drop the rate waits
+//! for `CLEAN_AFTER_DROP` clean verdicts before it rises, and stays
+//! `CEILING_GAP` below the rate that was busy for `CEILING_VERDICTS`
+//! verdicts, so it does not swing back and forth around the limit.
 //!
 //! One thread owns the rate. In fixed mode it only stores the rate it is
 //! given and waits for the next `Command`. While the cursor rests it samples
@@ -48,27 +47,21 @@ pub const TICK: Duration = Duration::from_millis(25);
 pub const IDLE_AFTER: u32 = 40;
 /// How often the backlog is sampled while the cursor rests.
 pub const IDLE_TICK: Duration = Duration::from_secs(1);
-/// Moving samples per verdict.
-pub const VERDICT_SAMPLES: u32 = 40;
-/// The shortest time between verdicts: `VERDICT_SAMPLES` of steady motion.
+/// Moving samples without a busy one that make a clean verdict.
+pub const VERDICT_SAMPLES: u32 = 8;
+/// The longest time a clean verdict takes: `VERDICT_SAMPLES` of steady
+/// motion. A busy one comes as soon as a backlog stays for two samples.
 pub const VERDICT_EVERY: Duration =
     Duration::from_millis(TICK.as_millis() as u64 * VERDICT_SAMPLES as u64);
-/// A verdict is busy when this share of its moving samples saw a backlog.
-pub const DOWN_RATIO: f64 = 0.10;
-/// A busy verdict below this share lowers the rate only when the verdict
-/// before it was busy too; one short stall does not cost rate.
-pub const STRONG_RATIO: f64 = 0.30;
-/// Busy verdicts in a row that lower the rate below `STRONG_RATIO`.
-pub const BUSY_RUN_DOWN: u32 = 2;
-/// The smallest and largest share of the rate one drop takes away. In
-/// between the drop is half the share of busy samples.
-pub const MIN_DROP: f64 = 0.10;
-pub const MAX_DROP: f64 = 0.25;
+/// The share of the rate one drop takes away.
+pub const DROP: f64 = 0.50;
 /// The share of the rate one clean verdict adds.
-pub const RAISE: f64 = 0.10;
+pub const RAISE: f64 = 0.50;
 /// Clean verdicts in a row needed for the first raise after a drop.
 pub const CLEAN_AFTER_DROP: u32 = 3;
-/// After a drop the rate stays below the busy one for this many verdicts.
+/// After a drop the rate stays this share below the busy one...
+pub const CEILING_GAP: f64 = 0.10;
+/// ...for this many verdicts.
 pub const CEILING_VERDICTS: u32 = 10;
 /// How long to wait before looking for the client and display server again.
 pub const REDISCOVER: Duration = Duration::from_secs(10);
@@ -88,12 +81,10 @@ pub struct Change {
 /// What a verdict found.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Verdict {
-    /// At least `DOWN_RATIO` of the moving samples saw a backlog.
+    /// A backlog stayed for two samples in a row.
     Busy,
-    /// No moving sample saw a backlog.
+    /// No backlog stayed for two samples in `VERDICT_SAMPLES` of motion.
     Clean,
-    /// Some backlog, below `DOWN_RATIO`: the rate stays.
-    Mixed,
 }
 
 impl Verdict {
@@ -101,7 +92,6 @@ impl Verdict {
         match self {
             Verdict::Busy => "busy",
             Verdict::Clean => "clean",
-            Verdict::Mixed => "mixed",
         }
     }
 }
@@ -130,7 +120,6 @@ pub struct Controller {
     ticks: u32,
     active: u32,
     busy: u32,
-    busy_run: u32,
     clean_run: u32,
     /// The moving sample before saw a backlog; `Some(true)` once it was
     /// counted busy, `Some(false)` while it is not.
@@ -158,7 +147,6 @@ impl Controller {
             ticks: 0,
             active: 0,
             busy: 0,
-            busy_run: 0,
             clean_run: 0,
             backlog_before: None,
             clean_needed: 1,
@@ -195,18 +183,15 @@ impl Controller {
             }
             _ => self.backlog_before = None,
         }
-        if self.active < VERDICT_SAMPLES {
+        if self.busy == 0 && self.active < VERDICT_SAMPLES {
             return None;
         }
         let (active, busy, ticks) = (self.active, self.busy.min(self.active), self.ticks);
         (self.ticks, self.active, self.busy) = (0, 0, 0);
-        let share = f64::from(busy) / f64::from(active);
-        let verdict = if share >= DOWN_RATIO {
+        let verdict = if busy > 0 {
             Verdict::Busy
-        } else if busy == 0 {
-            Verdict::Clean
         } else {
-            Verdict::Mixed
+            Verdict::Clean
         };
         self.ended = Some(WindowEnd {
             verdict,
@@ -217,24 +202,13 @@ impl Controller {
 
         let from_hz = self.hz;
         match verdict {
-            Verdict::Busy => {
-                self.clean_run = 0;
-                self.busy_run += 1;
-                if share >= STRONG_RATIO || self.busy_run >= BUSY_RUN_DOWN {
-                    self.lower(share);
-                }
-            }
+            Verdict::Busy => self.lower(),
             Verdict::Clean => {
-                self.busy_run = 0;
                 self.clean_run += 1;
                 self.count_down_ceiling();
                 if self.clean_run >= self.clean_needed {
                     self.raise();
                 }
-            }
-            Verdict::Mixed => {
-                (self.busy_run, self.clean_run) = (0, 0);
-                self.count_down_ceiling();
             }
         }
         (self.hz != from_hz).then_some(Change {
@@ -245,18 +219,20 @@ impl Controller {
         })
     }
 
-    fn lower(&mut self, share: f64) {
-        let cut = (share / 2.0).clamp(MIN_DROP, MAX_DROP);
-        let to = scaled(self.hz, 1.0 - cut).max(self.min_hz);
+    fn lower(&mut self) {
+        let to = scaled(self.hz, 1.0 - DROP).max(self.min_hz);
         if to < self.hz {
             self.ceiling = Some(Ceiling {
-                hz: scaled(self.hz, 1.0 - MIN_DROP).max(self.min_hz),
+                hz: scaled(self.hz, 1.0 - CEILING_GAP).max(self.min_hz),
                 verdicts_left: CEILING_VERDICTS,
             });
             self.clean_needed = CLEAN_AFTER_DROP;
         }
         self.hz = to;
-        (self.busy_run, self.clean_run) = (0, 0);
+        self.clean_run = 0;
+        // The moves already queued take a moment to drain: the next drop
+        // needs a backlog seen twice again, at the new rate.
+        self.backlog_before = None;
     }
 
     fn raise(&mut self) {
@@ -858,14 +834,15 @@ pub fn spawn(
 mod tests {
     use super::*;
 
-    /// Feeds ticks until a verdict is taken; `busy` of the moving samples
-    /// see a backlog. Every tick is a moving one.
-    fn verdict(c: &mut Controller, busy: u32) -> Option<Change> {
+    /// Feeds moving ticks until a verdict is taken: with `busy` the first
+    /// two samples see a backlog, which is a busy verdict at once; without,
+    /// `VERDICT_SAMPLES` clean samples make a clean one.
+    fn verdict(c: &mut Controller, busy: bool) -> Option<Change> {
         c.take_window_end();
-        for i in 0..VERDICT_SAMPLES {
-            let b = if i < busy { 52 } else { 0 };
-            let change = c.tick(true, Some(b));
-            if i + 1 < VERDICT_SAMPLES {
+        let n = if busy { 2 } else { VERDICT_SAMPLES };
+        for i in 0..n {
+            let change = c.tick(true, Some(if busy { 52 } else { 0 }));
+            if i + 1 < n {
                 assert_eq!(change, None, "no verdict before the last sample");
                 assert_eq!(c.take_window_end(), None);
             } else {
@@ -874,10 +851,6 @@ mod tests {
         }
         unreachable!()
     }
-
-    /// Busy samples that make a verdict busy enough to lower the rate on
-    /// its own.
-    const STRONG: u32 = VERDICT_SAMPLES;
 
     #[test]
     fn the_shown_signal_reads_back_what_was_written() {
@@ -949,113 +922,75 @@ mod tests {
     }
 
     #[test]
-    fn a_verdict_takes_one_second_of_steady_motion() {
-        assert_eq!(VERDICT_EVERY, Duration::from_secs(1));
+    fn a_clean_verdict_takes_a_fifth_of_a_second_and_a_busy_one_two_samples() {
+        assert_eq!(VERDICT_EVERY, Duration::from_millis(200));
         let mut c = Controller::new(250, 8000, 1000);
-        assert!(verdict(&mut c, 0).is_some());
-        assert_eq!(c.take_window_end().unwrap().ticks, VERDICT_SAMPLES);
+        assert!(verdict(&mut c, false).is_some());
+        let w = c.take_window_end().unwrap();
+        assert_eq!((w.verdict, w.ticks), (Verdict::Clean, VERDICT_SAMPLES));
+        assert!(verdict(&mut c, true).is_some());
+        let w = c.take_window_end().unwrap();
+        assert_eq!((w.verdict, w.busy, w.active), (Verdict::Busy, 2, 2));
     }
 
     #[test]
-    fn keeps_dropping_to_min_by_at_most_max_drop_each_time() {
+    fn each_backlog_halves_the_rate_at_once_down_to_min() {
         let mut c = Controller::new(250, 8000, 8000);
         let mut seen = vec![8000];
-        for _ in 0..40 {
-            if let Some(ch) = verdict(&mut c, STRONG) {
-                assert_eq!(ch.from_hz, *seen.last().unwrap());
-                let cut = 1.0 - f64::from(ch.to_hz) / f64::from(ch.from_hz);
-                assert!(
-                    (0.0..=MAX_DROP + 0.001).contains(&cut),
-                    "{} -> {} cuts {cut}",
-                    ch.from_hz,
-                    ch.to_hz
-                );
-                seen.push(ch.to_hz);
-            }
+        while let Some(ch) = verdict(&mut c, true) {
+            assert_eq!(ch.from_hz, *seen.last().unwrap());
+            seen.push(ch.to_hz);
         }
-        assert_eq!(c.current_hz(), 250, "{seen:?}");
-        assert!(seen.len() > 8, "many small steps: {seen:?}");
-        assert!(
-            seen.iter().any(|hz| !crate::config::RATES_HZ.contains(hz)),
-            "rates in between the steps: {seen:?}"
-        );
-        let first = seen[1];
-        assert_eq!(first, 6000, "fully busy takes MAX_DROP");
+        assert_eq!(seen, [8000, 4000, 2000, 1000, 500, 250]);
+        assert_eq!(c.current_hz(), 250);
+
+        let mut c = Controller::new(1000, 2000, 2000);
+        let ch = verdict(&mut c, true).unwrap();
+        assert_eq!((ch.from_hz, ch.to_hz), (2000, 1000), "straight to min");
     }
 
     #[test]
-    fn the_drop_grows_with_the_backlog() {
-        let drop_for = |busy| {
-            let mut c = Controller::new(125, 8000, 4000);
-            let ch = verdict(&mut c, busy).unwrap();
-            assert_eq!(ch.from_hz, 4000);
-            ch.to_hz
-        };
-        assert_eq!(drop_for(12), 3400, "30% busy cuts 15%");
-        assert_eq!(drop_for(16), 3200, "40% busy cuts 20%");
-        assert_eq!(drop_for(40), 3000, "100% busy cuts MAX_DROP");
-    }
-
-    #[test]
-    fn a_mild_backlog_lowers_the_rate_only_twice_in_a_row() {
-        let mild = 4;
-        let mut c = Controller::new(125, 8000, 4000);
-        assert_eq!(verdict(&mut c, mild), None, "one mild busy verdict");
-        assert_eq!(c.take_window_end().map(|w| w.verdict), Some(Verdict::Busy));
-        let ch = verdict(&mut c, mild).unwrap();
-        assert_eq!((ch.from_hz, ch.to_hz), (4000, 3600), "MIN_DROP");
-        assert_eq!((ch.busy, ch.active), (mild, VERDICT_SAMPLES));
-
-        let mut c = Controller::new(125, 8000, 4000);
-        assert_eq!(verdict(&mut c, mild), None);
-        assert_eq!(verdict(&mut c, 2), None, "a mixed verdict breaks the run");
-        assert_eq!(verdict(&mut c, mild), None);
-        assert_eq!(c.current_hz(), 4000);
-    }
-
-    #[test]
-    fn clean_verdicts_raise_the_rate_to_max_in_small_steps() {
+    fn clean_verdicts_raise_the_rate_by_half_up_to_max() {
         let mut c = Controller::new(250, 8000, 1000);
-        let mut prev = 1000;
-        let mut steps = 0;
+        let mut seen = vec![1000];
         while c.current_hz() < 8000 {
-            let ch = verdict(&mut c, 0).expect("every clean verdict raises");
-            assert_eq!(ch.from_hz, prev);
-            assert!(
-                f64::from(ch.to_hz) <= f64::from(ch.from_hz) * (1.0 + RAISE) + 1.0,
-                "{} -> {}",
-                ch.from_hz,
-                ch.to_hz
-            );
-            prev = ch.to_hz;
-            steps += 1;
-            assert!(steps < 40);
+            let ch = verdict(&mut c, false).expect("every clean verdict raises");
+            assert_eq!(ch.from_hz, *seen.last().unwrap());
+            seen.push(ch.to_hz);
+            assert!(seen.len() < 20);
         }
-        assert_eq!(steps, 22);
-        assert_eq!(verdict(&mut c, 0), None, "stays at max");
-        assert_eq!(c.current_hz(), 8000);
+        assert_eq!(seen, [1000, 1500, 2250, 3375, 5063, 7595, 8000]);
+        assert_eq!(verdict(&mut c, false), None, "stays at max");
         assert_eq!(c.current_us(), 125);
     }
 
     #[test]
     fn after_a_drop_it_waits_and_stays_below_the_busy_rate() {
         let mut c = Controller::new(125, 8000, 4000);
-        assert_eq!(verdict(&mut c, STRONG).unwrap().to_hz, 3000);
+        assert_eq!(verdict(&mut c, true).unwrap().to_hz, 2000);
         for i in 1..CLEAN_AFTER_DROP {
-            assert_eq!(verdict(&mut c, 0), None, "clean verdict {i} after the drop");
+            assert_eq!(
+                verdict(&mut c, false),
+                None,
+                "clean verdict {i} after the drop"
+            );
         }
-        assert_eq!(verdict(&mut c, 0).unwrap().to_hz, 3300);
-        assert_eq!(verdict(&mut c, 0).unwrap().to_hz, 3600, "capped at 90%");
+        assert_eq!(verdict(&mut c, false).unwrap().to_hz, 3000);
+        assert_eq!(verdict(&mut c, false).unwrap().to_hz, 3600, "capped at 90%");
         let mut left = CEILING_VERDICTS - CLEAN_AFTER_DROP - 2;
         while left > 0 {
             assert_eq!(
-                verdict(&mut c, 0),
+                verdict(&mut c, false),
                 None,
                 "{left} verdicts under the ceiling"
             );
             left -= 1;
         }
-        assert_eq!(verdict(&mut c, 0).unwrap().to_hz, 3960, "ceiling lifted");
+        assert_eq!(
+            verdict(&mut c, false).unwrap().to_hz,
+            5400,
+            "ceiling lifted"
+        );
     }
 
     #[test]
@@ -1070,18 +1005,19 @@ mod tests {
     }
 
     #[test]
-    fn too_few_samples_take_no_verdict() {
+    fn single_backlog_samples_take_no_early_verdict() {
         let mut c = Controller::new(250, 8000, 1000);
-        // The journal case: a few busy samples among few moving ones.
         for i in 0..VERDICT_SAMPLES - 1 {
-            assert_eq!(c.tick(true, Some(if i < 2 { 52 } else { 0 })), None);
+            assert_eq!(
+                c.tick(true, Some(if i == 1 || i == 4 { 52 } else { 0 })),
+                None
+            );
             assert_eq!(c.take_window_end(), None);
         }
-        let ch = c.tick(true, Some(0));
-        assert_eq!(ch, None, "2 of 40 is mixed");
+        assert!(c.tick(true, Some(0)).is_some(), "clean raises");
         assert_eq!(
             c.take_window_end().map(|w| (w.verdict, w.busy, w.active)),
-            Some((Verdict::Mixed, 2, VERDICT_SAMPLES))
+            Some((Verdict::Clean, 0, VERDICT_SAMPLES))
         );
     }
 
@@ -1106,10 +1042,10 @@ mod tests {
     fn a_single_rate_range_never_moves() {
         let mut c = Controller::new(500, 500, 500);
         for _ in 0..4 {
-            assert_eq!(verdict(&mut c, STRONG), None);
+            assert_eq!(verdict(&mut c, true), None);
         }
         for _ in 0..30 {
-            assert_eq!(verdict(&mut c, 0), None);
+            assert_eq!(verdict(&mut c, false), None);
         }
         assert_eq!(c.current_hz(), 500);
     }
@@ -1118,15 +1054,18 @@ mod tests {
     fn each_verdict_is_reported_once() {
         let mut c = Controller::new(125, 1000, 500);
         assert_eq!(c.take_window_end(), None);
-        for (busy, v) in [(4, Verdict::Busy), (0, Verdict::Clean), (3, Verdict::Mixed)] {
+        for (busy, v, n) in [
+            (true, Verdict::Busy, 2),
+            (false, Verdict::Clean, VERDICT_SAMPLES),
+        ] {
             verdict(&mut c, busy);
             assert_eq!(
                 c.take_window_end(),
                 Some(WindowEnd {
                     verdict: v,
-                    busy,
-                    active: VERDICT_SAMPLES,
-                    ticks: VERDICT_SAMPLES
+                    busy: if busy { 2 } else { 0 },
+                    active: n,
+                    ticks: n
                 })
             );
             assert_eq!(c.take_window_end(), None);
@@ -1144,26 +1083,28 @@ mod tests {
 
     #[test]
     fn a_backlog_caught_by_one_sample_alone_is_not_busy() {
-        // One sample in ten catches an event in flight: clean, not mixed.
+        // Now and then one sample catches an event in flight: clean.
         let mut c = Controller::new(250, 8000, 1000);
-        let w = judged(&mut c, (0..VERDICT_SAMPLES).map(|i| i % 10 == 3));
+        let w = judged(&mut c, (0..VERDICT_SAMPLES).map(|i| i % 3 == 1));
         assert_eq!((w.verdict, w.busy), (Verdict::Clean, 0));
-        assert_eq!(c.current_hz(), 1100, "clean raises");
+        assert_eq!(c.current_hz(), 1500, "clean raises");
     }
 
     #[test]
-    fn a_backlog_seen_twice_in_a_row_counts_both_samples() {
+    fn a_backlog_seen_twice_in_a_row_is_busy_at_once() {
         let mut c = Controller::new(250, 8000, 1000);
-        // Runs of 2, 3 and 1 busy samples: 5 counted.
-        let runs = [5, 6, 20, 21, 22, 30];
-        let w = judged(&mut c, (0..VERDICT_SAMPLES).map(|i| runs.contains(&i)));
-        assert_eq!((w.verdict, w.busy), (Verdict::Busy, 5));
+        let w = judged(&mut c, [false, false, true, true]);
+        assert_eq!((w.verdict, w.busy, w.active), (Verdict::Busy, 2, 4));
+        assert_eq!(c.current_hz(), 500);
         // A run that starts on the last sample of a verdict counts in the next.
         let mut c = Controller::new(250, 8000, 1000);
-        let w = judged(&mut c, (0..VERDICT_SAMPLES).map(|i| i == 39));
-        assert_eq!(w.busy, 0);
-        let w = judged(&mut c, (0..VERDICT_SAMPLES).map(|i| i == 0));
-        assert_eq!(w.busy, 2);
+        let w = judged(
+            &mut c,
+            (0..VERDICT_SAMPLES).map(|i| i == VERDICT_SAMPLES - 1),
+        );
+        assert_eq!(w.verdict, Verdict::Clean);
+        let w = judged(&mut c, [true]);
+        assert_eq!((w.verdict, w.active), (Verdict::Busy, 1));
     }
 
     #[test]

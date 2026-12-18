@@ -91,18 +91,16 @@ Turning it off made the pointer speed the same at every polling rate.
   The rate may be any whole number of Hz between `min_polling_rate` and
   `max_polling_rate` (for example 1370 Hz), so it settles on the highest rate
   the desktop takes rather than on the step below it. Samples count only while
-  the cursor moves: every 40 of them (1 s of steady motion) are judged, so
-  steady motion is judged about once a second and a resting cursor not at all.
-  A sample counts as busy only when the one before it saw a backlog too:
-  while the cursor moves a sample may catch an event on its way at any rate,
-  but a desktop that falls behind keeps a backlog for longer than 25 ms.
-  A verdict is busy when 10% or more of its samples saw a backlog. A busy
-  verdict lowers the rate by 10% to 25%, more when more samples saw a backlog;
-  below 30% it takes two busy verdicts in a row, so one short stall costs
-  nothing. A verdict without any backlog raises the rate by 10%. Small steps
-  keep a change from showing as a sudden change of pace. After a drop the rate
-  rises again only after 3 clean verdicts and stays below the rate that was
-  busy for the next 10 verdicts, so it does not swing around the limit. The
+  the cursor moves, so a resting cursor is not judged at all. A backlog counts
+  only when two samples in a row see it: while the cursor moves a sample may
+  catch an event on its way at any rate, but a desktop that falls behind keeps
+  a backlog for longer than 25 ms. Such a backlog halves the rate at once,
+  without waiting for more samples (2000 Hz to 1000 Hz within 50 ms), and the
+  next drop needs two samples with a backlog again. 8 samples of motion
+  (0.2 s) without one raise the rate by half. After a drop the rate rises again
+  only after 3 such clean verdicts (0.6 s) and stays 10% below the rate that
+  was busy for the next 10 verdicts (2 s), so it does not swing around the
+  limit. The
   tray shows the rate in use. Rate changes are logged at most once per 5 s;
   the changes in between are summed up in the next line, with the range they
   covered. Each change of the watched client or desktop is logged too.

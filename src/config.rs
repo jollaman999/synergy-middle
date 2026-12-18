@@ -612,14 +612,13 @@ polling_rate: {rate}
 #   macOS, or when no such desktop is found, the relay asks the client for its
 #   screen info behind the moves instead (the server does not see it), and an
 #   answer {rtt_ms} ms or more late counts as moves piled up. One sample is taken every
-#   {tick_ms} ms while the cursor moves and every {idle_s} s while it rests, and every {samples}
-#   samples taken while the cursor moves ({verdict_s} s of steady motion) are judged; a
-#   resting cursor changes nothing. The rate may be any whole number of Hz
-#   between min_polling_rate and max_polling_rate.
-#   Moves piled up in {down_pct}% or more of the samples: the rate drops by {min_drop}% to
-#   {max_drop}%, more for a larger share (below {strong_pct}% only {busy_run} times in a row).
-#   No backlog at all: the rate rises by {raise_pct}%. After a drop it rises again
-#   only after {clean_after} clean verdicts and stays below the busy rate for {ceiling} verdicts.
+#   {tick_ms} ms while the cursor moves and every {idle_s} s while it rests; a resting
+#   cursor changes nothing. The rate may be any whole number of Hz between
+#   min_polling_rate and max_polling_rate.
+#   Moves piled up in two samples in a row: the rate drops by {drop_pct}% at once.
+#   {samples} samples of motion ({verdict_s} s) without that: the rate rises by {raise_pct}%.
+#   After a drop it rises again only after {clean_after} such clean verdicts and stays
+#   {gap_pct}% below the busy rate for {ceiling} verdicts.
 # fixed: always use polling_rate.
 mode: {mode}
 
@@ -664,11 +663,8 @@ update: {update}
         rtt_ms = crate::roundtrip::RTT_BUSY.as_millis(),
         samples = adapt::VERDICT_SAMPLES,
         verdict_s = adapt::VERDICT_EVERY.as_secs_f64(),
-        down_pct = (adapt::DOWN_RATIO * 100.0).round(),
-        min_drop = (adapt::MIN_DROP * 100.0).round(),
-        max_drop = (adapt::MAX_DROP * 100.0).round(),
-        strong_pct = (adapt::STRONG_RATIO * 100.0).round(),
-        busy_run = adapt::BUSY_RUN_DOWN,
+        drop_pct = (adapt::DROP * 100.0).round(),
+        gap_pct = (adapt::CEILING_GAP * 100.0).round(),
         raise_pct = (adapt::RAISE * 100.0).round(),
         clean_after = adapt::CLEAN_AFTER_DROP,
         ceiling = adapt::CEILING_VERDICTS,

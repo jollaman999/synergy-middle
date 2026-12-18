@@ -30,14 +30,13 @@ pub const TITLE: &str = "synergy-middle settings";
 
 /// Describes adaptive mode in `lang` with the numbers `adapt` actually uses.
 pub fn adaptive_help(lang: Lang) -> String {
-    use crate::adapt::{MAX_DROP, MIN_DROP, RAISE, TICK, VERDICT_EVERY};
+    use crate::adapt::{DROP, RAISE, TICK, VERDICT_EVERY};
     fill(
         Key::AdaptiveHelp.text(lang),
         &[
             ("tick_ms", &TICK.as_millis()),
             ("verdict_s", &VERDICT_EVERY.as_secs_f64()),
-            ("min_drop", &(MIN_DROP * 100.0).round()),
-            ("max_drop", &(MAX_DROP * 100.0).round()),
+            ("drop", &(DROP * 100.0).round()),
             ("raise", &(RAISE * 100.0).round()),
         ],
     )
